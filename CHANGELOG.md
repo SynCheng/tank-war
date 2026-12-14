@@ -4,6 +4,30 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.0] - 2026-12-15
+
+### Added
+- **Unified Blueprint SVG Visual System (`BlueprintIcons`)**: Replaced generic emojis with custom blueprint-grade geometric SVGs across the entire game—10 attribute glyphs, 30 distinct badge silhouettes with tiered Bronze / Silver / Hall of Fame (HoF) geometric frames, 5 Tank Brain strategy icons, streak/honor/ticket icons, and top-down `MiniTankSvg` tokens with a live `DEPLOY.GRID` formation preview board in the Lobby.
+- **Combat Juice & Wall-Kiss Ricochet Interpolation**: Added sub-tick bounce events for wall-kissing ricochet rendering, 55ms local hitstop on priority kills, kill-priority camera shake, white damage-trail HP bars, final kill trajectory polylines with bounce-count stamps, metallic hit pings, focus-priority spatial SFX ducking, and distinct silhouettes for Wall Breaker shells and Mini Sentry Turrets.
+- **Atomic Respec Draft & Live Strategy Pre-Draft**: Spending a Respec Coupon now enters a local draft mode so you can re-allocate points and preview badges before committing atomically. Eliminated players immediately see a private **Death Recap** and can pre-draft next round's Tank Brain strategy during spectating, plus fast-forward bot-only remainders.
+- **Private Round Attribution & Rolling Public Scouting Clues**: Added a viewer-only battle attribution panel (death breakdown + verifiable badge combat output) while strictly preserving hidden-build privacy, alongside rolling 3-round publicly observed opponent clues and dual-rival watch notes.
+- **Deterministic Economy Benchmark (`server/src/econBench.ts`)**: Added a 6-player FFA full-match benchmark harness to empirically tune economy pacing and late-game build diversity.
+
+### Changed
+- **Economy & Build Diversity Rebalance**:
+  - Short-cycle interest: `+1` point per `6` saved points (capped at `+3` at `18` points), replacing `10/+1` (cap `+5`).
+  - Tiered attribute point costs: `Lv 1–3` costs `1 pt`, `Lv 4–6` costs `2 pts`, `Lv 7–10` costs `3 pts`.
+  - Hall of Fame build identity cap: maximum **`2`** HoF (`Lv 9+`) lines per build, preventing late-game convergence.
+  - **Armor Lv 3 (`Blast Liner`)** tuned to `70%` self-damage reduction; **Engineering** gains `+0.8%/pt` composite damage resistance (capped at `8%`, half-pierced by Piercing Sniper).
+- **Tactical AI & Anti-Stagnation Upgrade**: Upgraded pathing with turn-penalized path-cost scoring, wall-truncated bullet dodge + 1-bounce lookahead, target hysteresis, and distinct style behaviors (covered bank-shot corners, ≥3-exit intersection turret deployment, ETA capture racing). Added an `8.5s` no-combat poison pull-forward and a guaranteed-final-duel Golden Checkpoint combat buff.
+- **Desktop Layout & Flow Polish**: Added continuous `StageTimelineBar` synced to dynamic event schedules, inline docked `GoldPointsMedallion` with zero canvas/card overlap, real-size 4-side non-overlapping `BadgeHoverPopover`, sparse-build radial spokes on `RadarChart10`, and exact FFA `finalRank` sorting.
+
+### Fixed
+- Fixed high-refresh-rate particle damping frame-rate dependency (`Math.pow(0.92, dt * 60)`).
+- Fixed magnetic-curve visual glow triggering on non-curved shells (now gated by `actuallyCurved`).
+- Fixed keyboard shortcuts (`R` / `M` / `1–8`) firing while the Rules modal is open, and queued `R` Ready presses during in-flight build acknowledgements.
+- Fixed team mode personal chest attribution, top-half streak round-end SFX, `ricochet_amp` preview tooltip text, and `.radar-svg` media-query ordering.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

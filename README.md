@@ -15,6 +15,9 @@
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19" />
   <img src="https://img.shields.io/badge/Cloudflare_Workers-Durable_Objects-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" />
+  <a href="https://github.com/SynCheng/tank-war/releases">
+    <img src="https://img.shields.io/github/v/release/SynCheng/tank-war?style=flat-square&color=18181B" alt="Latest Release" />
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-18181B?style=flat-square" alt="MIT License" />
   </a>
@@ -78,7 +81,7 @@ Instead of manually driving or aiming, you act as the **tactical commander** beh
 
 - **10 Attributes & 30 Transformative Badges**: Invest points across **Firepower, Ballistics, Fire Rate, Mobility, Armor, Tactics, Precision, EMP, Engineering, and Sustain**. Thresholds at `3 / 6 / 9` unlock **Bronze / Silver / Hall of Fame (HoF)** perks—from wall-breaching shells and magnetic ricochets to mini sentry turrets and EMP overloads.
 - **5-Axis "Tank Brain" AI Configurator**: Tune how your autonomous tank thinks via **Primary Goal**, **Engage Stance**, **Target Priority**, **Low-HP Reaction**, and **Team Synergy**.
-- **Auto-Battler Economy & Mind Games**: Every commander starts with `100 HP` and `12` opening points. Earn `+1` interest per `10` saved points (up to `+5`), capture map checkpoints (`+1` / `+2`), grab **Respec Chests** for surprise late-game build pivots, and deduce opponents' hidden builds strictly from live combat behavior.
+- **Auto-Battler Economy & Mind Games**: Every commander starts with `100 HP` and `12` opening points. Earn `+1` interest per `6` saved points (up to `+3`), weigh tiered upgrade costs (`1 / 2 / 3` pts) with a **max 2 Hall of Fame lines** cap, capture map checkpoints (`+1` / `+2`), grab **Respec Chests** for atomic late-game pivots, and deduce opponents' hidden builds strictly from live combat clues.
 - **2–8 Player FFA & Team Modes + 10 AI Personas**: Create a shareable room code in one click, or launch solo anytime against **10 distinct AI archetypes** across **4 difficulty tiers** (`Rookie`, `Pro`, `All-Star`, `Hall of Fame`).
 - **20 Verified Procedural Mazes**: Seeded DFS + loop-carved arenas (`12×8` to `15×9`) guaranteed 100% BFS-connected with balanced flanking corridors and 8 fair spawn points.
 - **Dual Backend Architecture**: Run locally/LAN on **Node.js + Express + `ws`**, or deploy globally to **Cloudflare Workers + Durable Objects (SQLite)** with the exact same shared simulation core.
@@ -111,11 +114,11 @@ Each attribute scales linearly from level `0` to `10` and unlocks game-changing 
 | **Ballistics** (`弹道`) | `+8%` shell speed, `+1` bounce / 2 lvls (`2 → 7`) | **Geometry Master**: AI unlocks 2–3 bounce blind-shot prediction | **Ricochet Amp**: `+25%` dmg per bounce (up to 3 stacks) | **Magnetic Curve**: Bounced shells gently home onto nearby foes |
 | **Fire Rate** (`射速`) | `-6%` reload (`1.85s` base), `+1` mag / 3 lvls (`3 → 6`) | **Double Burst**: Quick 2-round burst every 3rd shot | **Fan Barrage**: Fires 3-shell spread (`46%` dmg each) | **Frenzy Reaper**: Kills refill mag & trigger `4s` 2× fire rate |
 | **Mobility** (`机动`) | `+6%` move speed (`120 px/s` base), `+8%` turn speed | **Nimble Evade**: Enhanced AI incoming-shell sidestepping | **Tactical Dash**: Auto short dash every `6s` to dodge/contest | **Phantom Step**: `-20%` hitbox at full speed; blocks 1 direct hit / `5s` |
-| **Armor** (`装甲`) | `+15` max HP (`100 → 250`) | **Blast Liner**: Complete immunity to own ricochets & splash | **Regen Shield**: Regenerate `6 HP/s` after `4s` out of combat | **Unyielding Bastion**: Survive 1 non-poison lethal hit at `1 HP` (`1.25s` invuln + clear bullets) |
+| **Armor** (`装甲`) | `+15` max HP (`100 → 250`) | **Blast Liner**: `70%` reduced self-ricochet & self-splash dmg | **Regen Shield**: Regenerate `6 HP/s` after `4s` out of combat | **Unyielding Bastion**: Survive 1 non-poison lethal hit at `1 HP` (`1.25s` invuln + clear bullets) |
 | **Tactics** (`战术`) | `+8%` capture speed (`2.40s` base), `+8%` vision (`260px` base) | **Fast Hack**: `+25%` capture speed; progress held `2s` off-point | **Optical Camo**: Semi-stealth while stationary or capping (`-55%` detect range) | **Prophet Bounty**: Predicts next spawn `3s` early; `+1` extra point per capture |
 | **Precision** (`火控`) | `+3%` crit rate (`0 → 30%`), `-7%` aim jitter | **Steady Aim**: Zero spread while turning/moving; `-18%` recovery | **Weakpoint Crit**: `1.6×` crit dmg; 2× crit rate vs capping or `≥70%` HP foes | **Piercing Sniper**: Every 4th shot is a high-speed piercing beam |
 | **EMP** (`电磁`) | `+2.5%` hit slow (`1.2s`), `+5%` CC resist | **Disrupt Shock**: Hits regress enemy cap by `25%` & slow reload | **EMP Field**: `86px` aura slows nearby enemy move & turn by `20%` | **Overload Pulse**: Every `8s` silences nearby foes (`0.8s`) & clears up to 2 shells |
-| **Engineering** (`工程`) | `-6%` gadget CD, `+10%` gadget dmg & HP | **Proximity Mine**: Plants visible mine every `9s` (max 2, `30%` slow) | **Orbit Shield**: Rotating shield every `8s` blocks 1 incoming shell | **Mini Turret**: Deploys an automated sentry turret at maze junctions |
+| **Engineering** (`工程`) | `-6%` gadget CD, `+10%` gadget dmg/HP, `+0.8%` DR (cap `8%`) | **Proximity Mine**: Plants visible mine every `9s` (max 2, `30%` slow) | **Orbit Shield**: Rotating shield every `8s` blocks 1 incoming shell | **Mini Turret**: Deploys an automated sentry turret at maze junctions |
 | **Sustain** (`续航`) | `+3%` lifesteal (`0 → 30%`), `+3%` poison dmg resist | **Blood Harvest**: Restores `20%` max HP on every tank kill | **Overheal Siphon**: Excess healing converts up to `35 HP` temporary shield | **Blood Surge**: 2× lifesteal below `40%` HP; hits speed up reload |
 
 </details>
@@ -130,8 +133,8 @@ Each attribute scales linearly from level `0` to `10` and unlocks game-changing 
 | **Low-HP Reaction** | `Survive` · `Berserk` · `Suicide Cap` | Overrides behavior below `30%` HP (disengage, all-in trade, or rush nearest checkpoint) |
 | **Team Synergy** *(Team)* | `Group` · `Split` | Coordinates teammates for crossfire pushes or multi-checkpoint map control |
 
-- **Economy & Streaks**: `12` starting points → `+2` base points per round + `+1` per kill + `+1`/`+2` per checkpoint + `+1` interest per `10` unspent points (max `+5`) + win/loss streak bonuses + `MVP (+2)` / `SVP (+1)` round awards.
-- **Respec Coupons**: Grabbing a mid-round Respec Chest grants a coupon allowing a full attribute refund & pivot during any future prep phase.
+- **Economy & Streaks**: `12` starting points → `+2` base points per round + `+1` per kill + `+1`/`+2` per checkpoint + `+1` interest per `6` unspent points (max `+3`) + win/loss streak bonuses + `MVP (+2)` / `SVP (+1)` round awards. Upgrades follow tiered point costs (`Lv 1–3: 1 pt`, `Lv 4–6: 2 pts`, `Lv 7–10: 3 pts`) with up to **`2` Hall of Fame (`Lv 9+`)** lines per build.
+- **Respec Coupons**: Grabbing a mid-round Respec Chest grants a coupon allowing an atomic draft refund & pivot during any future prep phase.
 
 ---
 
