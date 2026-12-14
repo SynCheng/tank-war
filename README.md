@@ -1,126 +1,281 @@
-# Tank War · 策略自走棋坦克大战
+<div align="center">
 
-一款网页即开即玩的多人 **「NBA 2K 构筑 + 坦克自走棋」** 实时策略对战游戏。
+<img src="client/public/favicon.png" width="108" alt="Tank War Logo" />
 
-玩家无需手动控制坦克走位或射击，而是化身幕后指挥官：在整备期秘密分配 **10 维属性点数**、解锁 **30 种铜/银/名人堂徽章**、调教 **5 维坦克大脑策略**；进入战斗后，所有坦克将在经典《坦克动荡》风格的 2D 迷宫中全自动实时演算——自主寻路、计算墙体反弹弹道、争夺打卡点与洗点宝箱、躲避缩毒并互相淘汰。
+# Tank War
+
+**NBA 2K-Style Build Crafting × Real-Time 2D Maze Tank Auto-Battler**
+
+*Design your 10-dimension tank build, unlock 30 transformative badges, program a 5-axis AI brain, and watch autonomous ricochet battles unfold in real time.*
+
+<p>
+  <a href="https://tankwar.bond">
+    <img src="https://img.shields.io/badge/Play_Online-tankwar.bond-FF5A1F?style=flat-square&logo=cloudflare&logoColor=white" alt="Play Online" />
+  </a>
+  <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19" />
+  <img src="https://img.shields.io/badge/Cloudflare_Workers-Durable_Objects-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-18181B?style=flat-square" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p>
+  <a href="https://tankwar.bond">🎮 Play Live Demo</a> •
+  <a href="#-screenshots">📸 Screenshots</a> •
+  <a href="#-core-mechanics">🧠 Mechanics</a> •
+  <a href="#%EF%B8%8F-architecture">🏗️ Architecture</a> •
+  <a href="#-quick-start">🚀 Quick Start</a> •
+  <a href="#%EF%B8%8F-deploy-to-cloudflare-workers">☁️ Cloudflare Deploy</a>
+</p>
+
+</div>
 
 ---
 
-## 核心特性
+**Tank War** is an instant-play browser multiplayer strategy game combining **NBA 2K build crafting** with **Tank Trouble-inspired 2D ricochet maze combat**.
 
-- **10 维属性 + 30 枚质变徽章**：涵盖火力、弹道、射速、机动、装甲、战术、火控、电磁、工程、续航十大维度，每项属性在 `3 / 6 / 9` 级分别解锁铜 / 银 / 名人堂（HoF）质变徽章（如破甲重弹、拆墙巨炮、几何大师、磁吸折射、扇形弹幕、幽灵瞬步、哨戒炮塔、过载电磁等）。
-- **5 维「坦克大脑」策略面板**：独立配置主目标倾向（抢点 / 猎杀 / 寻宝 / 均衡）、交战姿态（突进 / 拉扯 / 折射盲射 / 潜行）、索敌优先级、残血反应与团队协同。
-- **双模式与 AI 凑桌**：支持 **2~8 人**自由混战（FFA）或 **2~4 支队伍**组队对抗（Team），内置 **10 种预设流派 AI 人机** 与 4 档难度（新秀 / 职业 / 全明星 / 名人堂），单人也可随时开局测试构筑。
-- **自走棋式总血量淘汰 + 暗牌博弈**：每名指挥官初始 `100` 点总血量，整备期全员加点与策略严格保密；通过实战观察对手流派，利用利息机制（每存 `10` 点每回合额外 `+1` 利息）与「洗点券」在关键回合突然转型反制。
-- **20 张预制连通迷宫与局内动态事件**：每张迷宫均由确定性种子生成并通过 100% 连通性与适度环路校验；对局中定时刷新普通/黄金打卡点、洗点宝箱与后期缩毒圈。
-- **双后端运行架构**：既支持本地 **Node.js + Express + WebSocket** 自托管 / 局域网开黑，也支持部署至 **Cloudflare Workers + Durable Objects（SQLite）** 全球边缘联机。
+Instead of manually driving or aiming, you act as the **tactical commander** behind the scenes: during secret prep rounds, allocate **10 attribute dimensions**, unlock **30 Bronze / Silver / Hall of Fame badges**, manage **interest economy**, and configure a **5-axis Tank Brain**. Once battle begins, the server-authoritative 30Hz physics & Utility AI engine takes over—calculating A\* maze pathfinding, multi-bounce bank shots, checkpoint contests, respec chests, and shrinking poison zones.
 
 ---
 
-## 技术栈
+## 📸 Screenshots
 
-| 模块 | 技术选型 |
-| :--- | :--- |
-| 前端 (`client`) | React 19, TypeScript, Vite 6, HTML5 Canvas, Web Audio API |
-| 共享引擎协议 (`shared`) | TypeScript（10 维数值模型、30 徽章定义、20 张迷宫生成器、WS 协议） |
-| Node 服务端 (`server`) | Node.js, Express 4, `ws`, 确定性实时物理与 AI 演算引擎 |
-| 边缘服务端 (`worker`) | Cloudflare Workers, Durable Objects (`TankRoomDO`), Vite |
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/home.png" alt="Tank War Home Screen" />
+      <br />
+      <sub><strong>Tactical Blueprint Home</strong> — Live autonomous maze battle background & 1-click solo or room deploy</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/lobby.png" alt="Multiplayer Lobby" />
+      <br />
+      <sub><strong>Multiplayer Lobby</strong> — Invite links, FFA (2–8) or Team (2–4 squads) modes, 4 AI tiers</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/prep.png" alt="10-Dimension Build & Tank Brain Prep" />
+      <br />
+      <sub><strong>Secret Prep Deck</strong> — 10-axis Radar, 30 Badges (Bronze/Silver/HoF), Interest Economy & 5-axis Tank Brain</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/battle.png" alt="Real-Time 2D Maze Battle" />
+      <br />
+      <sub><strong>Real-Time Maze Arena</strong> — Checkpoints, respec chests, destructible walls, turrets & live kill feed</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 快速开始
+## ✨ Key Features
 
-### 环境要求
+- **10 Attributes & 30 Transformative Badges**: Invest points across **Firepower, Ballistics, Fire Rate, Mobility, Armor, Tactics, Precision, EMP, Engineering, and Sustain**. Thresholds at `3 / 6 / 9` unlock **Bronze / Silver / Hall of Fame (HoF)** perks—from wall-breaching shells and magnetic ricochets to mini sentry turrets and EMP overloads.
+- **5-Axis "Tank Brain" AI Configurator**: Tune how your autonomous tank thinks via **Primary Goal**, **Engage Stance**, **Target Priority**, **Low-HP Reaction**, and **Team Synergy**.
+- **Auto-Battler Economy & Mind Games**: Every commander starts with `100 HP` and `12` opening points. Earn `+1` interest per `10` saved points (up to `+5`), capture map checkpoints (`+1` / `+2`), grab **Respec Chests** for surprise late-game build pivots, and deduce opponents' hidden builds strictly from live combat behavior.
+- **2–8 Player FFA & Team Modes + 10 AI Personas**: Create a shareable room code in one click, or launch solo anytime against **10 distinct AI archetypes** across **4 difficulty tiers** (`Rookie`, `Pro`, `All-Star`, `Hall of Fame`).
+- **20 Verified Procedural Mazes**: Seeded DFS + loop-carved arenas (`12×8` to `15×9`) guaranteed 100% BFS-connected with balanced flanking corridors and 8 fair spawn points.
+- **Dual Backend Architecture**: Run locally/LAN on **Node.js + Express + `ws`**, or deploy globally to **Cloudflare Workers + Durable Objects (SQLite)** with the exact same shared simulation core.
 
-- **Node.js** `>= 20`（推荐 LTS）
+---
+
+## 🎮 Core Mechanics
+
+### Round Loop
+
+```mermaid
+flowchart LR
+    A["Lobby<br/>2-8 Players / AI<br/>FFA or Team"] --> B["Secret Prep (25s)<br/>10-Dim Attributes · 30 Badges<br/>5-Axis Tank Brain · Interest & Respec"]
+    B --> C["30Hz Authoritative Battle<br/>A* Pathing · Ricochet Raycasts<br/>Checkpoints · Chests · Poison Zone"]
+    C --> D["Round Summary<br/>Placements · Commander HP Loss<br/>Base +2 · Kills · MVP/SVP · Interest"]
+    D -->|"Survivors > 1"| B
+    D -->|"Last Survivor / Team"| E["Match End<br/>Build Reveal & Stats"]
+```
+
+### 10-Dimension Attributes & 30 Badges
+
+Each attribute scales linearly from level `0` to `10` and unlocks game-changing badges at **`3` (Bronze)**, **`6` (Silver)**, and **`9` (Hall of Fame)**:
+
+<details>
+<summary><strong>Click to expand the full 10-Attribute & 30-Badge Matrix</strong></summary>
+
+| Attribute | Per-Level Scaling | Level 3 (Bronze) | Level 6 (Silver) | Level 9 (HoF) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Firepower** (`火力`) | `+3` damage (`22 → 52`) | **Armor Piercing**: `+5%` target max HP bonus dmg | **HE Splash**: AoE blast on hit or expiry | **Wall Breaker**: Every 3rd shell destroys inner maze walls |
+| **Ballistics** (`弹道`) | `+8%` shell speed, `+1` bounce / 2 lvls (`2 → 7`) | **Geometry Master**: AI unlocks 2–3 bounce blind-shot prediction | **Ricochet Amp**: `+25%` dmg per bounce (up to 3 stacks) | **Magnetic Curve**: Bounced shells gently home onto nearby foes |
+| **Fire Rate** (`射速`) | `-6%` reload (`1.85s` base), `+1` mag / 3 lvls (`3 → 6`) | **Double Burst**: Quick 2-round burst every 3rd shot | **Fan Barrage**: Fires 3-shell spread (`46%` dmg each) | **Frenzy Reaper**: Kills refill mag & trigger `4s` 2× fire rate |
+| **Mobility** (`机动`) | `+6%` move speed (`120 px/s` base), `+8%` turn speed | **Nimble Evade**: Enhanced AI incoming-shell sidestepping | **Tactical Dash**: Auto short dash every `6s` to dodge/contest | **Phantom Step**: `-20%` hitbox at full speed; blocks 1 direct hit / `5s` |
+| **Armor** (`装甲`) | `+15` max HP (`100 → 250`) | **Blast Liner**: Complete immunity to own ricochets & splash | **Regen Shield**: Regenerate `6 HP/s` after `4s` out of combat | **Unyielding Bastion**: Survive 1 non-poison lethal hit at `1 HP` (`1.25s` invuln + clear bullets) |
+| **Tactics** (`战术`) | `+8%` capture speed (`2.40s` base), `+8%` vision (`260px` base) | **Fast Hack**: `+25%` capture speed; progress held `2s` off-point | **Optical Camo**: Semi-stealth while stationary or capping (`-55%` detect range) | **Prophet Bounty**: Predicts next spawn `3s` early; `+1` extra point per capture |
+| **Precision** (`火控`) | `+3%` crit rate (`0 → 30%`), `-7%` aim jitter | **Steady Aim**: Zero spread while turning/moving; `-18%` recovery | **Weakpoint Crit**: `1.6×` crit dmg; 2× crit rate vs capping or `≥70%` HP foes | **Piercing Sniper**: Every 4th shot is a high-speed piercing beam |
+| **EMP** (`电磁`) | `+2.5%` hit slow (`1.2s`), `+5%` CC resist | **Disrupt Shock**: Hits regress enemy cap by `25%` & slow reload | **EMP Field**: `86px` aura slows nearby enemy move & turn by `20%` | **Overload Pulse**: Every `8s` silences nearby foes (`0.8s`) & clears up to 2 shells |
+| **Engineering** (`工程`) | `-6%` gadget CD, `+10%` gadget dmg & HP | **Proximity Mine**: Plants visible mine every `9s` (max 2, `30%` slow) | **Orbit Shield**: Rotating shield every `8s` blocks 1 incoming shell | **Mini Turret**: Deploys an automated sentry turret at maze junctions |
+| **Sustain** (`续航`) | `+3%` lifesteal (`0 → 30%`), `+3%` poison dmg resist | **Blood Harvest**: Restores `20%` max HP on every tank kill | **Overheal Siphon**: Excess healing converts up to `35 HP` temporary shield | **Blood Surge**: 2× lifesteal below `40%` HP; hits speed up reload |
+
+</details>
+
+### 5-Axis Tank Brain & Economy
+
+| Strategy Axis | Options | Tactical Impact |
+| :--- | :--- | :--- |
+| **Primary Goal** | `Capture` · `Hunt` · `Treasure` · `Balanced` | Controls macro A\* destination priority (checkpoints, enemies, respec chests, or dynamic score) |
+| **Engage Stance** | `Rush` · `Kite` · `Ricochet` · `Stealth` | Governs combat spacing, wall-angle bank-shot positioning, and avoidance |
+| **Target Priority** | `Nearest` · `Low HP` · `Capturing` | Selects focus target when multiple enemies enter sight/radar range |
+| **Low-HP Reaction** | `Survive` · `Berserk` · `Suicide Cap` | Overrides behavior below `30%` HP (disengage, all-in trade, or rush nearest checkpoint) |
+| **Team Synergy** *(Team)* | `Group` · `Split` | Coordinates teammates for crossfire pushes or multi-checkpoint map control |
+
+- **Economy & Streaks**: `12` starting points → `+2` base points per round + `+1` per kill + `+1`/`+2` per checkpoint + `+1` interest per `10` unspent points (max `+5`) + win/loss streak bonuses + `MVP (+2)` / `SVP (+1)` round awards.
+- **Respec Coupons**: Grabbing a mid-round Respec Chest grants a coupon allowing a full attribute refund & pivot during any future prep phase.
+
+---
+
+## 🏗️ Architecture
+
+Tank War runs a **single deterministic TypeScript simulation** (`@tank-war/shared` + `BattleSimulation`) across two interchangeable backends—either a stateful Node.js server or Cloudflare Workers backed by per-room Durable Objects.
+
+```mermaid
+flowchart TB
+    subgraph Client["Frontend (client/)"]
+        UI["React 19 + TypeScript UI<br/>10-Dim Radar · Badge Matrix · Stage Bar"]
+        Canvas["HTML5 Canvas 2D Renderer<br/>Interpolation · VFX · Web Audio SFX"]
+    end
+
+    subgraph Shared["Shared Core (shared/)"]
+        Config["Attributes, 30 Badges & 10 AI Personas"]
+        Mazes["20 Deterministic BFS-Verified Mazes"]
+        Proto["Typed WebSocket Protocol"]
+    end
+
+    subgraph NodeBackend["Self-Hosted Runtime (server/)"]
+        Express["Express 4 + ws Server"]
+        RM["RoomManager + BattleSimulation (30Hz)"]
+    end
+
+    subgraph EdgeBackend["Edge Runtime (worker/)"]
+        CFW["Cloudflare Worker Router"]
+        DO["TankRoomDO (Durable Object + SQLite)"]
+    end
+
+    Client <-->|"HTTP / WebSocket"| Express
+    Client <-->|"HTTP / WebSocket"| CFW
+    CFW --> DO
+    Client --> Shared
+    Express --> RM --> Shared
+    DO --> Shared
+```
+
+### Workspace Layout
+
+```text
+Tank War/
+├── client/                  # React 19 + Vite frontend, 10-dim radar, Canvas 2D & Web Audio SFX
+├── server/                  # Node.js Express + ws server, RoomManager, 30Hz physics & AI engine
+├── shared/                  # Shared types, 10-attr/30-badge config, 20 maze generators & WS protocol
+├── worker/                  # Cloudflare Workers + Durable Objects (TankRoomDO) edge backend
+├── scripts/                 # Windows launcher (launch.ps1) & Cloudflare deploy script
+├── docs/images/             # README screenshots & visual assets
+├── .github/                 # CI workflow, issue forms & PR template
+├── GAME_DESIGN.md           # Original Game Design Document (GDD v1.0 baseline)
+└── package.json             # npm workspaces root configuration
+```
+
+---
+
+## 🚀 Quick Start
+
+### Prerequisites
+
+- **Node.js** `>= 20` (LTS recommended)
 - **npm** `>= 10`
 
-### 1. 安装依赖
+### 1. Clone & Install
 
 ```bash
+git clone https://github.com/SynCheng/tank-war.git
+cd tank-war
 npm install
 ```
 
-### 2. 开发模式运行
+### 2. Development Mode (Hot Reload)
 
-同时启动后端服务（默认端口 `3001`）与前端 Vite 开发服务器（默认端口 `5173`，自动代理 `/api` 与 `/ws`）：
+Starts both the Node.js backend (`:3001`) and Vite dev server (`:5173`, proxying `/api` and `/ws`):
 
 ```bash
 npm run dev
 ```
 
-启动后访问：`http://localhost:5173`
+Open `http://localhost:5173` in your browser.
 
-### 3. 生产构建与本地启动
+### 3. Production Build & Start
 
 ```bash
 npm run build
 npm run start
 ```
 
-生产模式下由 Node 服务端统一托管静态前端与 WebSocket，默认访问：`http://localhost:3001`（可通过环境变量 `PORT` 自定义端口）。
+Serves the compiled frontend and WebSocket server on `http://localhost:3001` (configurable via `PORT` in `.env`, see [`.env.example`](.env.example)).
 
-### Windows 一键启动脚本
+### Windows One-Click Launchers
 
-仓库根目录提供了面向 Windows 的批处理脚本（基于 `scripts/launch.ps1`）：
+Double-click scripts in the project root (powered by [`scripts/launch.ps1`](scripts/launch.ps1)) print both `localhost` and LAN IPv4 invite addresses:
 
-- `启动坦克大战.bat` — 自动检查依赖/构建并启动本地服务，输出本机与局域网联机地址
-- `重新构建并启动.bat` — 强制重新编译后重启服务
-- `停止坦克大战.bat` — 停止占用的本地服务进程
+- `启动坦克大战.bat` — Auto-checks dependencies/build and launches the server + browser
+- `重新构建并启动.bat` — Stops existing instance, rebuilds, and restarts
+- `停止坦克大战.bat` — Stops the running local server
 
 ---
 
-## 测试与平衡性基准
+## 🧪 Testing & Balance Benchmarks
 
 ```bash
-# 运行房间管理回归测试、战斗模拟单元测试与多迷宫无头对抗测试
+# Run RoomManager, BattleSimulation unit tests & multi-maze headless simulations
 npm run test:sim
 
-# 运行流派平衡性基准测试
+# Run 10-attribute early/late HoF build balance benchmark
 npm run bench:sim
 
-# 检查 Cloudflare Worker 类型
+# Typecheck Cloudflare Worker & Durable Object bindings
 npm run typecheck -w worker
 ```
 
 ---
 
-## 部署至 Cloudflare Workers（可选）
+## ☁️ Deploy to Cloudflare Workers
 
-项目内置了完整的 Cloudflare Workers + Durable Objects 配置（[worker/cloudflare.config.ts](worker/cloudflare.config.ts)）。
+Tank War ships with a ready-to-deploy **Cloudflare Workers + Durable Objects (SQLite)** setup in [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts).
 
-> 部署前请根据你自己的域名情况修改 `worker/cloudflare.config.ts` 中的 `domains` 字段（或移除自定义域名仅使用 `workers.dev`）。
+> Update or remove the `domains` field in `worker/cloudflare.config.ts` if you want to deploy strictly to your `*.workers.dev` subdomain.
 
 ```bash
-# 本地启动 Cloudflare Worker 开发环境
+# Run local Cloudflare Worker dev server
 npm run dev:cf
 
-# 构建 Worker 与前端资源
+# Build shared, client, and worker bundles
 npm run build:cf
 
-# 登录 Cloudflare 后执行部署
+# Authenticate with Cloudflare and deploy
 npx cf login
 npm run deploy:cf
 ```
 
 ---
 
-## 目录结构
+## 🤝 Contributing
 
-```text
-Tank War/
-├── client/          # React + Canvas 前端界面、十维雷达图、徽章预览与音效
-├── server/          # Node.js Express + WebSocket 服务、房间管理与物理/AI 演算引擎
-├── shared/          # 前后端共享类型、10 维数值配置、20 张迷宫生成与通信协议
-├── worker/          # Cloudflare Workers + Durable Objects 边缘房间实现
-├── scripts/         # Windows 启动脚本与 Cloudflare 部署脚本
-├── GAME_DESIGN.md   # 游戏设计文档（GDD）
-├── package.json     # npm workspaces 根配置
-└── LICENSE          # MIT 开源协议
-```
+Contributions are always welcome! Please check [`CONTRIBUTING.md`](CONTRIBUTING.md) for development guidelines, testing checklists, and where gameplay modules live.
 
 ---
 
-## 开源协议
+## 📄 License
 
-本项目基于 [MIT License](LICENSE) 开源。
+Distributed under the [MIT License](LICENSE). Copyright © 2026 Siyuan Cheng.
+
+<div align="center">
+  <sub>If you enjoy Tank War or find its deterministic Canvas + Durable Objects architecture useful, consider giving the repo a ⭐!</sub>
+</div>

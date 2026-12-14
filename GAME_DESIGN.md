@@ -1,6 +1,6 @@
 # Tank War：策略自走棋坦克大战 — 游戏设计文档（GDD v1.0）
 
-> **文档定位**：本项目开发前的核心设计基线，涵盖玩法规则、策略大脑、2K 属性与徽章体系、地图与经济数值模型、以及网页联机技术架构建议。所有数值均为初版基准，可在后续原型试玩阶段微调。
+> **文档定位**：本项目开发前的初版设计基线（6 维属性 / 18 枚徽章架构）。当前代码仓库已迭代至 **10 维属性 + 30 枚徽章 + 双后端（Node.js / Cloudflare Durable Objects）** 完整实现，最新规则请以 [`README.md`](README.md) / [`README.zh-CN.md`](README.zh-CN.md) 与 [`shared/src/config.ts`](shared/src/config.ts) 为准。
 
 ---
 

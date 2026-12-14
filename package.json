@@ -3,7 +3,28 @@
   "version": "1.0.0",
   "private": true,
   "license": "MIT",
+  "author": "Siyuan Cheng",
   "description": "Tank War: NBA 2K Build + Auto-Battler Maze Tank Strategy Game",
+  "homepage": "https://tankwar.bond",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SynCheng/tank-war.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SynCheng/tank-war/issues"
+  },
+  "keywords": [
+    "tank-war",
+    "auto-battler",
+    "strategy-game",
+    "multiplayer",
+    "websocket",
+    "canvas-game",
+    "react",
+    "typescript",
+    "cloudflare-workers",
+    "durable-objects"
+  ],
   "workspaces": [
     "shared",
     "server",

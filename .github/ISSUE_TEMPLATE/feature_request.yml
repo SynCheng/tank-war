@@ -1,0 +1,29 @@
+name: Feature / Balance Request
+description: Propose a new badge, AI persona, maze mechanic, or UI improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Attributes & Badges Balance
+        - Tank Brain AI & Pathfinding
+        - Maze & Dynamic Events
+        - UI / UX & Visuals
+        - Multiplayer & Infrastructure
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the feature or balance adjustment and why it improves the game.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Benchmark Notes (optional)
+      description: Any relevant simulation results (`npm run bench:sim`) or design alternatives.

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Play Live Demo
+    url: https://tankwar.bond
+    about: Try the latest deployed version of Tank War directly in your browser.
