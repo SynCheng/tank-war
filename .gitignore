@@ -1,0 +1,17 @@
+node_modules
+dist
+.DS_Store
+*.log
+*.tsbuildinfo
+.cf
+.cloudflare
+.wrangler
+.vite
+.env
+.env.*
+!.env.example
+
+# Local review/optimization notes & large source artwork
+Tank War.png
+TankWar-*.md
+tankwar-optimization-guide.md

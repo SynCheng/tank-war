@@ -1,0 +1,21 @@
+{
+  "name": "@tank-war/worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "node ../scripts/deploy-cf.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tank-war/shared": "*"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.3",
+    "@cloudflare/workers-types": "^5.20261210.1",
+    "typescript": "^5.7.3",
+    "vite": "^7.3.8"
+  }
+}

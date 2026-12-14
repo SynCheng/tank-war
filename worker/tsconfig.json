@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["@cloudflare/workers-types"],
+    "lib": ["ES2022", "WebWorker"]
+  },
+  "include": [
+    "src/**/*.ts",
+    "../server/src/roomManager.ts",
+    "../server/src/wsDispatcher.ts",
+    "../server/src/engine/**/*.ts"
+  ]
+}

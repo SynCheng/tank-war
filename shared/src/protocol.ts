@@ -1,0 +1,73 @@
+import type {
+  AiPersonaId,
+  Attributes,
+  BattleSnapshot,
+  BrainStrategy,
+  GameMode,
+  RoomConfig,
+  RoomStatePayload,
+} from './types.js';
+
+export const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const ROOM_CODE_LENGTH = 4;
+export const WS_MAX_MESSAGE_BYTES = 8192;
+export const WS_MAX_MESSAGES_PER_SEC = 30;
+export const IDLE_ROOM_TIMEOUT_MS = 15 * 60 * 1000;
+
+export const WS_CLOSE_CODES = {
+  NORMAL: 1000,
+  ROOM_NOT_FOUND: 4004,
+  IDLE_TIMEOUT: 4008,
+  SESSION_REPLACED: 4009,
+  RATE_LIMITED: 4029,
+  INVALID_ROOM_CODE: 4400,
+} as const;
+
+export function normalizeRoomCode(raw: string): string {
+  return raw.trim().toUpperCase();
+}
+
+export function isValidRoomCode(raw: string): boolean {
+  return /^[A-Z0-9]{4,6}$/.test(normalizeRoomCode(raw));
+}
+
+export type ClientMessage =
+  | { type: 'room:create'; name: string }
+  | { type: 'room:quickSolo'; name: string; botCount?: number; mode?: GameMode }
+  | {
+      type: 'room:join';
+      roomCode: string;
+      name: string;
+      reconnectPlayerId?: string;
+      reconnectToken?: string;
+    }
+  | { type: 'room:leave' }
+  | { type: 'room:updateConfig'; partial: Partial<RoomConfig> }
+  | { type: 'room:addBot'; personaId?: AiPersonaId }
+  | { type: 'room:removeBot'; botId: string }
+  | { type: 'room:setTeam'; targetId: string; teamId: number }
+  | { type: 'room:start' }
+  | { type: 'room:returnLobby' }
+  | {
+      type: 'prep:updateBuild';
+      attributes: Attributes;
+      strategy: BrainStrategy;
+      round?: number;
+      opId?: string;
+    }
+  | { type: 'prep:useRespec'; round?: number; opId?: string }
+  | { type: 'prep:setReady'; ready: boolean; round?: number; buildVersion?: number }
+  | { type: 'round:skipSummary'; round?: number }
+  | { type: 'ping'; ts?: number };
+
+export type ServerMessage =
+  | { type: 'room:state'; payload: RoomStatePayload }
+  | { type: 'battle:snapshot'; snapshot: BattleSnapshot }
+  | { type: 'room:error'; message: string }
+  | { type: 'pong'; ts?: number };
+
+export interface CreateRoomApiResponse {
+  ok: boolean;
+  roomCode?: string;
+  message?: string;
+}

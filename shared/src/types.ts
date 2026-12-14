@@ -1,0 +1,526 @@
+export type AttrKey =
+  | 'firepower'
+  | 'ballistics'
+  | 'fireRate'
+  | 'mobility'
+  | 'armor'
+  | 'tactics'
+  | 'precision'
+  | 'emp'
+  | 'engineering'
+  | 'sustain';
+
+export type Attributes = Record<AttrKey, number>;
+
+export type BadgeTier = 'bronze' | 'silver' | 'hof';
+
+export type BadgeId =
+  | 'armor_piercing'
+  | 'he_splash'
+  | 'wall_breaker'
+  | 'geometry_master'
+  | 'ricochet_amp'
+  | 'magnetic_curve'
+  | 'double_burst'
+  | 'fan_barrage'
+  | 'frenzy_reaper'
+  | 'nimble_evade'
+  | 'tactical_dash'
+  | 'phantom_step'
+  | 'blast_liner'
+  | 'regen_shield'
+  | 'unyielding_bastion'
+  | 'fast_hack'
+  | 'optical_camo'
+  | 'prophet_bounty'
+  | 'steady_aim'
+  | 'weakpoint_crit'
+  | 'piercing_sniper'
+  | 'disrupt_shock'
+  | 'emp_field'
+  | 'overload_pulse'
+  | 'proximity_mine'
+  | 'orbit_shield'
+  | 'mini_turret'
+  | 'blood_harvest'
+  | 'overheal_siphon'
+  | 'blood_surge';
+
+export interface BadgeDef {
+  id: BadgeId;
+  attr: AttrKey;
+  threshold: 3 | 6 | 9;
+  tier: BadgeTier;
+  name: string;
+  shortDesc: string;
+  desc: string;
+}
+
+export type PrimaryGoal = 'capture' | 'hunt' | 'treasure' | 'balanced';
+export type EngageStance = 'rush' | 'kite' | 'ricochet' | 'stealth';
+export type TargetPriority = 'nearest' | 'low_hp' | 'capturing';
+export type LowHpReaction = 'survive' | 'berserk' | 'suicide_cap';
+export type TeamSynergy = 'group' | 'split';
+
+export interface BrainStrategy {
+  primaryGoal: PrimaryGoal;
+  engageStance: EngageStance;
+  targetPriority: TargetPriority;
+  lowHpReaction: LowHpReaction;
+  teamSynergy: TeamSynergy;
+}
+
+export type GameMode = 'ffa' | 'team';
+
+export type AiDifficulty = 'rookie' | 'pro' | 'all_star' | 'hof';
+
+export type AiPersonaId =
+  | 'aggressive_shooter'
+  | 'checkpoint_rat'
+  | 'heavy_juggernaut'
+  | 'ricochet_mage'
+  | 'speed_phantom'
+  | 'balanced_tactician'
+  | 'sniper_precision'
+  | 'emp_controller'
+  | 'turret_engineer'
+  | 'vampire_brawler';
+
+export interface RoomConfig {
+  mode: GameMode;
+  prepDurationSec: number;
+  respecChestForTeam: boolean;
+  teamCount: number; // 2, 3, or 4
+  aiDifficulty: AiDifficulty;
+}
+
+export type RoomPhase = 'lobby' | 'prep' | 'battle' | 'round_end' | 'match_end';
+
+export interface RevealedBuild {
+  attributes: Attributes;
+  strategy: BrainStrategy;
+  archetypeTitle: string;
+  badges: BadgeId[];
+}
+
+export interface PlayerPublicState {
+  id: string;
+  name: string;
+  isBot: boolean;
+  botPersona?: AiPersonaId;
+  isHost: boolean;
+  connected: boolean;
+  color: string;
+  teamId: number | null;
+  commanderHp: number;
+  aliveInMatch: boolean;
+  ready: boolean;
+  skipSummaryReady?: boolean;
+  respecCoupons: number;
+  totalPointsEarned: number;
+  killsTotal: number;
+  assistsTotal: number;
+  capturesTotal: number;
+  damageTotal: number;
+  winStreak: number;
+  lossStreak: number;
+  revealedBuild?: RevealedBuild;
+}
+
+export interface PlayerPrivateState {
+  attributes: Attributes;
+  lockedAttributes: Attributes;
+  strategy: BrainStrategy;
+  availablePoints: number;
+  lockedInterestPoints: number;
+  winStreak: number;
+  lossStreak: number;
+  respecCoupons: number;
+  archetypeTitle: string;
+  badges: BadgeId[];
+  reconnectToken: string;
+  buildVersion: number;
+  lastAckOpId?: string;
+}
+
+export interface TeamPublicState {
+  teamId: number;
+  name: string;
+  color: string;
+  commanderHp: number;
+  aliveInMatch: boolean;
+}
+
+export interface RoomStatePayload {
+  roomCode: string;
+  phase: RoomPhase;
+  round: number;
+  phaseEndsAt: number; // epoch ms
+  config: RoomConfig;
+  players: PlayerPublicState[];
+  teams: TeamPublicState[];
+  selfId: string;
+  selfPrivate?: PlayerPrivateState;
+  currentMazeId?: number;
+  lastRoundSummary?: RoundSummary;
+  champion?: {
+    isTeam: boolean;
+    id: string;
+    name: string;
+    color: string;
+  };
+}
+
+export interface WallSegment {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  orientation: 'h' | 'v';
+  row: number;
+  col: number;
+  destructible: boolean;
+}
+
+export interface SpawnPoint {
+  x: number;
+  y: number;
+  angle: number;
+}
+
+export interface GridPoint {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+}
+
+export type MazeTerrainTag = 'corridor' | 'ricochet' | 'hub' | 'balanced';
+
+export interface MazeDef {
+  id: number;
+  name: string;
+  cols: number;
+  rows: number;
+  cellSize: number;
+  width: number;
+  height: number;
+  walls: WallSegment[];
+  spawns: SpawnPoint[];
+  junctions: GridPoint[];
+  terrainTag?: MazeTerrainTag;
+  terrainLabel?: string;
+}
+
+export interface TankSnap {
+  id: string;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  angle: number;
+  turretAngle: number;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  ammo: number;
+  maxAmmo: number;
+  cloaked: boolean;
+  invulnerable: boolean;
+  dashActive: boolean;
+  frenzyActive: boolean;
+  frenzyPending?: boolean;
+  regenActive: boolean;
+  overhealShield?: number;
+  slowed?: boolean;
+  silenced?: boolean;
+  empFieldActive?: boolean;
+  orbitShieldAngle?: number | null;
+  radius: number;
+  killsThisRound: number;
+  capturesThisRound: number;
+  lastHitAge: number;
+  lastFireAge: number;
+}
+
+export interface BulletSnap {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  bounces: number;
+  isWallBreaker: boolean;
+  isHoming: boolean;
+  isExplosive: boolean;
+  isSniperBeam?: boolean;
+  isCrit?: boolean;
+  isTurretShot?: boolean;
+  color: string;
+}
+
+export interface MineSnap {
+  id: number;
+  ownerId: string;
+  x: number;
+  y: number;
+  radius: number;
+  color: string;
+  armed: boolean;
+}
+
+export interface TurretSnap {
+  id: number;
+  ownerId: string;
+  x: number;
+  y: number;
+  turretAngle: number;
+  hp: number;
+  maxHp: number;
+  color: string;
+}
+
+export interface GoldenWarningSnap {
+  x: number;
+  y: number;
+  inSec: number;
+}
+
+export interface CheckpointSnap {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  kind: 'normal' | 'golden';
+  points: number;
+  progress: number; // 0..1
+  capturingColor: string | null;
+  contested: boolean;
+  teamBoosted?: boolean;
+}
+
+export interface ChestSnap {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface PoisonSnap {
+  active: boolean;
+  warningSec: number;
+  centerX: number;
+  centerY: number;
+  currentRadius: number;
+  dps: number;
+}
+
+export type VfxType =
+  | 'fire'
+  | 'ricochet'
+  | 'explosion'
+  | 'wall_break'
+  | 'shield_pop'
+  | 'dash'
+  | 'phantom_dodge'
+  | 'capture_done'
+  | 'chest_open'
+  | 'kill'
+  | 'crit_hit'
+  | 'sniper_beam'
+  | 'emp_pulse'
+  | 'mine_boom'
+  | 'shield_block'
+  | 'turret_deploy'
+  | 'lifesteal';
+
+export interface VfxEvent {
+  id: number;
+  type: VfxType;
+  x: number;
+  y: number;
+  x2?: number;
+  y2?: number;
+  radius?: number;
+  color?: string;
+  text?: string;
+  actorId?: string;
+  targetId?: string;
+  subKind?: 'emp_disrupt' | 'emp_overload' | 'golden_capture' | 'shield_gain' | 'hp_heal';
+}
+
+export type KillCause =
+  | 'direct'
+  | 'ricochet'
+  | 'splash'
+  | 'self_ricochet'
+  | 'self_splash'
+  | 'poison'
+  | 'mine'
+  | 'turret'
+  | 'sniper';
+
+export interface KillFeedItem {
+  id: number;
+  text: string;
+  color: string;
+  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn';
+  actorId?: string;
+  targetId?: string;
+  cause?: KillCause;
+  bounces?: number;
+  isTeamAssist?: boolean;
+}
+
+export interface ProphetHint {
+  kind: 'normal' | 'golden' | 'chest';
+  x: number;
+  y: number;
+  inSec: number;
+}
+
+export interface WreckSnap {
+  x: number;
+  y: number;
+  angle: number;
+  color: string;
+}
+
+export interface PostBattleBanner {
+  winnerName: string;
+  winnerColor: string;
+  reason: 'elimination' | 'timeout';
+  remainingSec: number;
+  totalSec: number;
+}
+
+export type BattleScheduleTier = 'standard' | 'late_multi' | 'late_duel';
+
+export interface BattleSnapshot {
+  seq: number;
+  tickRate: number;
+  round: number;
+  elapsedSec: number;
+  mazeId: number;
+  mazeName: string;
+  mazeTerrainLabel?: string;
+  scheduleTier?: BattleScheduleTier;
+  width: number;
+  height: number;
+  destroyedWallIds: string[];
+  tanks: TankSnap[];
+  bullets: BulletSnap[];
+  checkpoints: CheckpointSnap[];
+  chests: ChestSnap[];
+  mines?: MineSnap[];
+  turrets?: TurretSnap[];
+  goldenWarning?: GoldenWarningSnap;
+  wrecks: WreckSnap[];
+  poison: PoisonSnap;
+  vfx: VfxEvent[];
+  killFeed: KillFeedItem[];
+  prophetHints?: ProphetHint[];
+  postBattleBanner?: PostBattleBanner;
+}
+
+export interface RoundPlayerBreakdown {
+  playerId: string;
+  playerName: string;
+  color: string;
+  kills: number;
+  assists: number;
+  captures: number;
+  capturePoints: number;
+  damageDealt: number;
+  roundScore: number;
+  pointsInterest: number;
+  pointsStreak: number;
+  pointsAward: number;
+  pointsTotalGained: number;
+  award?: 'mvp' | 'svp';
+  streakKind?: 'win' | 'loss';
+  streakCount: number;
+  deathCause?: KillCause;
+}
+
+export interface RoundPlacementEntry {
+  rank: number;
+  id: string; // playerId or `team_${teamId}`
+  name: string;
+  color: string;
+  isTeam: boolean;
+  previousHp: number;
+  hpLost: number;
+  remainingHp: number;
+  eliminatedNow: boolean;
+  pointsBase: number;
+  pointsInterest: number;
+  pointsStreak: number;
+  pointsCapture: number;
+  pointsKill: number;
+  pointsAward: number;
+  pointsTotalGained: number;
+  killsThisRound: number;
+  assistsThisRound: number;
+  capturesThisRound: number;
+  chestsThisRound: number;
+  damageDealt: number;
+  wallsBroken: number;
+  teamAssistCaptures?: number;
+  roundScore?: number;
+  award?: 'mvp' | 'svp';
+  streakKind?: 'win' | 'loss';
+  streakCount?: number;
+  memberBreakdowns?: RoundPlayerBreakdown[];
+  deathCause?: KillCause;
+  highlights: string[];
+  revealedBuilds?: Array<{
+    playerId: string;
+    playerName: string;
+    color: string;
+    build: RevealedBuild;
+  }>;
+}
+
+export interface RoundAwardInfo {
+  playerId: string;
+  playerName: string;
+  color: string;
+  score: number;
+  bonusPoints: number;
+}
+
+export interface RoundSummary {
+  round: number;
+  mazeName: string;
+  mazeTerrainLabel?: string;
+  durationSec: number;
+  winnerName: string;
+  winnerColor: string;
+  mvp?: RoundAwardInfo;
+  svp?: RoundAwardInfo;
+  placements: RoundPlacementEntry[];
+}
+
+export interface ComputedTankStats {
+  maxHp: number;
+  bulletDamage: number;
+  bulletSpeed: number;
+  maxBounces: number;
+  reloadInterval: number;
+  maxAmmo: number;
+  moveSpeed: number;
+  turnSpeed: number;
+  captureSpeedMult: number;
+  visionRange: number;
+  critChance: number;
+  critMult: number;
+  aimSpreadMult: number;
+  hitSlowPct: number;
+  debuffResist: number;
+  gadgetCdMult: number;
+  gadgetPowerMult: number;
+  lifestealPct: number;
+  poisonResistPct: number;
+  badges: Set<BadgeId>;
+}

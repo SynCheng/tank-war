@@ -1,0 +1,372 @@
+import type { VfxEvent, VfxType } from '@tank-war/shared';
+
+class SoundEngine {
+  private ctx: AudioContext | null = null;
+  private noiseBuf: AudioBuffer | null = null;
+  private muted =
+    typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_muted') === '1';
+  private lastPlayed = new Map<string, number>();
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  toggleMute(): boolean {
+    this.muted = !this.muted;
+    try {
+      window.localStorage?.setItem('tankwar_muted', this.muted ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    return this.muted;
+  }
+
+  private ensureCtx(): AudioContext | null {
+    if (this.muted) return null;
+    if (!this.ctx && typeof window !== 'undefined') {
+      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AC) this.ctx = new AC();
+    }
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  private throttle(key: string, minMs: number, priority = false): boolean {
+    const now = performance.now();
+    const effectiveMin = priority ? Math.min(20, Math.round(minMs * 0.25)) : minMs;
+    const prev = this.lastPlayed.get(key) ?? 0;
+    if (now - prev < effectiveMin) return false;
+    this.lastPlayed.set(key, now);
+    return true;
+  }
+
+  playVfx(type: VfxType, opts?: { priority?: boolean; subKind?: VfxEvent['subKind'] }): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+
+    const prio = Boolean(opts?.priority);
+    const subKind = opts?.subKind;
+    const t = ctx.currentTime;
+    switch (type) {
+      case 'fire': {
+        if (!this.throttle('fire', 55, prio)) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(190, t);
+        osc.frequency.exponentialRampToValueAtTime(55, t + 0.08);
+        gain.gain.setValueAtTime(prio ? 0.12 : 0.095, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.095);
+        break;
+      }
+      case 'ricochet': {
+        if (!this.throttle('ricochet', 45, prio)) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880 + Math.random() * 240, t);
+        osc.frequency.exponentialRampToValueAtTime(420, t + 0.055);
+        gain.gain.setValueAtTime(0.06, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.065);
+        break;
+      }
+      case 'explosion': {
+        if (!this.throttle('explosion', 85, prio)) return;
+        this.playNoiseBurst(ctx, 0.17, 0.14, 210);
+        break;
+      }
+      case 'wall_break': {
+        if (!this.throttle('wall_break', 90, prio)) return;
+        // Distinct dual-layer masonry crack + low rubble crumble
+        this.playNoiseBurst(ctx, 0.08, 0.19, 900);
+        this.playNoiseBurst(ctx, 0.24, 0.17, 260);
+        break;
+      }
+      case 'kill': {
+        if (!this.throttle('kill', 90, prio)) return;
+        this.playNoiseBurst(ctx, 0.28, prio ? 0.24 : 0.2, 180);
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(140, t);
+        osc.frequency.exponentialRampToValueAtTime(40, t + 0.24);
+        gain.gain.setValueAtTime(prio ? 0.16 : 0.13, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.26);
+        break;
+      }
+      case 'capture_done': {
+        if (subKind === 'golden_capture') {
+          this.playChime(ctx, [523.25, 659.25, 783.99, 1046.5], 0.055, 0.14);
+        } else {
+          this.playChime(ctx, [523.25, 659.25, 783.99], 0.065, 0.12);
+        }
+        break;
+      }
+      case 'chest_open': {
+        // Mechanical latch click + golden unlock arpeggio
+        this.playChime(ctx, [440, 659.25, 880, 1174.66], 0.055, 0.12);
+        break;
+      }
+      case 'shield_pop': {
+        // Authoritative bass impact + rising protective chime
+        const sub = ctx.createOscillator();
+        const subGain = ctx.createGain();
+        sub.type = 'triangle';
+        sub.frequency.setValueAtTime(160, t);
+        sub.frequency.exponentialRampToValueAtTime(55, t + 0.18);
+        subGain.gain.setValueAtTime(0.16, t);
+        subGain.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+        sub.connect(subGain).connect(ctx.destination);
+        sub.start(t);
+        sub.stop(t + 0.21);
+
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(340, t);
+        osc.frequency.exponentialRampToValueAtTime(980, t + 0.2);
+        gain.gain.setValueAtTime(0.15, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.25);
+        break;
+      }
+      case 'dash': {
+        if (!this.throttle('dash', 100)) return;
+        // Wind-cut dash sweep
+        this.playNoiseBurst(ctx, 0.1, 0.07, 1400);
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(320, t);
+        osc.frequency.exponentialRampToValueAtTime(760, t + 0.09);
+        gain.gain.setValueAtTime(0.07, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.11);
+        break;
+      }
+      case 'phantom_dodge': {
+        if (!this.throttle('phantom_dodge', 100)) return;
+        // Distinct crystalline phase-shift double blip
+        this.playChime(ctx, [980, 1480], 0.04, 0.08);
+        break;
+      }
+      case 'crit_hit': {
+        if (!this.throttle('crit_hit', 75, prio)) return;
+        this.playChime(ctx, [880, 1320], 0.03, 0.09);
+        break;
+      }
+      case 'sniper_beam': {
+        if (!this.throttle('sniper_beam', 85, prio)) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(1100, t);
+        osc.frequency.exponentialRampToValueAtTime(220, t + 0.13);
+        gain.gain.setValueAtTime(0.11, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.15);
+        break;
+      }
+      case 'emp_pulse': {
+        const isDisrupt = subKind === 'emp_disrupt';
+        if (!this.throttle(isDisrupt ? 'emp_disrupt' : 'emp_pulse', isDisrupt ? 95 : 120, prio)) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = isDisrupt ? 'triangle' : 'sine';
+        osc.frequency.setValueAtTime(isDisrupt ? 920 : 620, t);
+        osc.frequency.exponentialRampToValueAtTime(isDisrupt ? 340 : 110, t + (isDisrupt ? 0.11 : 0.22));
+        gain.gain.setValueAtTime(isDisrupt ? 0.09 : 0.13, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + (isDisrupt ? 0.12 : 0.23));
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + (isDisrupt ? 0.13 : 0.24));
+        break;
+      }
+      case 'mine_boom': {
+        if (!this.throttle('mine_boom', 90, prio)) return;
+        this.playNoiseBurst(ctx, 0.2, 0.17, 190);
+        break;
+      }
+      case 'shield_block': {
+        if (!this.throttle('shield_block', 90, prio)) return;
+        this.playChime(ctx, [520, 780], 0.035, 0.09);
+        break;
+      }
+      case 'turret_deploy': {
+        if (!this.throttle('turret_deploy', 120, prio)) return;
+        this.playChime(ctx, [330, 440, 587], 0.04, 0.07);
+        break;
+      }
+      case 'lifesteal': {
+        if (!this.throttle('lifesteal', 110, prio)) return;
+        this.playChime(ctx, [494, 659], 0.04, 0.07);
+        break;
+      }
+    }
+  }
+
+  playPoisonWarning(): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('poison_warn', 1500)) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(195, t);
+    osc.frequency.linearRampToValueAtTime(155, t + 0.26);
+    gain.gain.setValueAtTime(0.11, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.3);
+  }
+
+  private playChime(ctx: AudioContext, freqs: number[], step: number, vol: number): void {
+    const base = ctx.currentTime;
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const st = base + idx * step;
+      osc.frequency.setValueAtTime(f, st);
+      gain.gain.setValueAtTime(vol, st);
+      gain.gain.exponentialRampToValueAtTime(0.001, st + 0.22);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(st);
+      osc.stop(st + 0.24);
+    });
+  }
+
+  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuf && this.noiseBuf.sampleRate === ctx.sampleRate) {
+      return this.noiseBuf;
+    }
+    const len = Math.floor(ctx.sampleRate * 0.5);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    this.noiseBuf = buf;
+    return buf;
+  }
+
+  private playNoiseBurst(ctx: AudioContext, duration: number, vol: number, filterFreq: number): void {
+    const src = ctx.createBufferSource();
+    src.buffer = this.getNoiseBuffer(ctx);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(filterFreq, ctx.currentTime);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(vol, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+
+    src.connect(filter).connect(gain).connect(ctx.destination);
+    src.start(ctx.currentTime, 0, duration);
+  }
+
+  playUiTick(isUp = true): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('ui_tick', 28)) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(isUp ? 520 : 410, t);
+    osc.frequency.exponentialRampToValueAtTime(isUp ? 680 : 300, t + 0.045);
+    gain.gain.setValueAtTime(0.045, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.055);
+  }
+
+  playBadgeUnlock(tier: 'bronze' | 'silver' | 'hof'): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    if (tier === 'bronze') {
+      this.playChime(ctx, [440, 554.37], 0.065, 0.09);
+    } else if (tier === 'silver') {
+      this.playChime(ctx, [523.25, 659.25, 783.99], 0.06, 0.10);
+    } else {
+      // Hall of Fame Purple badge celebratory arpeggio
+      this.playChime(ctx, [587.33, 739.99, 880, 1174.66], 0.06, 0.12);
+    }
+  }
+
+  playCountdownTick(urgent = false): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('cd_tick', 250)) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(urgent ? 880 : 620, t);
+    gain.gain.setValueAtTime(urgent ? 0.075 : 0.04, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.055);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.06);
+  }
+
+  playRoundResult(isWin: boolean): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    if (isWin) {
+      this.playChime(ctx, [523.25, 659.25, 783.99, 1046.5], 0.075, 0.11);
+    } else {
+      this.playChime(ctx, [392.0, 329.63, 261.63], 0.09, 0.085);
+    }
+  }
+
+  playHpDrop(hasElimination = false): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(210, t);
+    osc.frequency.exponentialRampToValueAtTime(68, t + 0.16);
+    gain.gain.setValueAtTime(0.11, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.19);
+
+    if (hasElimination) {
+      const stampAt = t + 0.48;
+      const sub = ctx.createOscillator();
+      const sGain = ctx.createGain();
+      sub.type = 'sawtooth';
+      sub.frequency.setValueAtTime(115, stampAt);
+      sub.frequency.exponentialRampToValueAtTime(42, stampAt + 0.24);
+      sGain.gain.setValueAtTime(0.11, stampAt);
+      sGain.gain.exponentialRampToValueAtTime(0.001, stampAt + 0.25);
+      sub.connect(sGain).connect(ctx.destination);
+      sub.start(stampAt);
+      sub.stop(stampAt + 0.26);
+    }
+  }
+}
+
+export const sfx = new SoundEngine();

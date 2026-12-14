@@ -1,0 +1,1227 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ATTR_KEYS,
+  ATTRIBUTES_META,
+  type Attributes,
+  type AttrKey,
+  type BadgeDef,
+  BADGES,
+  type BrainStrategy,
+  computeInterestPoints,
+  computeTankStats,
+  DEFAULT_ATTRIBUTES,
+  GAME_CONSTANTS,
+  generate2KArchetype,
+  type RoomStatePayload,
+  STRATEGY_META,
+  sumAttributes,
+} from '@tank-war/shared';
+import {
+  AlertTriangle,
+  Award,
+  Brain,
+  CheckCircle2,
+  Clock,
+  Eye,
+  RotateCcw,
+  Shield,
+  Sparkles,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { sfx } from '../sfx';
+import type { ConnectionStatus } from '../socket';
+import { BadgeHoverPopover } from './BadgeHoverPopover';
+import { BadgePreviewCanvas } from './BadgePreviewCanvas';
+import { BuildCard } from './BuildCard';
+import { GoldPointsMedallion } from './GoldPointsMedallion';
+import { RadarChart10 } from './RadarChart10';
+
+export interface OpponentWatchNote {
+  targetId: string;
+  targetName: string;
+  targetColor: string;
+  round: number;
+  summaryText: string;
+}
+
+interface PrepViewProps {
+  room: RoomStatePayload;
+  connStatus: ConnectionStatus;
+  errorSeq?: number;
+  watchNote?: OpponentWatchNote | null;
+  onClearWatchNote?: () => void;
+  onUpdateBuild: (attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) => boolean;
+  onUseRespec: (round: number, opId: string) => boolean;
+  onSetReady: (ready: boolean, round: number, buildVersion: number) => boolean;
+}
+
+const PrepCountdown: React.FC<{
+  phaseEndsAt: number;
+  alive: boolean;
+  isReady: boolean;
+  available: number;
+  compact?: boolean;
+}> = React.memo(({ phaseEndsAt, alive, isReady, available, compact }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastBeepSecRef = useRef<number>(-1);
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [phaseEndsAt]);
+
+  const secsLeft = Math.max(0, Math.ceil((phaseEndsAt - nowMs) / 1000));
+
+  useEffect(() => {
+    if (!alive || isReady) return;
+    if (secsLeft > 0 && secsLeft <= 5 && secsLeft !== lastBeepSecRef.current) {
+      lastBeepSecRef.current = secsLeft;
+      sfx.playCountdownTick(secsLeft <= 3);
+    }
+  }, [secsLeft, alive, isReady]);
+
+  return (
+    <div className="timer-box" title={secsLeft <= 5 && available > 0 ? `还剩 ${available} 点，可留到下轮` : undefined}>
+      <Clock size={15} color={secsLeft <= 5 ? '#dc2626' : '#d9440d'} />
+      <span className={`timer-num ${secsLeft <= 5 ? 'urgent' : ''}`}>{secsLeft}s</span>
+      {!compact && alive && !isReady && secsLeft <= 5 && available > 0 && (
+        <span style={{ fontSize: 11, fontWeight: 700, color: '#b45309' }}>余 {available} 点可留用</span>
+      )}
+    </div>
+  );
+});
+
+const ModalCountdown: React.FC<{ phaseEndsAt: number }> = ({ phaseEndsAt }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [phaseEndsAt]);
+  const secsLeft = Math.max(0, Math.ceil((phaseEndsAt - nowMs) / 1000));
+  return (
+    <span
+      className="mono-num"
+      style={{
+        fontSize: 12,
+        fontWeight: 800,
+        color: secsLeft <= 8 ? '#dc2626' : '#6d28d9',
+        background: secsLeft <= 8 ? 'rgba(220,38,38,0.1)' : 'rgba(109,40,217,0.1)',
+        padding: '3px 8px',
+        borderRadius: 4,
+      }}
+    >
+      剩余 {secsLeft}s{secsLeft <= 8 ? ' · 时间紧张!' : ''}
+    </span>
+  );
+};
+
+function formatAttrSummaryAccurate(key: AttrKey, attrs: Attributes): string {
+  if (key === 'tactics') {
+    const stats = computeTankStats(attrs);
+    const capSec = (GAME_CONSTANTS.BASE_CAPTURE_TIME / stats.captureSpeedMult).toFixed(2);
+    const visionPct = Math.round((stats.visionRange / GAME_CONSTANTS.BASE_VISION) * 100);
+    return `读条 ${capSec}s · 视野 ${visionPct}%`;
+  }
+  return ATTRIBUTES_META[key].summary(attrs[key]);
+}
+
+export const PrepView: React.FC<PrepViewProps> = ({
+  room,
+  connStatus,
+  errorSeq = 0,
+  watchNote,
+  onClearWatchNote,
+  onUpdateBuild,
+  onUseRespec,
+  onSetReady,
+}) => {
+  const selfPub = room.players.find((p) => p.id === room.selfId);
+  const selfPriv = room.selfPrivate!;
+
+  const normalizeAttrs = (raw?: Partial<Attributes>): Attributes => ({
+    ...DEFAULT_ATTRIBUTES(),
+    ...(raw ?? {}),
+  });
+
+  const [attrs, setAttrs] = useState<Attributes>(() => normalizeAttrs(selfPriv.attributes));
+  const [strategy, setStrategy] = useState<BrainStrategy>({ ...selfPriv.strategy });
+  const [hoveredBadgeInfo, setHoveredBadgeInfo] = useState<{
+    badge: BadgeDef;
+    el: HTMLElement;
+    rect: DOMRect;
+  } | null>(null);
+  const [touchBadge, setTouchBadge] = useState<BadgeDef | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<{ key: AttrKey; level: number } | null>(null);
+  const [showRespecModal, setShowRespecModal] = useState(false);
+  const [pendingRespecOpId, setPendingRespecOpId] = useState<string | null>(null);
+  const [pendingBuildOpId, setPendingBuildOpId] = useState<string | null>(null);
+  const [mobileTab, setMobileTab] = useState<'build' | 'brain' | 'standings'>('build');
+  const [mobileRadarOpen, setMobileRadarOpen] = useState(false);
+  const [undoStack, setUndoStack] = useState<Attributes[]>([]);
+  const [justUnlockedIds, setJustUnlockedIds] = useState<Set<string>>(() => new Set());
+  const [archetypeFlash, setArchetypeFlash] = useState(false);
+
+  const lockedFloor = useMemo(
+    () => normalizeAttrs(selfPriv.lockedAttributes ?? selfPriv.attributes),
+    [selfPriv.lockedAttributes, selfPriv.attributes],
+  );
+
+  const prevRoundRef = useRef(room.round);
+  const prevRespecRef = useRef(selfPriv.respecCoupons);
+  const prevErrorSeqRef = useRef(errorSeq);
+  const prevConnStatusRef = useRef(connStatus);
+  const pendingBuildOpIdRef = useRef<string | null>(null);
+  const pendingRespecOpIdRef = useRef<string | null>(null);
+  const opSeqRef = useRef(0);
+  const prevArchetypeRef = useRef<string>(generate2KArchetype(selfPriv.attributes));
+  const isConnected = connStatus === 'connected';
+  const alive = Boolean(selfPub?.aliveInMatch);
+  const isReady = Boolean(selfPub?.ready);
+  const canEdit = alive && isConnected && pendingRespecOpId === null;
+
+  const isCoarsePointer = useMemo(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(pointer: coarse)').matches;
+  }, []);
+
+  const clearPendingOps = () => {
+    pendingBuildOpIdRef.current = null;
+    pendingRespecOpIdRef.current = null;
+    setPendingBuildOpId(null);
+    setPendingRespecOpId(null);
+  };
+
+  // Authoritative sync: ONLY runs when server state, round, errorSeq, or reconnect changes —
+  // never triggered by local optimistic pendingBuildOpId updates, so rapid clicks never wipe the draft.
+  useEffect(() => {
+    const roundChanged = prevRoundRef.current !== room.round;
+    const respecUsed = selfPriv.respecCoupons < prevRespecRef.current;
+    const serverErrorOccurred = errorSeq !== prevErrorSeqRef.current;
+    const justReconnected = prevConnStatusRef.current !== 'connected' && connStatus === 'connected';
+    const ackOp = selfPriv.lastAckOpId;
+
+    prevRespecRef.current = selfPriv.respecCoupons;
+    prevErrorSeqRef.current = errorSeq;
+    prevConnStatusRef.current = connStatus;
+
+    if (roundChanged) {
+      prevRoundRef.current = room.round;
+      clearPendingOps();
+      setShowRespecModal(false);
+      setTouchBadge(null);
+      setHoveredBadgeInfo(null);
+      setUndoStack([]);
+      setAttrs(normalizeAttrs(selfPriv.attributes));
+      setStrategy({ ...selfPriv.strategy });
+      return;
+    }
+
+    if (serverErrorOccurred || justReconnected) {
+      clearPendingOps();
+      setShowRespecModal(false);
+      setAttrs(normalizeAttrs(selfPriv.attributes));
+      setStrategy({ ...selfPriv.strategy });
+      return;
+    }
+
+    const activeRespecOp = pendingRespecOpIdRef.current;
+    if (activeRespecOp) {
+      if (ackOp === activeRespecOp || respecUsed) {
+        clearPendingOps();
+        setShowRespecModal(false);
+        setUndoStack([]);
+        setAttrs(normalizeAttrs(selfPriv.attributes));
+        setStrategy({ ...selfPriv.strategy });
+      }
+      return;
+    }
+
+    const activeBuildOp = pendingBuildOpIdRef.current;
+    if (activeBuildOp) {
+      // Ignore stale acks from earlier rapid clicks; only sync when our latest opId is confirmed
+      if (ackOp === activeBuildOp) {
+        pendingBuildOpIdRef.current = null;
+        setPendingBuildOpId(null);
+        setAttrs(normalizeAttrs(selfPriv.attributes));
+        setStrategy({ ...selfPriv.strategy });
+      }
+      return;
+    }
+
+    setAttrs(normalizeAttrs(selfPriv.attributes));
+    setStrategy({ ...selfPriv.strategy });
+  }, [
+    room.round,
+    selfPriv.attributes,
+    selfPriv.strategy,
+    selfPriv.respecCoupons,
+    selfPriv.buildVersion,
+    selfPriv.lastAckOpId,
+    errorSeq,
+    connStatus,
+  ]);
+
+  useEffect(() => {
+    if (!isConnected) {
+      clearPendingOps();
+      setShowRespecModal(false);
+    }
+  }, [isConnected]);
+
+  const totalBudget = selfPub?.totalPointsEarned ?? GAME_CONSTANTS.OPENING_POINTS;
+  const spent = sumAttributes(attrs);
+  const lockedSpent = sumAttributes(lockedFloor);
+  const roundSpent = Math.max(0, spent - lockedSpent);
+  const hasRoundEdits = spent > lockedSpent;
+  const available = Math.max(0, totalBudget - spent);
+  const archetypeTitle = generate2KArchetype(attrs);
+  const unlockedCount = useMemo(
+    () => BADGES.filter((b) => attrs[b.attr] >= b.threshold).length,
+    [attrs],
+  );
+
+  // Commander HP for header
+  const myCommanderHp = useMemo(() => {
+    if (room.config.mode === 'team' && selfPub?.teamId !== null && selfPub?.teamId !== undefined) {
+      return room.teams.find((t) => t.teamId === selfPub.teamId)?.commanderHp ?? 0;
+    }
+    return selfPub?.commanderHp ?? 0;
+  }, [room.config.mode, room.teams, selfPub]);
+
+  // Subtle flash when archetype title changes
+  useEffect(() => {
+    if (prevArchetypeRef.current !== archetypeTitle) {
+      prevArchetypeRef.current = archetypeTitle;
+      setArchetypeFlash(true);
+      const t = window.setTimeout(() => setArchetypeFlash(false), 380);
+      return () => window.clearTimeout(t);
+    }
+  }, [archetypeTitle]);
+
+  // Keyboard shortcut: R to toggle ready (respecting inputs, modals, repeat & modifiers)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (showRespecModal || touchBadge) {
+        if (e.key === 'Escape') {
+          setShowRespecModal(false);
+          setTouchBadge(null);
+        }
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key.toLowerCase() === 'r' && alive && isConnected && pendingRespecOpId === null && (isReady || pendingBuildOpId === null)) {
+        e.preventDefault();
+        onSetReady(!isReady, room.round, selfPriv.buildVersion);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [alive, isConnected, isReady, pendingRespecOpId, pendingBuildOpId, showRespecModal, touchBadge, room.round, selfPriv.buildVersion, onSetReady]);
+
+  const markNewlyUnlocked = (prevAttrs: Attributes, nextAttrs: Attributes) => {
+    const newly = BADGES.filter(
+      (b) => prevAttrs[b.attr] < b.threshold && nextAttrs[b.attr] >= b.threshold,
+    );
+    if (newly.length > 0) {
+      const ids = new Set(newly.map((b) => b.id));
+      setJustUnlockedIds(ids);
+      window.setTimeout(() => setJustUnlockedIds(new Set()), 420);
+      const highest = newly.some((b) => b.tier === 'hof')
+        ? 'hof'
+        : newly.some((b) => b.tier === 'silver')
+          ? 'silver'
+          : 'bronze';
+      sfx.playBadgeUnlock(highest);
+    } else if (sumAttributes(nextAttrs) > sumAttributes(prevAttrs)) {
+      sfx.playUiTick(true);
+    } else if (sumAttributes(nextAttrs) < sumAttributes(prevAttrs)) {
+      sfx.playUiTick(false);
+    }
+  };
+
+  const commitChange = (nextAttrs: Attributes, nextStrat: BrainStrategy, recordUndo = false) => {
+    if (!canEdit) return;
+    const opId = `b_${room.round}_${++opSeqRef.current}`;
+    const sent = onUpdateBuild(nextAttrs, nextStrat, room.round, opId);
+    if (!sent) return;
+    if (recordUndo) {
+      setUndoStack((prev) => [...prev.slice(-11), { ...attrs }]);
+    }
+    pendingBuildOpIdRef.current = opId;
+    setPendingBuildOpId(opId);
+    setAttrs(nextAttrs);
+    setStrategy(nextStrat);
+  };
+
+  const currentInterest = computeInterestPoints(available);
+  const formatSpendImpactHint = (cost: number): string => {
+    if (cost <= 0) return '';
+    const afterAvail = available - cost;
+    if (afterAvail < 0) return `还差 ${-afterAvail} 点`;
+    const nextInterest = computeInterestPoints(afterAvail);
+    if (nextInterest < currentInterest) {
+      return `余 ${afterAvail} · 利息 +${currentInterest}→+${nextInterest}`;
+    }
+    if (nextInterest < GAME_CONSTANTS.INTEREST_MAX) {
+      const nextTierPts = (nextInterest + 1) * GAME_CONSTANTS.INTEREST_UNIT;
+      return `余 ${afterAvail} · 距 +${nextInterest + 1} 息差 ${nextTierPts - afterAvail} 点`;
+    }
+    return `余 ${afterAvail} · 保持满息 +${nextInterest}`;
+  };
+
+  const adjustAttr = (key: AttrKey, delta: number) => {
+    if (!canEdit) return;
+    const cur = attrs[key];
+    const min = lockedFloor[key];
+    const nextVal = cur + delta;
+    if (nextVal < min || nextVal > GAME_CONSTANTS.MAX_ATTR_LEVEL) return;
+    if (delta > 0 && delta > available) return;
+    const nextAttrs = { ...attrs, [key]: nextVal };
+    markNewlyUnlocked(attrs, nextAttrs);
+    commitChange(nextAttrs, strategy, true);
+  };
+
+  const setAttrDirect = (key: AttrKey, targetVal: number) => {
+    if (!canEdit) return;
+    const cur = attrs[key];
+    const min = lockedFloor[key];
+    const clamped = Math.max(min, Math.min(GAME_CONSTANTS.MAX_ATTR_LEVEL, targetVal));
+    const delta = clamped - cur;
+    if (delta === 0) return;
+    if (delta > available) return;
+    const nextAttrs = { ...attrs, [key]: clamped };
+    markNewlyUnlocked(attrs, nextAttrs);
+    commitChange(nextAttrs, strategy, true);
+  };
+
+  const handleUndoStep = () => {
+    if (!canEdit || undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    // Validate against lockedFloor
+    for (const k of ATTR_KEYS) {
+      if (prev[k] < lockedFloor[k]) return;
+    }
+    setUndoStack((s) => s.slice(0, -1));
+    sfx.playUiTick(false);
+    commitChange(prev, strategy, false);
+  };
+
+  const handleRevertRoundPoints = () => {
+    if (!canEdit || !hasRoundEdits) return;
+    setUndoStack([]);
+    sfx.playUiTick(false);
+    commitChange({ ...lockedFloor }, strategy, false);
+  };
+
+  const setStratField = <K extends keyof BrainStrategy>(field: K, val: BrainStrategy[K]) => {
+    if (!canEdit) return;
+    sfx.playUiTick(true);
+    commitChange(attrs, { ...strategy, [field]: val }, false);
+  };
+
+  const activeHumans = room.players.filter((p) => !p.isBot && p.aliveInMatch && p.connected);
+  const readyHumans = activeHumans.filter((p) => p.ready).length;
+  const readyDisabled =
+    !isConnected || pendingRespecOpId !== null || (!isReady && pendingBuildOpId !== null);
+
+  // Eliminated players' revealed builds for Spectator Prep View
+  const revealedPlayers = useMemo(
+    () => room.players.filter((p) => !p.aliveInMatch && p.revealedBuild),
+    [room.players],
+  );
+
+  const standingsPanel = (
+    <div className="panel-card" style={{ gap: 10 }}>
+      <div className="panel-title">
+        <Shield size={17} color="#059669" /> 指挥官总血量排行
+      </div>
+
+      {room.config.mode === 'team' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {room.teams
+            .filter((t) => room.players.some((p) => p.teamId === t.teamId))
+            .sort((a, b) => b.commanderHp - a.commanderHp)
+            .map((t) => {
+              const members = room.players.filter((p) => p.teamId === t.teamId);
+              const isMyTeam = selfPub?.teamId === t.teamId;
+              return (
+                <div key={t.teamId} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, gap: 6 }}>
+                    <span style={{ fontWeight: 700, color: t.aliveInMatch ? t.color : '#64748b' }}>
+                      {t.name}
+                      {isMyTeam ? ' (我队)' : ''} · {members.map((m) => m.name).join('、')}
+                    </span>
+                    <span className="mono-num" style={{ fontWeight: 800, flexShrink: 0 }}>
+                      {t.aliveInMatch ? `${t.commanderHp} HP` : '已淘汰'}
+                    </span>
+                  </div>
+                  <div className="hp-bar-track">
+                    <div
+                      className="hp-bar-fill"
+                      style={{ width: `${t.commanderHp}%`, background: t.color }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {[...room.players]
+            .sort((a, b) => b.commanderHp - a.commanderHp)
+            .map((p) => (
+              <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, gap: 6 }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, minWidth: 0 }}>
+                    <span className="color-dot" style={{ background: p.color, width: 10, height: 10 }} />
+                    <span
+                      style={{
+                        color: p.aliveInMatch ? 'var(--text-main)' : 'var(--text-muted)',
+                        textDecoration: p.aliveInMatch ? 'none' : 'line-through',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {p.name}
+                      {p.id === room.selfId ? ' (你)' : ''}
+                    </span>
+                    {!p.aliveInMatch && p.revealedBuild && (
+                      <span style={{ fontSize: 11, color: '#6d28d9', flexShrink: 0 }}>
+                        [{p.revealedBuild.archetypeTitle}]
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className="mono-num"
+                    style={{
+                      fontWeight: 800,
+                      color: p.aliveInMatch ? 'var(--text-main)' : 'var(--text-muted)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {p.aliveInMatch ? `${p.commanderHp} HP` : '淘汰'}
+                  </span>
+                </div>
+                <div className="hp-bar-track">
+                  <div
+                    className="hp-bar-fill"
+                    style={{ width: `${p.commanderHp}%`, background: p.color }}
+                  />
+                </div>
+              </div>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+
+  // Eliminated spectator view in Prep Phase
+  if (!alive) {
+    return (
+      <div className="prep-container">
+        <div className="prep-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span className="stage-code-chip">R{String(room.round).padStart(2, '0')}</span>
+            <div style={{ fontWeight: 900, fontSize: 17 }}>观战席 · 等待存活指挥官整备</div>
+            <span className="secret-pill">
+              <Eye size={13} /> 已淘汰 · 可提前查看已亮牌流派
+            </span>
+          </div>
+          <PrepCountdown phaseEndsAt={room.phaseEndsAt} alive={false} isReady={true} available={0} />
+        </div>
+
+        <div className="prep-grid">
+          <div className="panel-card">
+            <div className="panel-title">
+              <Award size={17} color="#6d28d9" /> 已淘汰流派亮牌 ({revealedPlayers.length})
+            </div>
+            {revealedPlayers.length > 0 ? (
+              <div className="reveal-grid">
+                {revealedPlayers.map((p) => (
+                  <BuildCard
+                    key={p.id}
+                    name={p.name}
+                    color={p.color}
+                    build={p.revealedBuild!}
+                    subtitle={`总点数 ${p.totalPointsEarned} · 击杀 ${p.killsTotal} · 打卡 ${p.capturesTotal}`}
+                  />
+                ))}
+              </div>
+            ) : (
+              <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                本场暂无其他已亮牌构筑，开战后可自由点击坦克切换追踪视角。
+              </p>
+            )}
+          </div>
+          {standingsPanel}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="prep-container">
+      {/* Sticky Unified Tactical Stage Bar */}
+      <div className="prep-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span className="stage-code-chip">R{String(room.round).padStart(2, '0')}</span>
+          <div style={{ fontWeight: 900, fontSize: 16 }}>准备阶段</div>
+          <span className="secret-pill" title="血量归零即被淘汰">
+            血量 <strong className="mono-num" style={{ color: myCommanderHp <= 30 ? '#dc2626' : 'var(--text-main)' }}>{myCommanderHp}</strong>
+          </span>
+          <span className="points-badge mono-num">
+            剩余 {available}/{totalBudget} 点
+          </span>
+          <span className={`archetype-banner ${archetypeFlash ? 'prep-archetype-flash' : ''}`}>
+            <Sparkles size={13} /> {archetypeTitle}
+            <span style={{ fontSize: 11, opacity: 0.75 }}>({unlockedCount}章)</span>
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {undoStack.length > 0 && (
+            <button
+              className="btn btn-secondary btn-sm"
+              disabled={!canEdit}
+              onClick={handleUndoStep}
+              title="撤回上一步加点"
+            >
+              <Undo2 size={13} /> 撤一步
+            </button>
+          )}
+          {hasRoundEdits && (
+            <button
+              className="btn btn-secondary btn-sm"
+              disabled={!canEdit}
+              onClick={handleRevertRoundPoints}
+              title="撤回本回合尚未锁定的新加点（不消耗洗点券）"
+            >
+              撤本轮
+            </button>
+          )}
+
+          {selfPriv.respecCoupons > 0 && (
+            <button
+              className="btn btn-purple btn-sm"
+              disabled={!canEdit}
+              onClick={() => setShowRespecModal(true)}
+              title="消耗 1 张洗点券，返还所有已分配属性点数重新构筑（对对手完全保密）"
+            >
+              <RotateCcw size={13} />{' '}
+              {pendingRespecOpId ? '洗点中...' : `洗点券 ×${selfPriv.respecCoupons}`}
+            </button>
+          )}
+
+          <PrepCountdown
+            phaseEndsAt={room.phaseEndsAt}
+            alive={alive}
+            isReady={isReady}
+            available={available}
+          />
+
+          <button
+            className={`btn prep-desktop-ready ${isReady ? 'btn-secondary' : 'btn-success'}`}
+            disabled={readyDisabled}
+            onClick={() => onSetReady(!isReady, room.round, selfPriv.buildVersion)}
+          >
+            <CheckCircle2 size={15} />
+            {!isConnected
+              ? '重连中...'
+              : pendingBuildOpId
+                ? '同步中...'
+                : isReady
+                  ? `已准备 (${readyHumans}/${activeHumans.length})`
+                  : '准备完毕'}
+            <span className="kbd-hint">R</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Observation Reminder from Previous Round */}
+      {watchNote && (
+        <div className="prep-obs-strip" role="note">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span className="color-dot" style={{ background: watchNote.targetColor, width: 10, height: 10 }} />
+            <strong>R{watchNote.round} 留意对象 · {watchNote.targetName}</strong>
+            <span style={{ color: 'var(--text-secondary)' }}>{watchNote.summaryText}</span>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>（上轮公开观察，对手本轮可能转型）</span>
+          </div>
+          {onClearWatchNote && (
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onClearWatchNote}>
+              清除标记
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Mobile Sub-Tabs (<1020px) */}
+      <div className="prep-mobile-tabs" role="tablist" aria-label="整备分区">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'build'}
+          className={`prep-mobile-tab-btn ${mobileTab === 'build' ? 'active' : ''}`}
+          onClick={() => setMobileTab('build')}
+        >
+          构筑 ({available}点)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'brain'}
+          className={`prep-mobile-tab-btn ${mobileTab === 'brain' ? 'active' : ''}`}
+          onClick={() => setMobileTab('brain')}
+        >
+          坦克大脑
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === 'standings'}
+          className={`prep-mobile-tab-btn ${mobileTab === 'standings' ? 'active' : ''}`}
+          onClick={() => setMobileTab('standings')}
+        >
+          对手排行
+        </button>
+      </div>
+
+      {/* Main 2-column Grid */}
+      <div className="prep-grid">
+        {/* Left: 10-Attribute & 30 Badges Builder (Compact 2x5 Grid on Desktop) */}
+        <div
+          className={`panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}
+          style={{ gap: 10, padding: 14 }}
+        >
+          <div className="panel-title">
+            <Award size={17} color="#d9440d" /> 属性 &amp; 徽章
+          </div>
+
+          <div className="attr-grid-10">
+            {ATTR_KEYS.map((key) => {
+              const meta = ATTRIBUTES_META[key];
+              const val = attrs[key];
+              const floor = lockedFloor[key];
+              const attrBadges = BADGES.filter((b) => b.attr === key);
+              const isPreviewRow = previewTarget?.key === key;
+              const previewLevel = isPreviewRow ? previewTarget.level : null;
+              const previewAttrs =
+                previewLevel !== null && previewLevel > val && previewLevel - val <= available
+                  ? { ...attrs, [key]: previewLevel }
+                  : null;
+
+              return (
+                <div key={key} className="attr-row attr-row-compact">
+                  <div className="attr-row-top">
+                    <div className="attr-row-title-wrap">
+                      <span style={{ fontWeight: 900, fontSize: 13.5, color: meta.color, flexShrink: 0 }}>
+                        {meta.name}
+                      </span>
+                      <span
+                        className="mono-num attr-summary-line"
+                        style={{
+                          fontSize: 11,
+                          color: previewAttrs ? 'var(--bp-orange)' : 'var(--text-main)',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {previewAttrs
+                          ? `→ ${formatAttrSummaryAccurate(key, previewAttrs)}`
+                          : formatAttrSummaryAccurate(key, attrs)}
+                      </span>
+                    </div>
+
+                    <div className="attr-controls">
+                      <button
+                        type="button"
+                        className="step-btn"
+                        disabled={!canEdit || val <= floor}
+                        onClick={() => adjustAttr(key, -1)}
+                        aria-label={`减少${meta.name}`}
+                      >
+                        -
+                      </button>
+                      <span className="attr-val" style={{ color: val >= 9 ? '#6d28d9' : 'var(--text-main)' }}>
+                        {val}
+                      </span>
+                      <button
+                        type="button"
+                        className="step-btn"
+                        disabled={!canEdit || val >= GAME_CONSTANTS.MAX_ATTR_LEVEL || available <= 0}
+                        onClick={() => adjustAttr(key, 1)}
+                        aria-label={`增加${meta.name}`}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 10-segment accessible clickable bar */}
+                  <div className="seg-bar" role="group" aria-label={`${meta.name}点数刻度`}>
+                    {Array.from({ length: 10 }, (_, idx) => {
+                      const segLevel = idx + 1;
+                      const filled = segLevel <= val;
+                      const isLocked = segLevel <= floor;
+                      const isInPreview =
+                        previewAttrs !== null && segLevel > val && segLevel <= (previewLevel ?? 0);
+                      const thresholdClass =
+                        segLevel === 3
+                          ? 'threshold-3'
+                          : segLevel === 6
+                            ? 'threshold-6'
+                            : segLevel === 9
+                              ? 'threshold-9'
+                              : '';
+                      const affordableJump = segLevel <= val || segLevel - val <= available;
+                      return (
+                        <button
+                          key={segLevel}
+                          type="button"
+                          className={`seg-cell ${thresholdClass} ${filled && isLocked ? 'seg-locked' : ''} ${isInPreview ? 'seg-preview' : ''}`}
+                          disabled={!canEdit || segLevel < floor || (!filled && !affordableJump)}
+                          onMouseEnter={() => {
+                            if (!isCoarsePointer && segLevel > val && affordableJump) {
+                              setPreviewTarget({ key, level: segLevel });
+                            }
+                          }}
+                          onMouseLeave={() => {
+                            setPreviewTarget((prev) => (prev?.key === key ? null : prev));
+                          }}
+                          onClick={() => setAttrDirect(key, segLevel)}
+                          style={{
+                            background: filled
+                              ? isLocked
+                                ? meta.color
+                                : `${meta.color}dd`
+                              : '#e5e2d9',
+                            boxShadow: filled && !isLocked ? `inset 0 0 0 1px rgba(255,255,255,0.4)` : undefined,
+                          }}
+                          title={
+                            segLevel < floor
+                              ? `已锁定至少 ${floor} 点`
+                              : segLevel > val && !affordableJump
+                                ? `需要 ${segLevel - val} 点（当前余 ${available} 点）`
+                                : segLevel > val
+                                  ? `花费 ${segLevel - val} 点升至 ${meta.name} ${segLevel}（${formatSpendImpactHint(segLevel - val)}）`
+                                  : `调整 ${meta.name} 至 ${segLevel} 点`
+                          }
+                          aria-label={`${meta.name} ${segLevel} 点`}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {/* 3 Badges for this Attribute */}
+                  <div className="badge-row">
+                    {attrBadges.map((b) => {
+                      const unlocked = val >= b.threshold;
+                      const need = Math.max(0, b.threshold - val);
+                      const canJump = canEdit && !unlocked && need <= available;
+                      const justPop = justUnlockedIds.has(b.id);
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          className={`badge-pill ${unlocked ? `unlocked ${b.tier}` : ''} ${canJump ? 'affordable' : ''} ${justPop ? 'just-unlocked' : ''}`}
+                          onMouseEnter={(e) => {
+                            if (isCoarsePointer) return;
+                            setHoveredBadgeInfo({
+                              badge: b,
+                              el: e.currentTarget,
+                              rect: e.currentTarget.getBoundingClientRect(),
+                            });
+                            if (canJump) setPreviewTarget({ key, level: b.threshold });
+                          }}
+                          onFocus={(e) => {
+                            if (isCoarsePointer) return;
+                            setHoveredBadgeInfo({
+                              badge: b,
+                              el: e.currentTarget,
+                              rect: e.currentTarget.getBoundingClientRect(),
+                            });
+                          }}
+                          onMouseLeave={() => {
+                            setHoveredBadgeInfo((prev) => (prev?.badge.id === b.id ? null : prev));
+                            setPreviewTarget((prev) => (prev?.key === key ? null : prev));
+                          }}
+                          onBlur={() => {
+                            setHoveredBadgeInfo((prev) => (prev?.badge.id === b.id ? null : prev));
+                          }}
+                          onClick={() => {
+                            if (isCoarsePointer) {
+                              setTouchBadge(b);
+                            } else if (canJump) {
+                              setAttrDirect(key, b.threshold);
+                            }
+                          }}
+                        >
+                          <span className="badge-tier-tag">
+                            {b.threshold}·{b.tier === 'hof' ? '紫' : b.tier === 'silver' ? '银' : '铜'}
+                          </span>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                            {b.name}
+                          </span>
+                          {!unlocked && (
+                            <span
+                              className="mono-num"
+                              style={{
+                                fontSize: 9.5,
+                                color: canJump ? 'var(--bp-orange)' : 'var(--text-muted)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {canJump ? `+${need}` : `差${need}`}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right: 10-Axis Radar Chart (Pinned Top on Desktop, Collapsible on Mobile) + Strategy + Match Standings */}
+        <div
+          className={`prep-right-col ${mobileTab === 'build' ? 'prep-right-build-mobile' : ''}`}
+          style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <div className={`panel-card radar-panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}>
+            <button
+              type="button"
+              className="radar-mobile-toggle"
+              onClick={() => setMobileRadarOpen((v) => !v)}
+              aria-expanded={mobileRadarOpen}
+            >
+              <span>十维构筑雷达 · {archetypeTitle}</span>
+              <span>{mobileRadarOpen ? '收起 ▲' : '展开 ▼'}</span>
+            </button>
+            <div className={`radar-body-collapsible ${mobileRadarOpen ? 'open' : ''}`}>
+              <RadarChart10
+                attributes={attrs}
+                previewAttributes={
+                  previewTarget &&
+                  previewTarget.level > attrs[previewTarget.key] &&
+                  previewTarget.level - attrs[previewTarget.key] <= available
+                    ? { ...attrs, [previewTarget.key]: previewTarget.level }
+                    : null
+                }
+                archetypeTitle={archetypeTitle}
+                unlockedBadgesCount={unlockedCount}
+              />
+            </div>
+          </div>
+
+          <div
+            className={`panel-card ${mobileTab !== 'brain' ? 'prep-col-hidden-mobile' : ''}`}
+            style={{ gap: 10 }}
+          >
+            <div className="panel-title">
+              <Brain size={17} color="#6d28d9" /> 策略倾向
+            </div>
+
+            {(
+              [
+                'primaryGoal',
+                'engageStance',
+                'targetPriority',
+                'lowHpReaction',
+                ...(room.config.mode === 'team' ? (['teamSynergy'] as const) : []),
+              ] as const
+            ).map((field) => {
+              const meta = STRATEGY_META[field];
+              const activeVal = strategy[field];
+              const activeOpt = meta.options.find((o) => o.value === activeVal);
+              return (
+                <div key={field} className="strategy-group">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 13, fontWeight: 800 }}>{meta.label}</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      {field === 'primaryGoal' && activeVal === 'treasure' && room.round === 1
+                        ? 'R1 无宝箱，优先转向黄金点'
+                        : activeOpt?.tip}
+                    </span>
+                  </div>
+                  <div className="pill-group">
+                    {meta.options.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`capsule-btn ${activeVal === opt.value ? 'active' : ''}`}
+                        disabled={!canEdit}
+                        onClick={() =>
+                          setStratField(field, opt.value as BrainStrategy[typeof field])
+                        }
+                        title={opt.tip}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className={mobileTab !== 'standings' ? 'prep-col-hidden-mobile' : ''}>
+            {standingsPanel}
+          </div>
+        </div>
+      </div>
+
+      {/* Fixed Mobile Bottom Action Bar */}
+      <div className="prep-mobile-bottom-bar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <PrepCountdown
+            phaseEndsAt={room.phaseEndsAt}
+            alive={alive}
+            isReady={isReady}
+            available={available}
+            compact
+          />
+          <span
+            className="mono-num"
+            style={{
+              fontSize: 11.5,
+              fontWeight: 800,
+              color: currentInterest > 0 ? '#b45309' : '#047857',
+              background: currentInterest > 0 ? 'rgba(245,158,11,0.14)' : 'rgba(5,150,105,0.1)',
+              padding: '3px 7px',
+              borderRadius: 4,
+            }}
+          >
+            余{available} · 息+{currentInterest}
+          </span>
+          {undoStack.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={!canEdit}
+              onClick={handleUndoStep}
+              style={{ padding: '5px 8px' }}
+            >
+              <Undo2 size={13} />
+            </button>
+          )}
+          {hasRoundEdits && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={!canEdit}
+              onClick={handleRevertRoundPoints}
+              style={{ padding: '5px 8px' }}
+            >
+              撤本轮
+            </button>
+          )}
+        </div>
+        <button
+          type="button"
+          className={`btn ${isReady ? 'btn-secondary' : 'btn-success'}`}
+          disabled={readyDisabled}
+          onClick={() => onSetReady(!isReady, room.round, selfPriv.buildVersion)}
+        >
+          <CheckCircle2 size={15} />
+          {!isConnected ? '重连中...' : pendingBuildOpId ? '同步中...' : isReady ? `已准备 (${readyHumans}/${activeHumans.length})` : '准备完毕'}
+        </button>
+      </div>
+
+      {/* Desktop Badge Hover / Focus Micro-Animation Popover */}
+      {!isCoarsePointer && hoveredBadgeInfo && (
+        <BadgeHoverPopover
+          badge={hoveredBadgeInfo.badge}
+          anchorEl={hoveredBadgeInfo.el}
+          anchorRect={hoveredBadgeInfo.rect}
+          costHint={(() => {
+            const need = hoveredBadgeInfo.badge.threshold - attrs[hoveredBadgeInfo.badge.attr];
+            if (need <= 0) return '已解锁生效';
+            if (need <= available) {
+              return `点击花 ${need} 点解锁 · ${formatSpendImpactHint(need)}`;
+            }
+            return `还差 ${need - available} 点可解锁（需 ${need} 点）`;
+          })()}
+        />
+      )}
+
+      {/* Touch Device Badge Detail Bottom Sheet (prevents accidental point spending) */}
+      {touchBadge && (
+        <div className="badge-sheet-backdrop" onClick={() => setTouchBadge(null)}>
+          <div className="badge-sheet-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className={`badge-popover-tier ${touchBadge.tier}`}>
+                  {ATTRIBUTES_META[touchBadge.attr].name} {touchBadge.threshold}点
+                </span>
+                <strong style={{ fontSize: 15 }}>{touchBadge.name}</strong>
+              </div>
+              <button
+                type="button"
+                className="rules-close-btn"
+                onClick={() => setTouchBadge(null)}
+                aria-label="关闭徽章详情"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="badge-preview-stage" style={{ display: 'flex', justifyContent: 'center' }}>
+              <BadgePreviewCanvas badgeId={touchBadge.id} />
+            </div>
+            <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {touchBadge.desc}
+            </p>
+            {attrs[touchBadge.attr] < touchBadge.threshold &&
+              touchBadge.threshold - attrs[touchBadge.attr] <= available && (
+                <div
+                  className="mono-num"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color:
+                      computeInterestPoints(available - (touchBadge.threshold - attrs[touchBadge.attr])) <
+                      currentInterest
+                        ? '#b45309'
+                        : '#047857',
+                    background: 'var(--bg-card)',
+                    padding: '6px 9px',
+                    borderRadius: 4,
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  预算预览：{formatSpendImpactHint(touchBadge.threshold - attrs[touchBadge.attr])}
+                </div>
+              )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTouchBadge(null)}>
+                关闭
+              </button>
+              {attrs[touchBadge.attr] < touchBadge.threshold && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!canEdit || touchBadge.threshold - attrs[touchBadge.attr] > available}
+                  onClick={() => {
+                    setAttrDirect(touchBadge.attr, touchBadge.threshold);
+                    setTouchBadge(null);
+                  }}
+                >
+                  {touchBadge.threshold - attrs[touchBadge.attr] <= available
+                    ? `花 ${touchBadge.threshold - attrs[touchBadge.attr]} 点升至 ${touchBadge.threshold}`
+                    : `点数不足（缺 ${touchBadge.threshold - attrs[touchBadge.attr] - available} 点）`}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Respec Confirmation Modal (Cost-transparent) */}
+      {showRespecModal && (
+        <div className="modal-backdrop" onClick={() => setShowRespecModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="确认使用洗点券">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div className="panel-title" style={{ color: '#6d28d9' }}>
+                <AlertTriangle size={18} /> 确认使用洗点券？
+              </div>
+              <ModalCountdown phaseEndsAt={room.phaseEndsAt} />
+            </div>
+
+            <div
+              style={{
+                background: 'var(--bg-card)',
+                border: '1px solid var(--border)',
+                borderRadius: 4,
+                padding: '10px 12px',
+                fontSize: 12.5,
+                lineHeight: 1.6,
+                color: 'var(--text-main)',
+              }}
+            >
+              <div>
+                当前状态：已锁定 <strong className="mono-num">{lockedSpent}</strong> 点 + 本轮新增{' '}
+                <strong className="mono-num">{roundSpent}</strong> 点 + 剩余{' '}
+                <strong className="mono-num">{available}</strong> 点
+              </div>
+              <div>
+                洗点结果：清空返还全部{' '}
+                <strong className="mono-num" style={{ color: '#047857' }}>
+                  {totalBudget} 点
+                </strong>
+                可重新分配，消耗 <strong>1 张洗点券</strong>（剩余 {selfPriv.respecCoupons - 1} 张），大脑策略保留不变。
+              </div>
+            </div>
+
+            {lockedSpent === 0 && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: '#b45309',
+                  background: '#fffbeb',
+                  border: '1px solid rgba(180,83,9,0.3)',
+                  borderRadius: 4,
+                  padding: '7px 10px',
+                  fontWeight: 700,
+                }}
+              >
+                提示：你当前还没有已锁定的历史加点，直接点「撤本轮」即可免费重配，无需消耗洗点券！
+              </div>
+            )}
+
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              此操作对所有对手<strong>完全静默保密</strong>且不可撤销。洗点后可自由重配所有 10 维属性，请注意留足重配时间。
+            </p>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 2, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowRespecModal(false)}>
+                取消
+              </button>
+              {lockedSpent === 0 && hasRoundEdits && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!canEdit}
+                  onClick={() => {
+                    handleRevertRoundPoints();
+                    setShowRespecModal(false);
+                  }}
+                >
+                  免费撤回本轮（不耗券）
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-purple btn-sm"
+                disabled={!canEdit}
+                onClick={() => {
+                  if (!canEdit) return;
+                  const opId = `r_${room.round}_${++opSeqRef.current}`;
+                  const sent = onUseRespec(room.round, opId);
+                  if (!sent) return;
+                  pendingRespecOpIdRef.current = opId;
+                  setPendingRespecOpId(opId);
+                  setShowRespecModal(false);
+                  sfx.playUiTick(false);
+                }}
+              >
+                <RotateCcw size={14} /> 确认消耗 1 券洗点
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Persistent Bottom-Right Golden Points & Interest Medallion */}
+      <GoldPointsMedallion
+        availablePoints={available}
+        winStreak={selfPriv.winStreak}
+        lossStreak={selfPriv.lossStreak}
+        mode="prep"
+      />
+    </div>
+  );
+};

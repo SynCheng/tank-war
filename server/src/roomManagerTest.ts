@@ -1,0 +1,521 @@
+import assert from 'node:assert/strict';
+import {
+  computeInterestPoints,
+  computeRoundHpLoss,
+  computeRoundScore,
+  computeStreakBonus,
+  DEFAULT_ATTRIBUTES,
+  DEFAULT_STRATEGY,
+  GAME_CONSTANTS,
+  generate2KArchetype,
+  type RoomStatePayload,
+  WS_CLOSE_CODES,
+} from '@tank-war/shared';
+import { RoomManager } from './roomManager.js';
+import { handleRawWsMessage, SocketRateTracker } from './wsDispatcher.js';
+
+interface FakeTimer {
+  id: number;
+  at: number;
+  intervalMs: number | null;
+  fn: () => void;
+  cleared: boolean;
+}
+
+class FakeClock {
+  now = 1_700_000_000_000;
+  private nextId = 1;
+  private timers = new Map<number, FakeTimer>();
+  private origDateNow = Date.now;
+  private origSetTimeout = globalThis.setTimeout;
+  private origClearTimeout = globalThis.clearTimeout;
+  private origSetInterval = globalThis.setInterval;
+  private origClearInterval = globalThis.clearInterval;
+
+  install(): void {
+    Date.now = () => this.now;
+    globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+      const id = this.nextId++;
+      this.timers.set(id, {
+        id,
+        at: this.now + Math.max(0, ms),
+        intervalMs: null,
+        fn,
+        cleared: false,
+      });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id: unknown) => {
+      const t = this.timers.get(id as number);
+      if (t) {
+        t.cleared = true;
+        this.timers.delete(id as number);
+      }
+    }) as typeof clearTimeout;
+    globalThis.setInterval = ((fn: () => void, ms = 0) => {
+      const id = this.nextId++;
+      const step = Math.max(1, ms);
+      this.timers.set(id, {
+        id,
+        at: this.now + step,
+        intervalMs: step,
+        fn,
+        cleared: false,
+      });
+      return id as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+    globalThis.clearInterval = ((id: unknown) => {
+      const t = this.timers.get(id as number);
+      if (t) {
+        t.cleared = true;
+        this.timers.delete(id as number);
+      }
+    }) as typeof clearInterval;
+  }
+
+  advance(ms: number): void {
+    const target = this.now + ms;
+    while (true) {
+      let next: FakeTimer | null = null;
+      for (const t of this.timers.values()) {
+        if (t.cleared) continue;
+        if (t.at <= target && (!next || t.at < next.at || (t.at === next.at && t.id < next.id))) {
+          next = t;
+        }
+      }
+      if (!next) break;
+      this.now = next.at;
+      if (next.intervalMs !== null) {
+        next.at += next.intervalMs;
+      } else {
+        this.timers.delete(next.id);
+      }
+      next.fn();
+    }
+    this.now = target;
+  }
+
+  restore(): void {
+    this.timers.clear();
+    Date.now = this.origDateNow;
+    globalThis.setTimeout = this.origSetTimeout;
+    globalThis.clearTimeout = this.origClearTimeout;
+    globalThis.setInterval = this.origSetInterval;
+    globalThis.clearInterval = this.origClearInterval;
+  }
+}
+
+function createHarness() {
+  const latestState = new Map<string, RoomStatePayload>();
+  const errors = new Map<string, string[]>();
+  const closed = new Map<string, Array<{ code?: number; reason?: string }>>();
+
+  const rm = new RoomManager({
+    sendRoomState(socketId, payload) {
+      latestState.set(socketId, payload);
+    },
+    sendBattleSnapshot() {
+      // no-op for state machine tests
+    },
+    sendError(socketId, message) {
+      const list = errors.get(socketId) ?? [];
+      list.push(message);
+      errors.set(socketId, list);
+    },
+    closeSocket(socketId, code, reason) {
+      const list = closed.get(socketId) ?? [];
+      list.push({ code, reason });
+      closed.set(socketId, list);
+    },
+  });
+
+  const rateTracker = new SocketRateTracker();
+  const transport = {
+    send(socketId: string, msg: { type: string; payload?: RoomStatePayload; message?: string }) {
+      if (msg.type === 'room:state' && msg.payload) {
+        latestState.set(socketId, msg.payload);
+      } else if (msg.type === 'room:error' && msg.message) {
+        const list = errors.get(socketId) ?? [];
+        list.push(msg.message);
+        errors.set(socketId, list);
+      }
+    },
+    close(socketId: string, code?: number, reason?: string) {
+      const list = closed.get(socketId) ?? [];
+      list.push({ code, reason });
+      closed.set(socketId, list);
+    },
+  };
+
+  return { rm, latestState, errors, closed, rateTracker, transport };
+}
+
+export function runRoomManagerTests(): void {
+  const clock = new FakeClock();
+  clock.install();
+  try {
+    // 1. P0-01: Unready & build edit cancel early 450ms battle start, hard deadline stays intact
+    {
+      const { rm, latestState } = createHarness();
+      const created = rm.createQuickSoloRoom('s1', 'Alice', 1, 'ffa');
+      assert(created);
+      rm.startMatch('s1');
+      assert.equal(latestState.get('s1')?.phase, 'prep');
+
+      // Ready -> wait 200ms -> unready -> wait 400ms (total 600ms > 450ms) => must still be prep!
+      rm.setReady('s1', true);
+      clock.advance(200);
+      rm.setReady('s1', false);
+      clock.advance(400);
+      assert.equal(latestState.get('s1')?.phase, 'prep', 'Unready must cancel 450ms countdown');
+
+      // Ready -> edit build at 200ms => auto-unreadied & countdown cancelled
+      rm.setReady('s1', true);
+      clock.advance(200);
+      const attrs = { ...DEFAULT_ATTRIBUTES(), firepower: 5, armor: 5 };
+      rm.updateBuild('s1', attrs, DEFAULT_STRATEGY());
+      clock.advance(400);
+      assert.equal(latestState.get('s1')?.phase, 'prep', 'Editing build must cancel 450ms countdown');
+      assert.equal(
+        latestState.get('s1')?.players.find((p) => p.id === created.playerId)?.ready,
+        false,
+      );
+
+      // Hard deadline (25s total) must still fire cleanly
+      clock.advance(GAME_CONSTANTS.DEFAULT_PREP_SEC * 1000);
+      assert.equal(latestState.get('s1')?.phase, 'battle', 'Hard prep deadline must trigger battle');
+      rm.detachSocket('s1', true);
+    }
+
+    // 2. P0-01 + P1-01: Respec inside 450ms window cancels countdown + duplicate opId does not double-deduct
+    {
+      const { rm, latestState } = createHarness();
+      const created = rm.createQuickSoloRoom('s1', 'RespecTester', 1, 'ffa');
+      assert(created);
+      rm.startMatch('s1');
+
+      // Give 2 coupons via internal test inspection (not exposed publicly)
+      const internalRoom = (rm as unknown as { rooms: Map<string, { players: Array<{ id: string; respecCoupons: number }> }> }).rooms.get(created.roomCode)!;
+      internalRoom.players[0].respecCoupons = 2;
+
+      rm.updateBuild('s1', { ...DEFAULT_ATTRIBUTES(), armor: 10 }, DEFAULT_STRATEGY());
+      rm.setReady('s1', true);
+      clock.advance(200);
+      rm.useRespecCoupon('s1', 1, 'op-respec-1');
+      // Duplicate opId must be idempotent
+      rm.useRespecCoupon('s1', 1, 'op-respec-1');
+      clock.advance(400);
+      assert.equal(latestState.get('s1')?.phase, 'prep', 'Respec inside 450ms must cancel battle start');
+      assert.equal(latestState.get('s1')?.selfPrivate?.respecCoupons, 1, 'Duplicate opId must deduct only 1 coupon');
+      rm.detachSocket('s1', true);
+    }
+
+    // 3. P0-02 + Dark-card reconnectToken: Stale socket close must not kick new socket; public ID alone cannot hijack
+    {
+      const { rm, latestState, closed } = createHarness();
+      const created = rm.createRoom('sA', 'Alice');
+      assert(created);
+      const joined = rm.joinRoom(created.roomCode, 'sB_old', 'Bob');
+      assert(joined);
+      const bobToken = latestState.get('sB_old')?.selfPrivate?.reconnectToken;
+      assert(bobToken && bobToken.length >= 16);
+
+      // Attacker tries to hijack Bob using only public playerId without valid token
+      const hijack = rm.joinRoom(created.roomCode, 'sEvil', 'Mallory', joined.playerId, 'wrong-token');
+      assert.equal(hijack, null, 'Wrong reconnectToken must be rejected');
+
+      // Legitimate refresh: sB_new connects BEFORE sB_old closes
+      const reconnected = rm.joinRoom(
+        created.roomCode,
+        'sB_new',
+        'Bob',
+        joined.playerId,
+        bobToken,
+      );
+      assert(reconnected);
+      assert.equal(
+        closed.get('sB_old')?.some((c) => c.code === WS_CLOSE_CODES.SESSION_REPLACED),
+        true,
+        'Old socket must be closed with SESSION_REPLACED',
+      );
+
+      // Delayed old socket close arrives
+      rm.detachSocket('sB_old', false);
+      // Alice disconnects; Bob is still online -> room must survive past 25s grace!
+      rm.detachSocket('sA', false);
+      clock.advance(GAME_CONSTANTS.EMPTY_ROOM_GRACE_MS + 1000);
+      assert.equal(rm.hasRoom(created.roomCode), true, 'Online reconnected player must keep room alive');
+      const bobState = latestState.get('sB_new');
+      assert(bobState);
+      assert.equal(
+        bobState.players.find((p) => p.id === joined.playerId)?.connected,
+        true,
+        'Reconnected player must remain connected after stale close',
+      );
+      rm.detachSocket('sB_new', true);
+    }
+
+    // 4. P0-03: Offline lobby seat pruned on startMatch; match_end host leave transfers host to online human
+    {
+      const { rm, latestState, errors } = createHarness();
+      const created = rm.createRoom('sHost', 'Host');
+      assert(created);
+      const joined = rm.joinRoom(created.roomCode, 'sGuest', 'Guest');
+      assert(joined);
+
+      // Guest drops offline in lobby; Host tries to startMatch -> offline seat pruned -> cannot start with 1 online tank
+      rm.detachSocket('sGuest', false);
+      rm.startMatch('sHost');
+      assert.equal(latestState.get('sHost')?.phase, 'lobby', 'Cannot start match with only 1 online human and 1 offline ghost');
+      assert((errors.get('sHost')?.length ?? 0) > 0);
+
+      // Re-join Guest2, verify match_end host transfer
+      const joined2 = rm.joinRoom(created.roomCode, 'sGuest2', 'Guest2');
+      assert(joined2);
+      rm.startMatch('sHost');
+      assert.equal(latestState.get('sHost')?.phase, 'prep');
+      // returnToLobby must be blocked during prep
+      rm.returnToLobby('sHost');
+      assert.equal(latestState.get('sHost')?.phase, 'prep', 'returnToLobby must be blocked outside match_end');
+
+      // Force match_end phase to test host transfer on explicit leave
+      const internalRoom = (rm as unknown as { rooms: Map<string, { phase: string }> }).rooms.get(created.roomCode)!;
+      internalRoom.phase = 'match_end';
+      rm.detachSocket('sHost', true);
+
+      const guest2State = latestState.get('sGuest2');
+      assert(guest2State);
+      assert.equal(
+        guest2State.players.find((p) => p.id === joined2.playerId)?.isHost,
+        true,
+        'Online human must inherit host when host leaves in match_end',
+      );
+
+      // New host returns room to lobby cleanly
+      rm.returnToLobby('sGuest2');
+      assert.equal(latestState.get('sGuest2')?.phase, 'lobby', 'New host must be able to return to lobby');
+      assert.equal(
+        latestState.get('sGuest2')?.players.length,
+        1,
+        'Departed host must be pruned when returning to lobby',
+      );
+      rm.detachSocket('sGuest2', true);
+    }
+
+    // 5. P1-12: Strict input validation (no float truncation, no string coercion, integer teamId, boolean ready)
+    {
+      const { rm, latestState, errors, rateTracker, transport } = createHarness();
+      const created = rm.createQuickSoloRoom('s1', 'Validator', 1, 'team');
+      assert(created);
+
+      // Non-integer teamId must be rejected
+      handleRawWsMessage(
+        rm,
+        transport,
+        rateTracker,
+        's1',
+        JSON.stringify({ type: 'room:setTeam', targetId: created.playerId, teamId: 0.5 }),
+      );
+      assert((errors.get('s1')?.length ?? 0) >= 1, 'Float teamId must be rejected');
+
+      rm.startMatch('s1');
+      const before = latestState.get('s1')?.selfPrivate?.attributes;
+      assert(before);
+
+      // Float & string attributes must be rejected without mutating build
+      handleRawWsMessage(
+        rm,
+        transport,
+        rateTracker,
+        's1',
+        JSON.stringify({
+          type: 'prep:updateBuild',
+          attributes: { firepower: 4.8, ballistics: '3', fireRate: 0, mobility: 0, armor: 0, tactics: 0 },
+          strategy: DEFAULT_STRATEGY(),
+        }),
+      );
+      assert.deepEqual(
+        latestState.get('s1')?.selfPrivate?.attributes,
+        before,
+        'Invalid attribute types must not mutate state',
+      );
+
+      // Non-boolean ready must be rejected
+      handleRawWsMessage(
+        rm,
+        transport,
+        rateTracker,
+        's1',
+        JSON.stringify({ type: 'prep:setReady', ready: 'yes' }),
+      );
+      assert.equal(
+        latestState.get('s1')?.players.find((p) => p.id === created.playerId)?.ready,
+        false,
+        'Non-boolean ready must be rejected',
+      );
+
+      // Dark-card check: opponent cannot see private build in prep
+      const created2 = rm.createRoom('pA', 'PA');
+      assert(created2);
+      const joined2 = rm.joinRoom(created2.roomCode, 'pB', 'PB');
+      assert(joined2);
+      rm.startMatch('pA');
+      rm.updateBuild('pA', { ...DEFAULT_ATTRIBUTES(), firepower: 7, armor: 3 }, DEFAULT_STRATEGY());
+      const pbView = latestState.get('pB');
+      const paPublicInPbView = pbView?.players.find((p) => p.id === created2.playerId);
+      assert.equal(paPublicInPbView?.revealedBuild, undefined, 'Alive opponent build must stay hidden');
+      assert.equal(
+        JSON.stringify(pbView).includes(latestState.get('pA')!.selfPrivate!.reconnectToken),
+        false,
+        'Reconnect token must never appear in another player payload',
+      );
+
+      rm.detachSocket('s1', true);
+      rm.detachSocket('pA', true);
+      rm.detachSocket('pB', true);
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Bot Prep Allocation: 4-tier AI difficulty economy contrast + no single-stat 9-10 dump on R1
+    // ------------------------------------------------------------------
+    {
+      const { rm } = createHarness();
+      const created = rm.createRoom('bot_check', 'Host');
+      assert(created);
+      rm.updateConfig('bot_check', { aiDifficulty: 'pro' });
+      for (let i = 0; i < 5; i++) rm.addBot('bot_check');
+      rm.startMatch('bot_check');
+
+      const roomsMap = (rm as unknown as { rooms: Map<string, { players: Array<{ isBot: boolean; attributes: Record<string, number> }> }> }).rooms;
+      const roomObj = roomsMap.get(created.roomCode);
+      assert(roomObj);
+      const bots = roomObj.players.filter((p) => p.isBot);
+      assert.equal(bots.length, 5);
+      for (const bot of bots) {
+        const vals = Object.values(bot.attributes);
+        const total = vals.reduce((a, b) => a + b, 0);
+        const maxSingle = Math.max(...vals);
+        assert.equal(total, GAME_CONSTANTS.OPENING_POINTS, 'Pro R1 bot must spend full 12 opening pts');
+        assert(
+          maxSingle <= 8,
+          `Round 1 bot must not dump 9-10 points into one stat (got ${JSON.stringify(bot.attributes)})`,
+        );
+      }
+      rm.detachSocket('bot_check', true);
+
+      // HoF bot must invest solidly on R1 (no 0-pt naked opening!) and never dump 9-10 into one stat on R1
+      const { rm: rmHof } = createHarness();
+      const createdHof = rmHof.createRoom('hof_host', 'HoFHost');
+      assert(createdHof);
+      rmHof.updateConfig('hof_host', { aiDifficulty: 'hof' });
+      rmHof.addBot('hof_host');
+      rmHof.startMatch('hof_host');
+      const hofRoom = (rmHof as unknown as { rooms: Map<string, { players: Array<{ isBot: boolean; attributes: Record<string, number>; totalPointsEarned: number }> }> }).rooms.get(createdHof.roomCode)!;
+      const hofBot = hofRoom.players.find((p) => p.isBot)!;
+      const hofSpent = Object.values(hofBot.attributes).reduce((a, b) => a + b, 0);
+      assert(
+        hofSpent >= 9,
+        `HoF bot must spend solidly on R1 instead of naked 0-pt opening (spent ${hofSpent}/${hofBot.totalPointsEarned})`,
+      );
+      assert(
+        Math.max(...Object.values(hofBot.attributes)) <= 8,
+        'HoF bot must not dump 9+ into a single stat on R1',
+      );
+      rmHof.detachSocket('hof_host', true);
+    }
+
+    // ------------------------------------------------------------------
+    // 6. v2 Economy, 4-Team Expansion Auto-Balance, 45s Prep, Interest Lock, Streaks & MVP/SVP
+    // ------------------------------------------------------------------
+    {
+      // Archetype sorted-key regression check
+      assert.equal(
+        generate2KArchetype({ ...DEFAULT_ATTRIBUTES(), mobility: 6, precision: 6 }),
+        '灵动稳射游侠',
+        'mobility+precision dual archetype key must match sorted lookup',
+      );
+
+      // Pure formula verification
+      assert.equal(GAME_CONSTANTS.OPENING_POINTS, 12);
+      assert.equal(computeRoundHpLoss(1, 1), 0);
+      assert.equal(computeRoundHpLoss(1, 2), 3);
+      assert.equal(computeRoundHpLoss(1, 8), 9);
+      assert.equal(computeRoundHpLoss(4, 2), 6);
+      assert.equal(computeRoundHpLoss(7, 3), 13);
+      assert.equal(computeRoundHpLoss(10, 2), 14);
+      assert.equal(computeInterestPoints(9), 0);
+      assert.equal(computeInterestPoints(10), 1);
+      assert.equal(computeInterestPoints(49), 4);
+      assert.equal(computeInterestPoints(50), 5);
+      assert.equal(computeInterestPoints(80), 5, 'Interest must cap at +5');
+      assert.equal(computeStreakBonus(1), 0);
+      assert.equal(computeStreakBonus(2), 1);
+      assert.equal(computeStreakBonus(4), 2);
+      assert.equal(computeStreakBonus(6), 3);
+      assert.equal(computeRoundScore(2, 1, 3), 13.5);
+
+      // 8 players FFA -> 2-team -> 4-team expansion must auto-rebalance into 2/2/2/2 (not 4/4/0/0!)
+      const { rm, latestState } = createHarness();
+      const created = rm.createRoom('s4t', 'Commander');
+      assert(created);
+      for (let i = 0; i < 7; i++) rm.addBot('s4t');
+      rm.updateConfig('s4t', { mode: 'team' }); // default 2 teams -> 4/4
+      rm.updateConfig('s4t', { teamCount: 4, prepDurationSec: 45, aiDifficulty: 'hof' });
+      const stLobby = latestState.get('s4t')!;
+      assert.equal(stLobby.config.teamCount, 4);
+      assert.equal(stLobby.config.prepDurationSec, 45);
+      assert.equal(stLobby.config.aiDifficulty, 'hof');
+      assert.equal(stLobby.teams.length, 4);
+      assert.equal(stLobby.players.length, 8);
+      for (let tid = 0; tid < 4; tid++) {
+        assert.equal(
+          stLobby.players.filter((p) => p.teamId === tid).length,
+          2,
+          `Expanding 2->4 teams with 8 players must populate team ${tid} with 2 players`,
+        );
+      }
+
+      // Start match, leave 12 unspent points (+1 locked interest), enter battle, finish battle -> verify interest + MVP/SVP
+      rm.startMatch('s4t');
+      assert.equal(latestState.get('s4t')?.selfPrivate?.availablePoints, 12);
+      assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 1);
+
+      rm.setReady('s4t', true);
+      clock.advance(500);
+      assert.equal(latestState.get('s4t')?.phase, 'battle');
+      assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 1);
+
+      // Advance in 250ms steps until battle settles into round_end (don't overshoot into Round 2!)
+      for (let step = 0; step < 360 && latestState.get('s4t')?.phase === 'battle'; step++) {
+        clock.advance(250);
+      }
+      const summaryState = latestState.get('s4t')!;
+      assert.equal(summaryState.phase, 'round_end', 'Battle must settle into round_end');
+      const summary = summaryState.lastRoundSummary!;
+      assert(summary.mvp, 'RoundSummary must award winning-side MVP');
+      assert(summary.svp, 'RoundSummary must award losing-side SVP');
+      assert.equal(summary.mvp.bonusPoints, 2);
+      assert.equal(summary.svp.bonusPoints, 1);
+      // Verify team-level shared arithmetic is 100% consistent (no individual interest leaked into shared row)
+      for (const pl of summary.placements) {
+        assert.equal(pl.pointsInterest, 0, 'Team shared placement row must not mix individual interest');
+        assert.equal(
+          pl.pointsBase + pl.pointsStreak + pl.pointsCapture + pl.pointsKill,
+          pl.pointsTotalGained,
+          'Team shared placement breakdown must sum exactly to pointsTotalGained',
+        );
+      }
+      // Verify host received locked +1 interest in memberBreakdowns
+      const allMembers = summary.placements.flatMap((pl) => pl.memberBreakdowns ?? []);
+      const hostBd = allMembers.find((m) => m.playerId === created.playerId);
+      assert(hostBd, 'Team mode must include per-member breakdown');
+      assert.equal(hostBd.pointsInterest, 1, 'Host must receive locked +1 interest on round settlement');
+
+      rm.detachSocket('s4t', true);
+    }
+
+    console.log('All RoomManager P0, security & v2 economy regression tests passed!');
+  } finally {
+    clock.restore();
+  }
+}
