@@ -7,6 +7,7 @@ import {
   type RevealedBuild,
   STRATEGY_META,
 } from '@tank-war/shared';
+import { AttrIcon, BadgeIcon, MiniTankSvg } from './BlueprintIcons';
 
 interface BuildCardProps {
   name: string;
@@ -42,7 +43,7 @@ export const BuildCard: React.FC<BuildCardProps> = ({
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          <span className="color-dot" style={{ background: color }} />
+          <MiniTankSvg color={color} size={32} />
           <div style={{ minWidth: 0 }}>
             <div
               style={{
@@ -89,7 +90,10 @@ export const BuildCard: React.FC<BuildCardProps> = ({
                 fontSize: 11.5,
               }}
             >
-              <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>{meta.name}</span>
+              <span style={{ color: 'var(--text-muted)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <AttrIcon attr={k} size={12} color={val > 0 ? meta.color : '#71717a'} />
+                {meta.name}
+              </span>
               <span
                 className="mono-num"
                 style={{
@@ -113,12 +117,10 @@ export const BuildCard: React.FC<BuildCardProps> = ({
               <span
                 key={bid}
                 className={`badge-pill unlocked ${b.tier}`}
-                style={{ padding: '2px 7px', fontSize: 11, cursor: 'default' }}
+                style={{ padding: '2px 7px 2px 4px', fontSize: 11, cursor: 'default', display: 'inline-flex', alignItems: 'center', gap: 4 }}
                 title={b.desc}
               >
-                <span className="badge-tier-tag">
-                  {b.tier === 'hof' ? '紫' : b.tier === 'silver' ? '银' : '铜'}
-                </span>
+                <BadgeIcon badgeId={b.id} tier={b.tier} unlocked size={15} />
                 {b.name}
               </span>
             );

@@ -124,6 +124,8 @@ export interface PlayerPublicState {
   damageTotal: number;
   winStreak: number;
   lossStreak: number;
+  eliminatedRound?: number;
+  finalRank?: number;
   revealedBuild?: RevealedBuild;
 }
 
@@ -151,6 +153,43 @@ export interface TeamPublicState {
   aliveInMatch: boolean;
 }
 
+export interface SelfDeathDamageEntry {
+  sourceId: string;
+  sourceName: string;
+  color: string;
+  amount: number;
+  cause: KillCause;
+}
+
+export interface SelfDeathRecap {
+  eliminatedAtSec: number;
+  killerId: string | null;
+  killerName: string;
+  killerColor: string;
+  cause: KillCause;
+  bounces: number;
+  last5sDamage: SelfDeathDamageEntry[];
+  tracePoints?: Array<{ x: number; y: number }>;
+}
+
+export interface SelfBadgeImpact {
+  badgeId: BadgeId;
+  triggers: number;
+  summary: string;
+}
+
+export interface SelfRoundAttribution {
+  round: number;
+  deathRecap?: SelfDeathRecap;
+  badgeImpacts: SelfBadgeImpact[];
+}
+
+export interface ObservedPublicClue {
+  round: number;
+  targetId: string;
+  tag: string;
+}
+
 export interface RoomStatePayload {
   roomCode: string;
   phase: RoomPhase;
@@ -161,6 +200,9 @@ export interface RoomStatePayload {
   teams: TeamPublicState[];
   selfId: string;
   selfPrivate?: PlayerPrivateState;
+  selfRoundAttribution?: SelfRoundAttribution;
+  publicClues?: ObservedPublicClue[];
+  pendingDraftStrategy?: BrainStrategy;
   currentMazeId?: number;
   lastRoundSummary?: RoundSummary;
   champion?: {
@@ -252,10 +294,31 @@ export interface BulletSnap {
   bounces: number;
   isWallBreaker: boolean;
   isHoming: boolean;
+  actuallyCurved?: boolean;
   isExplosive: boolean;
   isSniperBeam?: boolean;
   isCrit?: boolean;
   isTurretShot?: boolean;
+  color: string;
+}
+
+export interface BulletSubEvent {
+  bulletId: number;
+  subT: number; // 0..1 within current tick
+  x: number;
+  y: number;
+  kind: 'bounce' | 'hit' | 'wall_break';
+  ownerId: string;
+  targetId?: string;
+  bounces?: number;
+}
+
+export interface FinalKillTrace {
+  points: Array<{ x: number; y: number }>;
+  bounces: number;
+  killerName: string;
+  victimId: string;
+  cause: KillCause;
   color: string;
 }
 
@@ -317,6 +380,7 @@ export interface PoisonSnap {
 
 export type VfxType =
   | 'fire'
+  | 'hit'
   | 'ricochet'
   | 'explosion'
   | 'wall_break'
@@ -346,7 +410,13 @@ export interface VfxEvent {
   text?: string;
   actorId?: string;
   targetId?: string;
-  subKind?: 'emp_disrupt' | 'emp_overload' | 'golden_capture' | 'shield_gain' | 'hp_heal';
+  subKind?:
+    | 'emp_disrupt'
+    | 'emp_overload'
+    | 'golden_capture'
+    | 'shield_gain'
+    | 'hp_heal'
+    | 'self_kill';
 }
 
 export type KillCause =
@@ -418,8 +488,12 @@ export interface BattleSnapshot {
   wrecks: WreckSnap[];
   poison: PoisonSnap;
   vfx: VfxEvent[];
+  bulletEvents?: BulletSubEvent[];
+  finalKillTrace?: FinalKillTrace;
   killFeed: KillFeedItem[];
   prophetHints?: ProphetHint[];
+  selfDeathRecap?: SelfDeathRecap;
+  selfIntentHint?: string;
   postBattleBanner?: PostBattleBanner;
 }
 
@@ -431,6 +505,7 @@ export interface RoundPlayerBreakdown {
   assists: number;
   captures: number;
   capturePoints: number;
+  chestsEarned?: number;
   damageDealt: number;
   roundScore: number;
   pointsInterest: number;
@@ -520,6 +595,7 @@ export interface ComputedTankStats {
   debuffResist: number;
   gadgetCdMult: number;
   gadgetPowerMult: number;
+  engineeringDamageResistPct: number;
   lifestealPct: number;
   poisonResistPct: number;
   badges: Set<BadgeId>;

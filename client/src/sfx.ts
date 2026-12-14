@@ -6,6 +6,7 @@ class SoundEngine {
   private muted =
     typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_muted') === '1';
   private lastPlayed = new Map<string, number>();
+  private duckUntilMs = 0;
 
   isMuted(): boolean {
     return this.muted;
@@ -49,6 +50,11 @@ class SoundEngine {
     const prio = Boolean(opts?.priority);
     const subKind = opts?.subKind;
     const t = ctx.currentTime;
+    const nowMs = performance.now();
+    if ((type === 'kill' || type === 'shield_pop') && prio) {
+      this.duckUntilMs = Math.max(this.duckUntilMs, nowMs + 180);
+    }
+    const volScale = prio ? 1.0 : nowMs < this.duckUntilMs ? 0.34 : 0.56;
     switch (type) {
       case 'fire': {
         if (!this.throttle('fire', 55, prio)) return;
@@ -57,11 +63,26 @@ class SoundEngine {
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(190, t);
         osc.frequency.exponentialRampToValueAtTime(55, t + 0.08);
-        gain.gain.setValueAtTime(prio ? 0.12 : 0.095, t);
+        gain.gain.setValueAtTime((prio ? 0.12 : 0.095) * volScale, t);
         gain.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
         osc.connect(gain).connect(ctx.destination);
         osc.start(t);
         osc.stop(t + 0.095);
+        break;
+      }
+      case 'hit': {
+        if (!this.throttle('hit', 42, prio)) return;
+        // Crisp short metallic armor ping
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(640 + Math.random() * 90, t);
+        osc.frequency.exponentialRampToValueAtTime(280, t + 0.045);
+        gain.gain.setValueAtTime(0.085 * volScale, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.055);
         break;
       }
       case 'ricochet': {
@@ -71,7 +92,7 @@ class SoundEngine {
         osc.type = 'sine';
         osc.frequency.setValueAtTime(880 + Math.random() * 240, t);
         osc.frequency.exponentialRampToValueAtTime(420, t + 0.055);
-        gain.gain.setValueAtTime(0.06, t);
+        gain.gain.setValueAtTime(0.06 * volScale, t);
         gain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
         osc.connect(gain).connect(ctx.destination);
         osc.start(t);
@@ -80,29 +101,42 @@ class SoundEngine {
       }
       case 'explosion': {
         if (!this.throttle('explosion', 85, prio)) return;
-        this.playNoiseBurst(ctx, 0.17, 0.14, 210);
+        this.playNoiseBurst(ctx, 0.17, 0.14 * volScale, 210);
         break;
       }
       case 'wall_break': {
         if (!this.throttle('wall_break', 90, prio)) return;
         // Distinct dual-layer masonry crack + low rubble crumble
-        this.playNoiseBurst(ctx, 0.08, 0.19, 900);
-        this.playNoiseBurst(ctx, 0.24, 0.17, 260);
+        this.playNoiseBurst(ctx, 0.08, 0.19 * volScale, 900);
+        this.playNoiseBurst(ctx, 0.24, 0.17 * volScale, 260);
         break;
       }
       case 'kill': {
         if (!this.throttle('kill', 90, prio)) return;
-        this.playNoiseBurst(ctx, 0.28, prio ? 0.24 : 0.2, 180);
+        this.playNoiseBurst(ctx, 0.28, (prio ? 0.24 : 0.18) * Math.max(0.65, volScale), 180);
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(140, t);
-        osc.frequency.exponentialRampToValueAtTime(40, t + 0.24);
-        gain.gain.setValueAtTime(prio ? 0.16 : 0.13, t);
-        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(t);
-        osc.stop(t + 0.26);
+        osc.type = subKind === 'self_kill' ? 'triangle' : 'sawtooth';
+        if (subKind === 'self_kill') {
+          // Comedic self-ricochet descending warble
+          osc.frequency.setValueAtTime(520, t);
+          osc.frequency.exponentialRampToValueAtTime(160, t + 0.15);
+          osc.frequency.exponentialRampToValueAtTime(260, t + 0.22);
+          osc.frequency.exponentialRampToValueAtTime(95, t + 0.34);
+          gain.gain.setValueAtTime(0.16, t);
+          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(t);
+          osc.stop(t + 0.37);
+        } else {
+          osc.frequency.setValueAtTime(140, t);
+          osc.frequency.exponentialRampToValueAtTime(40, t + 0.24);
+          gain.gain.setValueAtTime((prio ? 0.16 : 0.12) * Math.max(0.65, volScale), t);
+          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(t);
+          osc.stop(t + 0.26);
+        }
         break;
       }
       case 'capture_done': {

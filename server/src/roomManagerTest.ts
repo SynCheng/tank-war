@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {
+  computeBuildPointCost,
   computeInterestPoints,
   computeRoundHpLoss,
   computeRoundScore,
   computeStreakBonus,
+  countHofLines,
   DEFAULT_ATTRIBUTES,
   DEFAULT_STRATEGY,
   GAME_CONSTANTS,
@@ -172,7 +174,7 @@ export function runRoomManagerTests(): void {
       // Ready -> edit build at 200ms => auto-unreadied & countdown cancelled
       rm.setReady('s1', true);
       clock.advance(200);
-      const attrs = { ...DEFAULT_ATTRIBUTES(), firepower: 5, armor: 5 };
+      const attrs = { ...DEFAULT_ATTRIBUTES(), firepower: 6, armor: 3 };
       rm.updateBuild('s1', attrs, DEFAULT_STRATEGY());
       clock.advance(400);
       assert.equal(latestState.get('s1')?.phase, 'prep', 'Editing build must cancel 450ms countdown');
@@ -393,9 +395,12 @@ export function runRoomManagerTests(): void {
       assert.equal(bots.length, 5);
       for (const bot of bots) {
         const vals = Object.values(bot.attributes);
-        const total = vals.reduce((a, b) => a + b, 0);
+        const spent = computeBuildPointCost(bot.attributes as unknown as ReturnType<typeof DEFAULT_ATTRIBUTES>);
         const maxSingle = Math.max(...vals);
-        assert.equal(total, GAME_CONSTANTS.OPENING_POINTS, 'Pro R1 bot must spend full 12 opening pts');
+        assert(
+          spent >= 10 && spent <= GAME_CONSTANTS.OPENING_POINTS,
+          `Pro R1 bot must spend opening budget properly under tiered cost (spent ${spent})`,
+        );
         assert(
           maxSingle <= 8,
           `Round 1 bot must not dump 9-10 points into one stat (got ${JSON.stringify(bot.attributes)})`,
@@ -412,7 +417,7 @@ export function runRoomManagerTests(): void {
       rmHof.startMatch('hof_host');
       const hofRoom = (rmHof as unknown as { rooms: Map<string, { players: Array<{ isBot: boolean; attributes: Record<string, number>; totalPointsEarned: number }> }> }).rooms.get(createdHof.roomCode)!;
       const hofBot = hofRoom.players.find((p) => p.isBot)!;
-      const hofSpent = Object.values(hofBot.attributes).reduce((a, b) => a + b, 0);
+      const hofSpent = computeBuildPointCost(hofBot.attributes as unknown as ReturnType<typeof DEFAULT_ATTRIBUTES>);
       assert(
         hofSpent >= 9,
         `HoF bot must spend solidly on R1 instead of naked 0-pt opening (spent ${hofSpent}/${hofBot.totalPointsEarned})`,
@@ -443,11 +448,15 @@ export function runRoomManagerTests(): void {
       assert.equal(computeRoundHpLoss(4, 2), 6);
       assert.equal(computeRoundHpLoss(7, 3), 13);
       assert.equal(computeRoundHpLoss(10, 2), 14);
-      assert.equal(computeInterestPoints(9), 0);
-      assert.equal(computeInterestPoints(10), 1);
-      assert.equal(computeInterestPoints(49), 4);
-      assert.equal(computeInterestPoints(50), 5);
-      assert.equal(computeInterestPoints(80), 5, 'Interest must cap at +5');
+      assert.equal(computeInterestPoints(5), 0);
+      assert.equal(computeInterestPoints(6), 1);
+      assert.equal(computeInterestPoints(12), 2);
+      assert.equal(computeInterestPoints(18), 3);
+      assert.equal(computeInterestPoints(40), 3, 'Short-cycle interest must cap at +3 (18 pts)');
+      assert.equal(computeBuildPointCost({ ...DEFAULT_ATTRIBUTES(), firepower: 3 }), 3);
+      assert.equal(computeBuildPointCost({ ...DEFAULT_ATTRIBUTES(), firepower: 6 }), 9);
+      assert.equal(computeBuildPointCost({ ...DEFAULT_ATTRIBUTES(), firepower: 9 }), 18);
+      assert.equal(countHofLines({ ...DEFAULT_ATTRIBUTES(), firepower: 9, armor: 9 }), 2);
       assert.equal(computeStreakBonus(1), 0);
       assert.equal(computeStreakBonus(2), 1);
       assert.equal(computeStreakBonus(4), 2);
@@ -475,15 +484,15 @@ export function runRoomManagerTests(): void {
         );
       }
 
-      // Start match, leave 12 unspent points (+1 locked interest), enter battle, finish battle -> verify interest + MVP/SVP
+      // Start match, leave 12 unspent points (+2 short-cycle locked interest), enter battle, finish battle -> verify interest + MVP/SVP
       rm.startMatch('s4t');
       assert.equal(latestState.get('s4t')?.selfPrivate?.availablePoints, 12);
-      assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 1);
+      assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 2);
 
       rm.setReady('s4t', true);
       clock.advance(500);
       assert.equal(latestState.get('s4t')?.phase, 'battle');
-      assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 1);
+      assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 2);
 
       // Advance in 250ms steps until battle settles into round_end (don't overshoot into Round 2!)
       for (let step = 0; step < 360 && latestState.get('s4t')?.phase === 'battle'; step++) {
@@ -509,9 +518,71 @@ export function runRoomManagerTests(): void {
       const allMembers = summary.placements.flatMap((pl) => pl.memberBreakdowns ?? []);
       const hostBd = allMembers.find((m) => m.playerId === created.playerId);
       assert(hostBd, 'Team mode must include per-member breakdown');
-      assert.equal(hostBd.pointsInterest, 1, 'Host must receive locked +1 interest on round settlement');
+      assert.equal(hostBd.pointsInterest, 2, 'Host must receive locked +2 short-cycle interest on round settlement');
+      assert(summaryState.selfRoundAttribution, 'Host must receive private round attribution');
 
       rm.detachSocket('s4t', true);
+    }
+
+    // ------------------------------------------------------------------
+    // 7. P0+P1 Regression: Max-2 HoF Cap, Atomic Respec Draft & Hidden Build Privacy
+    // ------------------------------------------------------------------
+    {
+      const { rm, latestState, errors } = createHarness();
+      const created = rm.createRoom('p1_host', 'HostA');
+      assert(created);
+      const joined = rm.joinRoom(created.roomCode, 'p1_guest', 'GuestB');
+      assert(joined);
+      rm.startMatch('p1_host');
+
+      const roomsMap = (rm as unknown as {
+        rooms: Map<string, { players: Array<{ id: string; totalPointsEarned: number; respecCoupons: number; aliveInMatch: boolean }> }>;
+      }).rooms;
+      const rObj = roomsMap.get(created.roomCode)!;
+      const hostInternal = rObj.players.find((p) => p.id === created.playerId)!;
+      hostInternal.totalPointsEarned = 80;
+      hostInternal.respecCoupons = 1;
+
+      // Reject 3 HoF lines (> MAX_HOF_LINES = 2)
+      errors.set('p1_host', []);
+      rm.updateBuild(
+        'p1_host',
+        { ...DEFAULT_ATTRIBUTES(), firepower: 9, armor: 9, ballistics: 9 },
+        DEFAULT_STRATEGY(),
+        1,
+        'hof3_reject',
+      );
+      assert(
+        (errors.get('p1_host') ?? []).some((msg) => msg.includes('最多同时激活 2')),
+        'Must reject 3 HoF lines',
+      );
+
+      // Accept 2 HoF lines (firepower 9 + armor 9 = 36 pts)
+      rm.updateBuild(
+        'p1_host',
+        { ...DEFAULT_ATTRIBUTES(), firepower: 9, armor: 9 },
+        DEFAULT_STRATEGY(),
+        1,
+        'hof2_ok',
+      );
+      assert.equal(latestState.get('p1_host')?.selfPrivate?.attributes.firepower, 9);
+      const guestViewOfHost = latestState.get('p1_guest')?.players.find((p) => p.id === created.playerId);
+      assert.equal(guestViewOfHost?.revealedBuild, undefined, 'Hidden build must never leak to alive rival');
+
+      // Atomic respec draft commit: swap to precision 9 + mobility 6 in one op and deduct 1 coupon
+      rm.commitRespecDraft(
+        'p1_host',
+        { ...DEFAULT_ATTRIBUTES(), precision: 9, mobility: 6 },
+        DEFAULT_STRATEGY(),
+        1,
+        'draft_ok',
+      );
+      assert.equal(latestState.get('p1_host')?.selfPrivate?.respecCoupons, 0, 'Atomic respec must deduct 1 coupon');
+      assert.equal(latestState.get('p1_host')?.selfPrivate?.attributes.precision, 9);
+      assert.equal(latestState.get('p1_host')?.selfPrivate?.attributes.firepower, 0);
+
+      rm.detachSocket('p1_host', true);
+      rm.detachSocket('p1_guest', true);
     }
 
     console.log('All RoomManager P0, security & v2 economy regression tests passed!');

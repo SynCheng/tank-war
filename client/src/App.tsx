@@ -21,7 +21,8 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorSeq, setErrorSeq] = useState(0);
   const [connStatus, setConnStatus] = useState<ConnectionStatus>('idle');
-  const [watchNote, setWatchNote] = useState<OpponentWatchNote | null>(null);
+  const [watchNotes, setWatchNotes] = useState<OpponentWatchNote[]>([]);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const errorTimerRef = useRef<number | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
 
@@ -47,7 +48,7 @@ export default function App() {
 
         // Clear in-match observation notes when returning to lobby or finishing match
         if (payload.phase === 'lobby' || payload.phase === 'match_end') {
-          setWatchNote(null);
+          setWatchNotes([]);
         }
 
         // Play round/match result jingle on phase transition (skip round_end jingle if final champion already decided)
@@ -60,7 +61,13 @@ export default function App() {
                 : payload.selfId;
             const myEntry = payload.lastRoundSummary.placements.find((pl) => pl.id === selfKey);
             if (myEntry) {
-              sfx.playRoundResult(myEntry.rank === 1);
+              if (myEntry.rank === 1) {
+                sfx.playRoundResult(true);
+              } else if (myEntry.streakKind === 'win') {
+                sfx.playUiTick(true);
+              } else {
+                sfx.playRoundResult(false);
+              }
             }
           } else if (payload.phase === 'match_end' && payload.champion) {
             const self = payload.players.find((p) => p.id === payload.selfId);
@@ -140,7 +147,7 @@ export default function App() {
 
   // Global M shortcut to toggle sound outside BattleView (BattleView manages its own M state)
   useEffect(() => {
-    if (!room || room.phase === 'battle') return;
+    if (!room || room.phase === 'battle' || rulesOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -152,7 +159,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [room]);
+  }, [room, rulesOpen]);
 
   const client = getTankClient();
 
@@ -172,7 +179,7 @@ export default function App() {
     client.leave();
     sessionStorage.removeItem('tankwar_session');
     setRoom(null);
-    setWatchNote(null);
+    setWatchNotes([]);
     const url = new URL(window.location.href);
     url.searchParams.delete('room');
     window.history.replaceState({}, '', url.toString());
@@ -258,46 +265,78 @@ export default function App() {
           room={room}
           connStatus={connStatus}
           errorSeq={errorSeq}
-          watchNote={watchNote}
-          onClearWatchNote={() => setWatchNote(null)}
+          modalBlocked={rulesOpen}
+          watchNotes={watchNotes}
+          onRemoveWatchNote={(targetId: string) =>
+            setWatchNotes((prev) => prev.filter((n) => n.targetId !== targetId))
+          }
           onUpdateBuild={(attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) =>
             client.send({ type: 'prep:updateBuild', attributes, strategy, round, opId })
           }
           onUseRespec={(round: number, opId: string) =>
             client.send({ type: 'prep:useRespec', round, opId })
           }
+          onCommitRespec={(attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) =>
+            client.send({ type: 'prep:commitRespec', attributes, strategy, round, opId })
+          }
           onSetReady={(ready: boolean, round: number, buildVersion: number) =>
             client.send({ type: 'prep:setReady', ready, round, buildVersion })
           }
+          onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
         />
       )}
 
       {room?.phase === 'battle' && (
         <BattleView
           room={room}
-          watchTargetId={watchNote?.targetId ?? null}
+          modalBlocked={rulesOpen}
+          watchTargetIds={watchNotes.map((n) => n.targetId)}
           onSelectWatchTarget={(tank) =>
-            setWatchNote((prev) =>
-              prev?.targetId === tank.id
-                ? null
-                : {
-                    targetId: tank.id,
-                    targetName: tank.name,
-                    targetColor: tank.color,
-                    round: room.round,
-                    summaryText: `R${room.round} 战场观察：击杀 ${tank.kills} · 打卡 ${tank.captures}`,
-                  },
-            )
+            setWatchNotes((prev) => {
+              const targetPlayer = room.players.find((p) => p.id === tank.id);
+              const canonicalId =
+                room.config.mode === 'team' && targetPlayer?.teamId !== null && targetPlayer?.teamId !== undefined
+                  ? `team_${targetPlayer.teamId}`
+                  : tank.id;
+              const canonicalName =
+                room.config.mode === 'team' && targetPlayer?.teamId !== null && targetPlayer?.teamId !== undefined
+                  ? (room.teams.find((t) => t.teamId === targetPlayer.teamId)?.name ?? tank.name)
+                  : tank.name;
+              const exists = prev.some((n) => n.targetId === canonicalId || n.targetId === tank.id);
+              if (exists) {
+                return prev.filter((n) => n.targetId !== canonicalId && n.targetId !== tank.id);
+              }
+              const nextNote: OpponentWatchNote = {
+                targetId: canonicalId,
+                targetName: canonicalName,
+                targetColor: tank.color,
+                round: room.round,
+                summaryText: `R${room.round} 观察：击杀 ${tank.kills} · 打卡 ${tank.captures}`,
+              };
+              return [nextNote, ...prev].slice(0, 2);
+            })
           }
+          onDraftStrategy={(strategy: BrainStrategy) =>
+            client.send({ type: 'battle:draftStrategy', strategy })
+          }
+          onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
         />
       )}
 
       {room?.phase === 'round_end' && (
         <RoundSummaryView
           room={room}
-          watchNote={watchNote}
-          onSetWatchNote={setWatchNote}
+          watchNotes={watchNotes}
+          onToggleWatchNote={(note) =>
+            setWatchNotes((prev) => {
+              if (prev.some((n) => n.targetId === note.targetId)) {
+                return prev.filter((n) => n.targetId !== note.targetId);
+              }
+              return [note, ...prev].slice(0, 2);
+            })
+          }
           onSkipSummary={() => client.send({ type: 'round:skipSummary', round: room.round })}
+          onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
         />
       )}
 
@@ -310,6 +349,8 @@ export default function App() {
       )}
 
       <RulesFabAndModal
+        open={rulesOpen}
+        onOpenChange={setRulesOpen}
         phase={room?.phase}
         phaseEndsAt={room?.phaseEndsAt}
         inRoom={Boolean(room)}

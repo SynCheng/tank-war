@@ -418,7 +418,7 @@ function drawBadgeScene(ctx: CanvasRenderingContext2D, badgeId: BadgeId, t: numb
       } else {
         const after = (t - hitT) / (1 - hitT);
         drawRing(ctx, pts[4].x, pts[4].y, lerp(8, 28, after), '#DC2626', 1 - after);
-        drawTag(ctx, pts[4].x - 10, pts[4].y - 24, '+75% 暴击!', '#DC2626', 1);
+        drawTag(ctx, pts[4].x - 10, pts[4].y - 24, '+75% 弹射增伤!', '#DC2626', 1);
       }
       break;
     }

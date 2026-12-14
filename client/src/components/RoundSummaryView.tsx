@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { GAME_CONSTANTS, type KillCause, type RoomStatePayload } from '@tank-war/shared';
+import { BADGE_BY_ID, GAME_CONSTANTS, type KillCause, type RoomStatePayload } from '@tank-war/shared';
 
 const DEATH_CAUSE_LABELS: Record<KillCause, string> = {
   direct: '被直射炮弹击毁',
@@ -14,14 +14,24 @@ const DEATH_CAUSE_LABELS: Record<KillCause, string> = {
 };
 import { Clock, Eye, FastForward, Trophy } from 'lucide-react';
 import { BuildCard } from './BuildCard';
+import {
+  BadgeIcon,
+  MvpCrownIcon,
+  RespecTicketIcon,
+  StreakFireIcon,
+  StreakIceIcon,
+  SvpStarIcon,
+} from './BlueprintIcons';
 import type { OpponentWatchNote } from './PrepView';
+import { StageTimelineBar } from './StageTimelineBar';
 import { sfx } from '../sfx';
 
 interface RoundSummaryViewProps {
   room: RoomStatePayload;
-  watchNote?: OpponentWatchNote | null;
-  onSetWatchNote?: (note: OpponentWatchNote | null) => void;
+  watchNotes?: OpponentWatchNote[];
+  onToggleWatchNote?: (note: OpponentWatchNote) => void;
   onSkipSummary: () => void;
+  onFastForwardBots?: () => void;
 }
 
 const PRE_IMPACT_MS = 450;
@@ -51,9 +61,10 @@ const SummaryCountdown: React.FC<{ phaseEndsAt: number; isFinalRound: boolean }>
 
 export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
   room,
-  watchNote,
-  onSetWatchNote,
+  watchNotes = [],
+  onToggleWatchNote,
   onSkipSummary,
+  onFastForwardBots,
 }) => {
   const summary = room.lastRoundSummary;
   const [impacted, setImpacted] = useState(false);
@@ -176,9 +187,14 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
   if (!summary) return null;
 
   const eliminatedReveals = summary.placements.flatMap((p) => p.revealedBuilds ?? []);
-  const connectedHumans = room.players.filter((p) => !p.isBot && p.connected);
-  const skippedHumans = connectedHumans.filter((p) => p.skipSummaryReady).length;
+  const aliveConnectedHumans = room.players.filter((p) => !p.isBot && p.connected && p.aliveInMatch);
+  const skipVotePool =
+    aliveConnectedHumans.length > 0
+      ? aliveConnectedHumans
+      : room.players.filter((p) => !p.isBot && p.connected);
+  const skippedHumans = skipVotePool.filter((p) => p.skipSummaryReady).length;
   const selfSkipped = Boolean(self?.skipSummaryReady);
+  const canFastForwardBots = !isFinalRound && aliveConnectedHumans.length === 0 && Boolean(onFastForwardBots);
   const nextLabel = isFinalRound ? '查看总冠军' : '继续下一回合';
 
   const myPrevHp = myPlacement
@@ -224,6 +240,15 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <SummaryCountdown phaseEndsAt={room.phaseEndsAt} isFinalRound={isFinalRound} />
+          {canFastForwardBots && (
+            <button
+              className="btn btn-secondary"
+              onClick={onFastForwardBots}
+              title="场上已无存活真人，立即模拟剩余 AI 回合并查看总冠军"
+            >
+              <FastForward size={15} /> 快进至终局结果
+            </button>
+          )}
           <button
             className={`btn ${selfSkipped ? 'btn-secondary' : 'btn-primary'}`}
             disabled={selfSkipped}
@@ -231,13 +256,21 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
           >
             <FastForward size={15} />
             {selfSkipped
-              ? `等待其他玩家 (${skippedHumans}/${connectedHumans.length})`
-              : connectedHumans.length > 1
-                ? `${nextLabel} (${skippedHumans}/${connectedHumans.length})`
+              ? `等待其他玩家 (${skippedHumans}/${skipVotePool.length})`
+              : skipVotePool.length > 1
+                ? `${nextLabel} (${skippedHumans}/${skipVotePool.length})`
                 : nextLabel}
           </button>
         </div>
       </div>
+
+      {/* Continuous Stage Progress */}
+      <StageTimelineBar
+        round={summary.round}
+        phase="round_end"
+        mode={room.config.mode}
+        aliveUnits={summary.placements.length}
+      />
 
       {/* Pinned 3-Tile Personal Review Strip (Readable in 8s on Desktop & Mobile) */}
       {myPlacement ? (
@@ -248,6 +281,11 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
             </span>
             <div className="summary-hero-value mono-num">
               第 #{myPlacement.rank} 名 ·{' '}
+              {myPlacement.streakKind === 'win' && (
+                <span style={{ fontSize: 13, color: '#047857', marginRight: 6 }}>
+                  上半区{(myPlacement.streakCount ?? 0) >= 2 ? ` ${myPlacement.streakCount}连胜` : ''}
+                </span>
+              )}
               {myPlacement.hpLost > 0 ? (
                 <span style={{ color: '#dc2626' }}>-{myActualLoss} HP</span>
               ) : (
@@ -291,6 +329,9 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                 ? myMemberBreakdown.pointsAward
                 : (myPlacement.pointsAward ?? 0);
               const myAwardKind = myMemberBreakdown ? myMemberBreakdown.award : myPlacement.award;
+              const myChestsEarned = myMemberBreakdown
+                ? (myMemberBreakdown.chestsEarned ?? 0)
+                : myPlacement.chestsThisRound;
               const parts: string[] = [`保底+${myPlacement.pointsBase}`];
               if (myInt > 0) parts.push(`利息+${myInt}`);
               if (myStreak > 0) {
@@ -300,16 +341,24 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
               }
               if (myPlacement.pointsKill > 0) parts.push(`击杀+${myPlacement.pointsKill}`);
               if (myPlacement.pointsCapture > 0) parts.push(`打卡+${myPlacement.pointsCapture}`);
-              if (myAward > 0) parts.push(`${myAwardKind === 'mvp' ? 'MVP' : 'SVP'}+${myAward}`);
+              if (myAward > 0) parts.push(`${myAwardKind === 'mvp' ? 'MVP' : '追赶之星'}+${myAward}`);
               return (
                 <>
-                  <div className="summary-hero-value mono-num" style={{ color: '#047857' }}>
+                  <div className="summary-hero-value mono-num" style={{ color: '#047857', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     +{myTotal} 点
-                    {myAwardKind === 'mvp' && <span className="award-chip mvp">MVP +2</span>}
-                    {myAwardKind === 'svp' && <span className="award-chip svp">SVP +1</span>}
-                    {myPlacement.chestsThisRound > 0 && (
-                      <span style={{ fontSize: 13, color: '#6d28d9', marginLeft: 6 }}>
-                        +洗点箱×{myPlacement.chestsThisRound}
+                    {myAwardKind === 'mvp' && (
+                      <span className="award-chip mvp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <MvpCrownIcon size={13} color="#b45309" /> 全场最佳 MVP +2
+                      </span>
+                    )}
+                    {myAwardKind === 'svp' && (
+                      <span className="award-chip svp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <SvpStarIcon size={13} color="#6d28d9" /> 追赶之星 SVP +1
+                      </span>
+                    )}
+                    {myChestsEarned > 0 && (
+                      <span style={{ fontSize: 13, color: '#6d28d9', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                        <RespecTicketIcon size={14} color="#6d28d9" /> +{myChestsEarned}
                       </span>
                     )}
                   </div>
@@ -320,7 +369,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
           </div>
 
           <div className="summary-hero-tile" style={{ borderLeft: '3px solid #2563eb' }}>
-            <span className="summary-hero-label">下轮公开观察</span>
+            <span className="summary-hero-label">下轮公开观察（可标记 2 名）</span>
             {topOpponent ? (
               <>
                 <div style={{ fontSize: 14, fontWeight: 800, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
@@ -328,17 +377,13 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                     <span className="color-dot" style={{ background: topOpponent.color, width: 10, height: 10 }} />
                     {topOpponent.name} 本轮 +{topOpponent.pointsTotalGained} 点
                   </span>
-                  {onSetWatchNote && !isFinalRound && (
+                  {onToggleWatchNote && !isFinalRound && (
                     <button
                       type="button"
-                      className={`watch-mark-btn ${watchNote?.targetId === topOpponent.id ? 'active' : ''}`}
-                      onClick={() =>
-                        onSetWatchNote(
-                          watchNote?.targetId === topOpponent.id ? null : buildWatchNoteFor(topOpponent),
-                        )
-                      }
+                      className={`watch-mark-btn ${watchNotes.some((n) => n.targetId === topOpponent.id) ? 'active' : ''}`}
+                      onClick={() => onToggleWatchNote(buildWatchNoteFor(topOpponent))}
                     >
-                      {watchNote?.targetId === topOpponent.id ? '已留意' : '下轮留意'}
+                      {watchNotes.some((n) => n.targetId === topOpponent.id) ? '已留意' : '下轮留意'}
                     </button>
                   )}
                 </div>
@@ -366,12 +411,113 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
         </div>
       )}
 
+      {/* Strictly-Private Personal Combat & Badge Attribution Card (answers "what did my build actually do?") */}
+      {room.selfRoundAttribution &&
+        room.selfRoundAttribution.round === summary.round &&
+        (room.selfRoundAttribution.deathRecap || room.selfRoundAttribution.badgeImpacts.length > 0) && (
+          <div className="panel-card attribution-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div className="panel-title" style={{ fontSize: 14 }}>
+                本局实战归因 · 我的死因与徽章产出
+              </div>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>仅本人可见 · 严格基于服务端实战事件统计</span>
+            </div>
+
+            <div className="attribution-grid">
+              {room.selfRoundAttribution.deathRecap && (
+                <div className="attribution-box death">
+                  <div className="attribution-box-title">
+                    阵亡回溯 ({room.selfRoundAttribution.deathRecap.eliminatedAtSec.toFixed(1)}s)
+                  </div>
+                  <div style={{ fontSize: 13, fontWeight: 800, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span
+                      className="color-dot"
+                      style={{ background: room.selfRoundAttribution.deathRecap.killerColor, width: 9, height: 9 }}
+                    />
+                    <span>{room.selfRoundAttribution.deathRecap.killerName}</span>
+                    <span className="stage-code-chip" style={{ background: '#b91c1c', padding: '1px 6px', fontSize: 10.5 }}>
+                      {DEATH_CAUSE_LABELS[room.selfRoundAttribution.deathRecap.cause]}
+                      {room.selfRoundAttribution.deathRecap.bounces > 0
+                        ? ` (${room.selfRoundAttribution.deathRecap.bounces}跳)`
+                        : ''}
+                    </span>
+                    {onToggleWatchNote &&
+                      !isFinalRound &&
+                      room.selfRoundAttribution.deathRecap.killerId &&
+                      room.selfRoundAttribution.deathRecap.killerId !== room.selfId && (() => {
+                        const killerId = room.selfRoundAttribution!.deathRecap!.killerId!;
+                        const killerPl = summary.placements.find(
+                          (pl) =>
+                            pl.id === killerId ||
+                            pl.memberBreakdowns?.some((m) => m.playerId === killerId),
+                        );
+                        if (!killerPl) return null;
+                        const marked = watchNotes.some((n) => n.targetId === killerPl.id);
+                        return (
+                          <button
+                            type="button"
+                            className={`watch-mark-btn ${marked ? 'active' : ''}`}
+                            onClick={() => onToggleWatchNote(buildWatchNoteFor(killerPl))}
+                          >
+                            {marked ? '已留意击杀者' : '标记击杀者'}
+                          </button>
+                        );
+                      })()}
+                  </div>
+                  {room.selfRoundAttribution.deathRecap.last5sDamage.length > 0 && (
+                    <div className="death-dmg-list" style={{ marginTop: 4 }}>
+                      {room.selfRoundAttribution.deathRecap.last5sDamage.map((d, idx) => (
+                        <div key={`${d.sourceId}_${idx}`} className="death-dmg-row mono-num">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <span className="color-dot" style={{ background: d.color, width: 8, height: 8 }} />
+                            {d.sourceName}
+                          </span>
+                          <strong style={{ color: '#dc2626' }}>-{d.amount} HP</strong>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="attribution-box badges">
+                <div className="attribution-box-title">本轮已验证的徽章战果</div>
+                {room.selfRoundAttribution.badgeImpacts.length > 0 ? (
+                  <div className="attribution-badge-list">
+                    {room.selfRoundAttribution.badgeImpacts.map((imp) => {
+                      const def = BADGE_BY_ID[imp.badgeId];
+                      if (!def) return null;
+                      return (
+                        <div key={imp.badgeId} className="attribution-badge-item">
+                          <BadgeIcon badgeId={def.id} tier={def.tier} unlocked size={20} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--text-main)' }}>{def.name}</div>
+                            <div className="mono-num" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                              {imp.summary}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    本局未触发专项主动徽章计数（或尚未解锁 3/6/9 质变阈值）。
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
       {/* Round MVP / SVP Honor Banner */}
       {(summary.mvp || summary.svp) && (
         <div className="summary-awards-strip">
           {summary.mvp && (
             <div className="summary-award-pill mvp">
-              <span className="award-chip mvp">胜方 MVP</span>
+              <span className="award-chip mvp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <MvpCrownIcon size={13} color="#b45309" /> 全场最佳 MVP
+              </span>
               <span className="color-dot" style={{ background: summary.mvp.color, width: 9, height: 9 }} />
               <strong>{summary.mvp.playerName}</strong>
               <span className="mono-num" style={{ color: '#92400e', fontSize: 12 }}>
@@ -381,7 +527,9 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
           )}
           {summary.svp && (
             <div className="summary-award-pill svp">
-              <span className="award-chip svp">败方 SVP</span>
+              <span className="award-chip svp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }} title="非第 1 名中综合评分最高">
+                <SvpStarIcon size={13} color="#6d28d9" /> 追赶之星 SVP
+              </span>
               <span className="color-dot" style={{ background: summary.svp.color, width: 9, height: 9 }} />
               <strong>{summary.svp.playerName}</strong>
               <span className="mono-num" style={{ color: '#5b21b6', fontSize: 12 }}>
@@ -428,7 +576,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                 <th>本局点数明细（保底/利息/连胜败/战绩/荣誉）</th>
                 <th>战绩 / 高光</th>
                 <th>洗点箱</th>
-                {onSetWatchNote && !isFinalRound && <th>观察</th>}
+                {onToggleWatchNote && !isFinalRound && <th>观察</th>}
               </tr>
             </thead>
             <tbody>
@@ -451,7 +599,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                       ? 'summary-row-hit'
                       : '';
                 const isSelfRow = p.id === selfKey;
-                const isWatched = watchNote?.targetId === p.id;
+                const isWatched = watchNotes.some((n) => n.targetId === p.id);
 
                 return (
                   <tr
@@ -476,8 +624,18 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                         {!p.isTeam && p.award === 'mvp' && <span className="award-chip mvp">MVP</span>}
                         {!p.isTeam && p.award === 'svp' && <span className="award-chip svp">SVP</span>}
                         {(p.streakCount ?? 0) >= 2 && (
-                          <span className={`streak-mini-tag ${p.streakKind === 'win' ? 'win' : 'loss'}`}>
-                            {p.streakKind === 'win' ? `🔥${p.streakCount}连胜` : `💧${p.streakCount}连败`}
+                          <span className={`streak-mini-tag ${p.streakKind === 'win' ? 'win' : 'loss'}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                            {p.streakKind === 'win' ? (
+                              <>
+                                <StreakFireIcon size={11} />
+                                {p.streakCount}连胜
+                              </>
+                            ) : (
+                              <>
+                                <StreakIceIcon size={11} />
+                                {p.streakCount}连败
+                              </>
+                            )}
                           </span>
                         )}
                         {p.eliminatedNow && stampReady && (
@@ -627,13 +785,13 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                           : `+${p.chestsThisRound} 张`
                         : '—'}
                     </td>
-                    {onSetWatchNote && !isFinalRound && (
+                    {onToggleWatchNote && !isFinalRound && (
                       <td>
                         {!isSelfRow && p.remainingHp > 0 ? (
                           <button
                             type="button"
                             className={`watch-mark-btn ${isWatched ? 'active' : ''}`}
-                            onClick={() => onSetWatchNote(isWatched ? null : buildWatchNoteFor(p))}
+                            onClick={() => onToggleWatchNote(buildWatchNoteFor(p))}
                           >
                             {isWatched ? '已留意' : '留意'}
                           </button>

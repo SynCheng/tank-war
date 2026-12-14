@@ -59,6 +59,96 @@ export class MazePathfinder {
     };
   }
 
+  /** Number of open cardinal exits (0..4) at world position (used by Engineering AI to prefer intersections). */
+  getCellExitCount(x: number, y: number): number {
+    const { r, c } = this.worldToCell(x, y);
+    let exits = 0;
+    if (r > 0 && !this.hBlocked[r][c]) exits++;
+    if (r < this.rows - 1 && !this.hBlocked[r + 1][c]) exits++;
+    if (c > 0 && !this.vBlocked[r][c]) exits++;
+    if (c < this.cols - 1 && !this.vBlocked[r][c + 1]) exits++;
+    return exits;
+  }
+
+  /**
+   * Maze-aware travel cost in world pixels (includes mild turn penalty so AI stops oscillating
+   * toward targets that look close through a wall but require a long detour).
+   */
+  estimatePathDistance(startX: number, startY: number, goalX: number, goalY: number): number {
+    const start = this.worldToCell(startX, startY);
+    const goal = this.worldToCell(goalX, goalY);
+    if (start.r === goal.r && start.c === goal.c) {
+      return Math.hypot(goalX - startX, goalY - startY);
+    }
+
+    const total = this.rows * this.cols;
+    const startIdx = start.r * this.cols + start.c;
+    const goalIdx = goal.r * this.cols + goal.c;
+
+    const gScore = new Float32Array(total).fill(Infinity);
+    const fScore = new Float32Array(total).fill(Infinity);
+    const dirArr = new Int8Array(total).fill(-1);
+    const inOpen = new Uint8Array(total);
+    const closed = new Uint8Array(total);
+
+    gScore[startIdx] = 0;
+    fScore[startIdx] = Math.abs(start.r - goal.r) + Math.abs(start.c - goal.c);
+
+    const openList: number[] = [startIdx];
+    inOpen[startIdx] = 1;
+
+    while (openList.length > 0) {
+      let bestPos = 0;
+      let bestF = fScore[openList[0]];
+      for (let i = 1; i < openList.length; i++) {
+        const f = fScore[openList[i]];
+        if (f < bestF) {
+          bestF = f;
+          bestPos = i;
+        }
+      }
+
+      const current = openList[bestPos];
+      openList[bestPos] = openList[openList.length - 1];
+      openList.pop();
+      inOpen[current] = 0;
+      closed[current] = 1;
+
+      if (current === goalIdx) {
+        return gScore[goalIdx] * this.cellSize;
+      }
+
+      const r = Math.floor(current / this.cols);
+      const c = current % this.cols;
+      const curDir = dirArr[current];
+
+      const neighbors: Array<[number, number, number]> = [];
+      if (r > 0 && !this.hBlocked[r][c]) neighbors.push([r - 1, c, 0]);
+      if (r < this.rows - 1 && !this.hBlocked[r + 1][c]) neighbors.push([r + 1, c, 1]);
+      if (c > 0 && !this.vBlocked[r][c]) neighbors.push([r, c - 1, 2]);
+      if (c < this.cols - 1 && !this.vBlocked[r][c + 1]) neighbors.push([r, c + 1, 3]);
+
+      for (let i = 0; i < neighbors.length; i++) {
+        const [nr, nc, ndir] = neighbors[i];
+        const nIdx = nr * this.cols + nc;
+        if (closed[nIdx]) continue;
+        const turnPenalty = curDir !== -1 && curDir !== ndir ? 0.18 : 0;
+        const tentativeG = gScore[current] + 1 + turnPenalty;
+        if (tentativeG < gScore[nIdx]) {
+          gScore[nIdx] = tentativeG;
+          dirArr[nIdx] = ndir;
+          fScore[nIdx] = tentativeG + Math.abs(nr - goal.r) + Math.abs(nc - goal.c);
+          if (!inOpen[nIdx]) {
+            openList.push(nIdx);
+            inOpen[nIdx] = 1;
+          }
+        }
+      }
+    }
+
+    return Math.hypot(goalX - startX, goalY - startY) * 1.5;
+  }
+
   findPath(startX: number, startY: number, goalX: number, goalY: number): Vec2[] {
     const start = this.worldToCell(startX, startY);
     const goal = this.worldToCell(goalX, goalY);

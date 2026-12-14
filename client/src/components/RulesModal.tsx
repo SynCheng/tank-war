@@ -22,17 +22,26 @@ import {
 type RuleTab = 'flow' | 'badges' | 'events' | 'economy';
 
 interface RulesFabAndModalProps {
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
   phase?: RoomPhase;
   phaseEndsAt?: number;
   inRoom?: boolean;
 }
 
 export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
+  open: controlledOpen,
+  onOpenChange,
   phase,
   phaseEndsAt,
   inRoom = false,
 }) => {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = (next: boolean) => {
+    setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   const [tab, setTab] = useState<RuleTab>('flow');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -51,10 +60,14 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open]);
 
   const secsLeft =
@@ -192,7 +205,7 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
                     <h4>三、基础物理与保密原则</h4>
                     <ul className="rules-list">
                       <li>
-                        <strong>炮弹反弹自伤</strong>：炮弹默认可反弹 {GAME_CONSTANTS.BASE_BOUNCES} 次，反弹后可误伤自身（解锁装甲 3 点「防爆内衬」可完全免疫）。
+                        <strong>炮弹反弹自伤</strong>：炮弹默认可反弹 {GAME_CONSTANTS.BASE_BOUNCES} 次，反弹后可误伤自身（解锁装甲 3 点「防爆内衬」可大幅减免 70% 自伤）。
                       </li>
                       <li>
                         <strong>暗牌心理博弈</strong>：电脑 AI 均以匿名编号（001 / 002…）出战，所有对手仅在淘汰或终局时才会亮牌。
@@ -207,7 +220,7 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
                   <div className="rules-block">
                     <h4>10 维属性与 3 / 6 / 9 徽章质变阈值</h4>
                     <p className="rules-desc">
-                      开局赠送 <strong>{GAME_CONSTANTS.OPENING_POINTS} 点</strong> 自由构筑，10 项属性每项最高 {GAME_CONSTANTS.MAX_ATTR_LEVEL} 点。属性达到 <strong>3 点（铜）</strong>、<strong>6 点（银）</strong>、<strong>9 点（名人堂紫）</strong> 自动解锁质变徽章；在准备页将鼠标移到任意徽章上可观看动态能力演示。
+                      开局赠送 <strong>{GAME_CONSTANTS.OPENING_POINTS} 点</strong> 自由构筑，10 项属性每项最高 {GAME_CONSTANTS.MAX_ATTR_LEVEL} 级。采用 2K 专精阶梯成本：<strong>1~3 级每级 1 点（铜 3 点）</strong>、<strong>4~6 级每级 2 点（银共 9 点）</strong>、<strong>7~10 级每级 3 点（紫共 18 点）</strong>，且每车最多同时激活 <strong>{GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章线</strong>（可用洗点券随时转型换紫章）。
                     </p>
                   </div>
 
@@ -259,14 +272,14 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
                     </p>
                     <div className="rules-formula-box" style={{ marginTop: 6 }}>
                       <div>
-                        <strong>常规档</strong>（R1~R4，或 R5~R9 超过 4 辆坦克的组队局）：首普通点 <strong>{std.firstNormalSec}s</strong> · 黄金点 <strong>{std.goldenSec}s</strong> · 宝箱 <strong>{std.chestMinSec}~{std.chestMaxSec}s</strong>（R2起） · 缩毒 <strong>{std.poisonStartSec}s</strong>
+                        <strong>常规档</strong>（R1~R4，或 R5~R6 超过 4 辆坦克的组队局）：首普通点 <strong>{std.firstNormalSec}s</strong> · 黄金点 <strong>{std.goldenSec}s</strong> · 宝箱 <strong>{std.chestMinSec}~{std.chestMaxSec}s</strong>（R2起） · 缩毒 <strong>{std.poisonStartSec}s</strong>
                       </div>
                       <div>
-                        <strong>中后期加速档</strong>（R5+ 多人混战 / ≤4 辆组队）：首普通点 <strong>{lateMulti.firstNormalSec}s</strong> · 黄金点 <strong>{lateMulti.goldenSec}s</strong> · 宝箱 <strong>{lateMulti.chestMinSec}~{lateMulti.chestMaxSec}s</strong> · 缩毒 <strong>{lateMulti.poisonStartSec}s</strong>
+                        <strong>中后期加速档</strong>（R5+ 多人混战 / R5+ ≤4 辆组队 / R7~R9 大规模组队）：首普通点 <strong>{lateMulti.firstNormalSec}s</strong> · 黄金点 <strong>{lateMulti.goldenSec}s</strong> · 宝箱 <strong>{lateMulti.chestMinSec}~{lateMulti.chestMaxSec}s</strong> · 缩毒 <strong>{lateMulti.poisonStartSec}s</strong>
                       </div>
                       {lateTeam10.goldenSec !== std.goldenSec && (
                         <div>
-                          <strong>终局多人组队档</strong>（R10+ 超过 4 辆组队局）：首普通点 <strong>{lateTeam10.firstNormalSec}s</strong> · 黄金点 <strong>{lateTeam10.goldenSec}s</strong> · 宝箱 <strong>{lateTeam10.chestMinSec}~{lateTeam10.chestMaxSec}s</strong> · 缩毒 <strong>{lateTeam10.poisonStartSec}s</strong>
+                          <strong>终局组队加时档</strong>（R10+ 组队局）：首普通点 <strong>{lateTeam10.firstNormalSec}s</strong> · 黄金点 <strong>{lateTeam10.goldenSec}s</strong> · 宝箱 <strong>{lateTeam10.chestMinSec}~{lateTeam10.chestMaxSec}s</strong> · 缩毒 <strong>{lateTeam10.poisonStartSec}s</strong>
                         </div>
                       )}
                       <div>
@@ -315,9 +328,9 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
                     <h4>二、金铲铲式存点利息、连胜连败与 MVP / SVP</h4>
                     <div className="rules-three-col">
                       <div className="rules-mini-card">
-                        <strong>保底 + 存点利息</strong>
-                        <div className="rules-big-num">+{GAME_CONSTANTS.BASE_ROUND_POINTS} / 最高 +5</div>
-                        <p>进战时每留存 10 点给 +1 利息（50 点吃满 +5），结算统一到账</p>
+                        <strong>保底 + 短周期存点利息</strong>
+                        <div className="rules-big-num">+{GAME_CONSTANTS.BASE_ROUND_POINTS} / 最高 +{GAME_CONSTANTS.INTEREST_MAX}</div>
+                        <p>进战时每留存 {GAME_CONSTANTS.INTEREST_UNIT} 点给 +1 利息（{GAME_CONSTANTS.INTEREST_UNIT * GAME_CONSTANTS.INTEREST_MAX} 点吃满 +{GAME_CONSTANTS.INTEREST_MAX}），结算统一到账</p>
                       </div>
                       <div className="rules-mini-card">
                         <strong>连胜 / 连败补偿</strong>

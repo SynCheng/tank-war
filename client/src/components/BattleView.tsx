@@ -3,7 +3,10 @@ import {
   BADGE_BY_ID,
   type BadgeId,
   type BattleSnapshot,
+  type BrainStrategy,
+  type KillCause,
   type RoomStatePayload,
+  STRATEGY_META,
 } from '@tank-war/shared';
 import {
   Activity,
@@ -21,14 +24,31 @@ import {
   X,
 } from 'lucide-react';
 import { BattleArena, type BattlePerfStats } from './BattleArena';
+import { BadgeIcon } from './BlueprintIcons';
 import { GoldPointsMedallion } from './GoldPointsMedallion';
+import { StageTimelineBar } from './StageTimelineBar';
 import { sfx } from '../sfx';
 
 interface BattleViewProps {
   room: RoomStatePayload;
-  watchTargetId?: string | null;
+  modalBlocked?: boolean;
+  watchTargetIds?: string[];
   onSelectWatchTarget?: (tank: { id: string; name: string; color: string; captures: number; kills: number }) => void;
+  onDraftStrategy?: (strategy: BrainStrategy) => void;
+  onFastForwardBots?: () => void;
 }
+
+const BATTLE_CAUSE_LABELS: Record<KillCause, string> = {
+  direct: '直射命中',
+  ricochet: '跳弹折射',
+  splash: '高爆溅射',
+  self_ricochet: '自身反弹误伤',
+  self_splash: '自身高爆误伤',
+  poison: '迷宫毒圈',
+  mine: '感应地雷',
+  turret: '迷你哨戒炮',
+  sniper: '穿透狙击光束',
+};
 
 const BattlePerfOverlay: React.FC<{
   perfRef: React.MutableRefObject<BattlePerfStats>;
@@ -94,7 +114,11 @@ interface BattleHudSidebarProps {
   focusedTankId: string | null;
   selfBadges: BadgeId[];
   archetypeTitle?: string;
-  watchTargetId?: string | null;
+  watchTargetIdSet: Set<string>;
+  seatNumberById: Map<string, number>;
+  teamIdByPlayerId: Map<string, number | null>;
+  medallionSlot?: React.ReactNode;
+  deathRecapSlot?: React.ReactNode;
   onToggleFocus: (tankId: string) => void;
   onSelectWatchTarget?: (tank: { id: string; name: string; color: string; captures: number; kills: number }) => void;
 }
@@ -111,7 +135,11 @@ const BattleHudSidebar: React.FC<BattleHudSidebarProps> = React.memo(
     focusedTankId,
     selfBadges,
     archetypeTitle,
-    watchTargetId,
+    watchTargetIdSet,
+    seatNumberById,
+    teamIdByPlayerId,
+    medallionSlot,
+    deathRecapSlot,
     onToggleFocus,
     onSelectWatchTarget,
   }) => {
@@ -186,8 +214,54 @@ const BattleHudSidebar: React.FC<BattleHudSidebarProps> = React.memo(
     };
 
     return (
-      <div className="battle-sidebar" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div className="panel-card" style={{ padding: 13, gap: 8 }}>
+      <div className="battle-sidebar" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {medallionSlot}
+        {deathRecapSlot}
+
+        {selfAliveInMatch ? (
+          selfBadges.length > 0 && (
+            <div className="panel-card" style={{ padding: '10px 12px', gap: 6 }}>
+              <div className="panel-title" style={{ fontSize: 12.5 }}>
+                已装备徽章 · {archetypeTitle}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {selfBadges.map((bid) => {
+                  const b = BADGE_BY_ID[bid];
+                  if (!b) return null;
+                  const isActiveNow = activeBadgeSet.has(bid);
+                  return (
+                    <span
+                      key={bid}
+                      className={`badge-pill unlocked ${b.tier}`}
+                      style={{
+                        padding: '2px 6px 2px 3px',
+                        fontSize: 10.5,
+                        cursor: 'default',
+                        boxShadow: isActiveNow ? '0 0 0 2px #d9440d' : undefined,
+                      }}
+                      title={b.desc}
+                    >
+                      <BadgeIcon badgeId={b.id} tier={b.tier} unlocked size={14} />
+                      {b.name}
+                      {isActiveNow && <span style={{ color: '#d9440d', fontWeight: 900 }}>●</span>}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )
+        ) : (
+          <div className="panel-card" style={{ padding: 11, gap: 4 }}>
+            <div className="panel-title" style={{ fontSize: 12.5 }}>
+              <Eye size={14} color="#2563eb" /> 观战席模式
+            </div>
+            <p style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+              你的指挥官总血量已归零，可点击任意存活坦克聚焦观战。
+            </p>
+          </div>
+        )}
+
+        <div className="panel-card" style={{ padding: 12, gap: 7 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
             <div className="panel-title" style={{ fontSize: 13.5 }}>
               <Flame size={15} color="#dc2626" /> 存活 {aliveTanks.length}/{tanks.length}
@@ -201,11 +275,15 @@ const BattleHudSidebar: React.FC<BattleHudSidebarProps> = React.memo(
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {aliveTanks.map((t, idx) => {
+            {aliveTanks.map((t) => {
               const isFocused = focusedTankId === t.id;
               const isSelf = t.id === selfId;
               const isMate = teammateIds.has(t.id);
-              const isWatched = watchTargetId === t.id;
+              const tTeamId = teamIdByPlayerId.get(t.id);
+              const canonicalWatchId =
+                mode === 'team' && tTeamId !== null && tTeamId !== undefined ? `team_${tTeamId}` : t.id;
+              const isWatched = watchTargetIdSet.has(t.id) || watchTargetIdSet.has(canonicalWatchId);
+              const seatNo = seatNumberById.get(t.id) ?? 1;
               const hpScale = t.maxHp > 0 ? Math.max(0, Math.min(1, t.hp / t.maxHp)) : 0;
               return (
                 <div key={t.id} style={{ display: 'flex', alignItems: 'stretch', gap: 4 }}>
@@ -222,7 +300,7 @@ const BattleHudSidebar: React.FC<BattleHudSidebarProps> = React.memo(
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, gap: 4 }}>
                       <span style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, minWidth: 0 }}>
                         <span className="mono-num" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                          {idx + 1}
+                          {seatNo}
                         </span>
                         <span className="color-dot" style={{ background: t.color, width: 9, height: 9 }} />
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -389,51 +467,6 @@ const BattleHudSidebar: React.FC<BattleHudSidebarProps> = React.memo(
             </div>
           )}
         </div>
-
-        {selfAliveInMatch ? (
-          selfBadges.length > 0 && (
-            <div className="panel-card" style={{ padding: 13, gap: 7 }}>
-              <div className="panel-title" style={{ fontSize: 13 }}>
-                已装备徽章 · {archetypeTitle}
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-                {selfBadges.map((bid) => {
-                  const b = BADGE_BY_ID[bid];
-                  if (!b) return null;
-                  const isActiveNow = activeBadgeSet.has(bid);
-                  return (
-                    <span
-                      key={bid}
-                      className={`badge-pill unlocked ${b.tier}`}
-                      style={{
-                        padding: '3px 7px',
-                        fontSize: 11,
-                        cursor: 'default',
-                        boxShadow: isActiveNow ? '0 0 0 2px #d9440d' : undefined,
-                      }}
-                      title={b.desc}
-                    >
-                      <span className="badge-tier-tag">
-                        {b.tier === 'hof' ? '紫' : b.tier === 'silver' ? '银' : '铜'}
-                      </span>
-                      {b.name}
-                      {isActiveNow && <span style={{ color: '#d9440d', fontWeight: 900 }}>●</span>}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          )
-        ) : (
-          <div className="panel-card" style={{ padding: 12, gap: 4 }}>
-            <div className="panel-title" style={{ fontSize: 13 }}>
-              <Eye size={14} color="#2563eb" /> 观战席模式
-            </div>
-            <p style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
-              你的指挥官总血量已归零，可点击任意存活坦克聚焦观战。
-            </p>
-          </div>
-        )}
       </div>
     );
   },
@@ -443,8 +476,11 @@ const EMPTY_TANKS: BattleSnapshot['tanks'] = [];
 
 export const BattleView: React.FC<BattleViewProps> = ({
   room,
-  watchTargetId,
+  modalBlocked = false,
+  watchTargetIds = [],
   onSelectWatchTarget,
+  onDraftStrategy,
+  onFastForwardBots,
 }) => {
   const [muted, setMuted] = useState(() => sfx.isMuted());
   const [focusedTankId, setFocusedTankId] = useState<string | null>(null);
@@ -549,8 +585,25 @@ export const BattleView: React.FC<BattleViewProps> = ({
     return teams.size;
   }, [room.config.mode, room.players, sortedAliveTanks]);
 
-  // Keyboard shortcuts: F2 perf, M mute, 1-8 focus alive slot, 0 focus self, Esc clear focus
+  const seatNumberById = useMemo(() => {
+    const m = new Map<string, number>();
+    room.players.forEach((p, idx) => m.set(p.id, idx + 1));
+    return m;
+  }, [room.players]);
+
+  const teamIdByPlayerId = useMemo(() => {
+    const m = new Map<string, number | null>();
+    room.players.forEach((p) => m.set(p.id, p.teamId));
+    return m;
+  }, [room.players]);
+
+  const watchTargetIdSet = useMemo(() => new Set(watchTargetIds), [watchTargetIds]);
+
+  const activeDraftStrat = room.pendingDraftStrategy ?? room.selfPrivate?.strategy;
+
+  // Keyboard shortcuts: F2 perf, M mute, 1-8 focus fixed seat slot, 0 focus self, Esc clear focus
   useEffect(() => {
+    if (modalBlocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -568,14 +621,16 @@ export const BattleView: React.FC<BattleViewProps> = ({
         const selfAlive = sortedAliveTanks.find((t) => t.id === room.selfId);
         if (selfAlive) setFocusedTankId(selfAlive.id);
       } else if (e.key >= '1' && e.key <= '8') {
-        const idx = Number(e.key) - 1;
-        const target = sortedAliveTanks[idx];
-        if (target) setFocusedTankId(target.id);
+        const seatPlayer = room.players[Number(e.key) - 1];
+        if (seatPlayer) {
+          const target = sortedAliveTanks.find((t) => t.id === seatPlayer.id);
+          if (target) setFocusedTankId(target.id);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [sortedAliveTanks, room.selfId]);
+  }, [modalBlocked, sortedAliveTanks, room.selfId, room.players]);
 
   const selfBadges = useMemo(() => room.selfPrivate?.badges ?? [], [room.selfPrivate?.badges]);
   const selfTank = useMemo(
@@ -656,8 +711,23 @@ export const BattleView: React.FC<BattleViewProps> = ({
             </span>
           )}
           {hudSnap?.scheduleTier === 'late_multi' && (
-            <span className="highlight-tag" title="后期提速：5s 普通点 · 15s 黄金点 · 24s 缩毒">
-              后期提速
+            <span className="highlight-tag" title="中后期提速日程，见顶部阶段时间轴">
+              中后期提速
+            </span>
+          )}
+          {onFastForwardBots && room.players.filter((p) => !p.isBot && p.aliveInMatch && p.connected).length === 0 && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={onFastForwardBots}
+              title="场上已无存活真人，立即快进至终局结果"
+            >
+              快进至终局
+            </button>
+          )}
+          {hudSnap?.selfIntentHint && selfTank?.alive && (
+            <span className="intent-hint-pill" title="你的 AI 大脑当前战术意图（仅本人可见）">
+              意图：{hudSnap.selfIntentHint}
             </span>
           )}
           {hudSnap && (
@@ -737,6 +807,16 @@ export const BattleView: React.FC<BattleViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Continuous Match Stage & Event Timeline */}
+      <StageTimelineBar
+        round={room.round}
+        phase="battle"
+        mode={room.config.mode}
+        aliveUnits={hudSnap?.tanks.length ?? room.players.filter((p) => p.aliveInMatch).length}
+        elapsedSec={hudSnap?.elapsedSec ?? 0}
+        poisonActive={Boolean(hudSnap?.poison.active)}
+      />
 
       {/* Compact Mobile Status Strip (<1020px) */}
       {hudSnap && (
@@ -837,22 +917,88 @@ export const BattleView: React.FC<BattleViewProps> = ({
           focusedTankId={focusedTank?.id ?? null}
           selfBadges={selfBadges}
           archetypeTitle={room.selfPrivate?.archetypeTitle}
-          watchTargetId={watchTargetId}
+          watchTargetIdSet={watchTargetIdSet}
+          seatNumberById={seatNumberById}
+          teamIdByPlayerId={teamIdByPlayerId}
+          medallionSlot={
+            room.selfPrivate && selfAliveInMatch ? (
+              <GoldPointsMedallion
+                availablePoints={room.selfPrivate.availablePoints}
+                lockedInterestPoints={room.selfPrivate.lockedInterestPoints}
+                pendingRoundGain={
+                  selfTank ? selfTank.killsThisRound + selfTank.capturesThisRound : 0
+                }
+                winStreak={room.selfPrivate.winStreak}
+                lossStreak={room.selfPrivate.lossStreak}
+                mode="battle"
+                inline
+              />
+            ) : undefined
+          }
+          deathRecapSlot={
+            selfAliveInMatch && hudSnap?.selfDeathRecap ? (
+              <div className="panel-card death-recap-card">
+                <div className="panel-title" style={{ fontSize: 12.5, color: '#b91c1c' }}>
+                  本轮阵亡复盘 ({hudSnap.selfDeathRecap.eliminatedAtSec.toFixed(1)}s)
+                </div>
+                <div style={{ fontSize: 12, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span className="color-dot" style={{ background: hudSnap.selfDeathRecap.killerColor, width: 9, height: 9 }} />
+                  <span>{hudSnap.selfDeathRecap.killerName}</span>
+                  <span className="stage-code-chip" style={{ background: '#b91c1c', padding: '1px 5px', fontSize: 10 }}>
+                    {BATTLE_CAUSE_LABELS[hudSnap.selfDeathRecap.cause]}
+                    {hudSnap.selfDeathRecap.bounces > 0 ? ` · ${hudSnap.selfDeathRecap.bounces}跳` : ''}
+                  </span>
+                </div>
+                {hudSnap.selfDeathRecap.last5sDamage.length > 0 && (
+                  <div className="death-dmg-list">
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)', fontWeight: 700 }}>阵亡前 5 秒承伤来源</div>
+                    {hudSnap.selfDeathRecap.last5sDamage.map((d, i) => (
+                      <div key={`${d.sourceId}_${i}`} className="death-dmg-row mono-num">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <span className="color-dot" style={{ background: d.color, width: 7, height: 7 }} />
+                          {d.sourceName}
+                        </span>
+                        <strong style={{ color: '#dc2626' }}>-{d.amount} HP</strong>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {activeDraftStrat && onDraftStrategy && (
+                  <div className="death-draft-strat">
+                    <div style={{ fontSize: 11, fontWeight: 800, color: '#6d28d9' }}>
+                      观战草拟下轮策略（下回合自动带入）
+                    </div>
+                    {(['primaryGoal', 'engageStance', 'targetPriority'] as const).map((field) => (
+                      <div key={field} style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 10.5, color: 'var(--text-muted)', minWidth: 32 }}>
+                          {STRATEGY_META[field].label.slice(0, 2)}
+                        </span>
+                        {STRATEGY_META[field].options.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={`capsule-btn mini ${activeDraftStrat[field] === opt.value ? 'active' : ''}`}
+                            onClick={() =>
+                              onDraftStrategy({
+                                ...activeDraftStrat,
+                                [field]: opt.value as BrainStrategy[typeof field],
+                              })
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : undefined
+          }
           onToggleFocus={handleToggleFocus}
           onSelectWatchTarget={onSelectWatchTarget}
         />
       </div>
-
-      {/* Persistent Bottom-Right Golden Points & Interest Medallion during Battle */}
-      {room.selfPrivate && selfAliveInMatch && (
-        <GoldPointsMedallion
-          availablePoints={room.selfPrivate.availablePoints}
-          lockedInterestPoints={room.selfPrivate.lockedInterestPoints}
-          winStreak={room.selfPrivate.winStreak}
-          lossStreak={room.selfPrivate.lossStreak}
-          mode="battle"
-        />
-      )}
     </div>
   );
 };

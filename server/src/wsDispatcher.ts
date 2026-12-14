@@ -168,6 +168,16 @@ export function handleRawWsMessage(
       roomManager.useRespecCoupon(socketId, round, opId);
       return;
     }
+    case 'prep:commitRespec': {
+      const round = typeof msg.round === 'number' && Number.isInteger(msg.round) ? msg.round : undefined;
+      const opId = typeof msg.opId === 'string' && msg.opId.length <= 64 ? msg.opId : undefined;
+      if (msg.attributes && typeof msg.attributes === 'object' && msg.strategy && typeof msg.strategy === 'object') {
+        roomManager.commitRespecDraft(socketId, msg.attributes, msg.strategy, round, opId);
+      } else {
+        transport.send(socketId, { type: 'room:error', message: '洗点草稿数据格式无效' });
+      }
+      return;
+    }
     case 'prep:setReady': {
       if (typeof msg.ready !== 'boolean') {
         transport.send(socketId, { type: 'room:error', message: '准备状态参数无效' });
@@ -181,9 +191,19 @@ export function handleRawWsMessage(
       roomManager.setReady(socketId, msg.ready, round, buildVersion);
       return;
     }
+    case 'battle:draftStrategy': {
+      if (msg.strategy && typeof msg.strategy === 'object') {
+        roomManager.setBattleDraftStrategy(socketId, msg.strategy);
+      }
+      return;
+    }
     case 'round:skipSummary': {
       const round = typeof msg.round === 'number' && Number.isInteger(msg.round) ? msg.round : undefined;
       roomManager.setSkipSummary(socketId, round);
+      return;
+    }
+    case 'room:fastForwardBots': {
+      roomManager.fastForwardBots(socketId);
       return;
     }
     default:

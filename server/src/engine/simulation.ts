@@ -2,14 +2,17 @@ import {
   AI_DIFFICULTY_META,
   type AiDifficulty,
   type Attributes,
+  type BadgeId,
   type BattleEventSchedule,
   type BattleSnapshot,
   type BrainStrategy,
   type BulletSnap,
+  type BulletSubEvent,
   type CheckpointSnap,
   type ChestSnap,
   type ComputedTankStats,
   computeTankStats,
+  type FinalKillTrace,
   GAME_CONSTANTS,
   type GameMode,
   getBattleEventSchedule,
@@ -18,7 +21,12 @@ import {
   type KillFeedItem,
   type MazeDef,
   type MineSnap,
+  type ObservedPublicClue,
   type ProphetHint,
+  type SelfBadgeImpact,
+  type SelfDeathDamageEntry,
+  type SelfDeathRecap,
+  type SelfRoundAttribution,
   type SpawnPoint,
   type TankSnap,
   type TurretSnap,
@@ -141,6 +149,40 @@ interface TankEntity {
   deathCause?: KillCause;
   bastionTriggered: boolean;
   eliminatedAt: number | null; // elapsedSec when eliminated
+  intentHint?: string;
+  damageLog: Array<{
+    time: number;
+    sourceId: string;
+    sourceName: string;
+    color: string;
+    amount: number;
+    cause: KillCause;
+  }>;
+  deathRecap?: SelfDeathRecap;
+  badgeMetrics: {
+    bastionAt: number | null;
+    bastionBulletsCleared: number;
+    bastionPostKills: number;
+    empSilenced: number;
+    empBulletsCleared: number;
+    empDisrupts: number;
+    magneticCurves: number;
+    magneticHits: number;
+    sniperPierces: number;
+    sniperHits: number;
+    lifestealHealed: number;
+    overhealAbsorbed: number;
+    regenHealed: number;
+    bloodHarvestHealed: number;
+    orbitBlocks: number;
+    phantomDodges: number;
+    critCount: number;
+    critBonusDamage: number;
+    mineHits: number;
+    turretHits: number;
+    ricochetAmpHits: number;
+    armorPiercingBonus: number;
+  };
 }
 
 interface BulletEntity {
@@ -161,6 +203,7 @@ interface BulletEntity {
   isWallBreaker: boolean;
   isExplosive: boolean;
   isHoming: boolean;
+  actuallyCurved?: boolean;
   ricochetAmp: boolean;
   armorPiercing: boolean;
   isSniperBeam?: boolean;
@@ -168,6 +211,7 @@ interface BulletEntity {
   isTurretShot?: boolean;
   isCrit?: boolean;
   ignoredTankIds?: Set<string>;
+  tracePoints?: Array<{ x: number; y: number }>;
   removed?: boolean;
 }
 
@@ -250,6 +294,8 @@ export interface BattleResult {
       hpRemaining: number;
     }
   >;
+  perPlayerAttributions: Record<string, SelfRoundAttribution>;
+  publicClues: ObservedPublicClue[];
 }
 
 const WALL_HALF = GAME_CONSTANTS.WALL_THICKNESS / 2;
@@ -277,6 +323,10 @@ export class BattleSimulation {
   private nextVfxId = 1;
   private nextKillFeedId = 1;
   private pendingVfx: VfxEvent[] = [];
+  private pendingBulletEvents: BulletSubEvent[] = [];
+  private lastKillTrace?: FinalKillTrace;
+  private lastKillTraceAt = -99;
+  private publicClueMap = new Map<string, Set<string>>();
   private killFeed: KillFeedItem[] = [];
 
   elapsedSec = 0;
@@ -289,6 +339,9 @@ export class BattleSimulation {
   private chestScheduled = false;
 
   // Poison zone state
+  private readonly isGuaranteedFinalDuel: boolean;
+  private effectivePoisonStartSec: number;
+  private lastCombatOrCapSec = 0;
   private poisonCenterX: number;
   private poisonCenterY: number;
   private poisonMaxRadius: number;
@@ -310,12 +363,14 @@ export class BattleSimulation {
     this.round = round;
     this.mode = mode;
     this.maze = maze;
+    this.isGuaranteedFinalDuel = Boolean(options?.isGuaranteedFinalDuel);
     this.schedule = getBattleEventSchedule(
       round,
       mode,
       participants.length,
-      Boolean(options?.isGuaranteedFinalDuel),
+      this.isGuaranteedFinalDuel,
     );
+    this.effectivePoisonStartSec = this.schedule.poisonStartSec;
     this.nextNormalCpTime = this.schedule.firstNormalSec;
     this.pathfinder = new MazePathfinder(maze);
 
@@ -412,6 +467,33 @@ export class BattleSimulation {
         deathCause: undefined,
         bastionTriggered: false,
         eliminatedAt: null,
+        intentHint: undefined,
+        damageLog: [],
+        deathRecap: undefined,
+        badgeMetrics: {
+          bastionAt: null,
+          bastionBulletsCleared: 0,
+          bastionPostKills: 0,
+          empSilenced: 0,
+          empBulletsCleared: 0,
+          empDisrupts: 0,
+          magneticCurves: 0,
+          magneticHits: 0,
+          sniperPierces: 0,
+          sniperHits: 0,
+          lifestealHealed: 0,
+          overhealAbsorbed: 0,
+          regenHealed: 0,
+          bloodHarvestHealed: 0,
+          orbitBlocks: 0,
+          phantomDodges: 0,
+          critCount: 0,
+          critBonusDamage: 0,
+          mineHits: 0,
+          turretHits: 0,
+          ricochetAmpHits: 0,
+          armorPiercingBonus: 0,
+        },
       };
       this.tanks.push(tank);
       this.tankById.set(tank.id, tank);
@@ -860,14 +942,28 @@ export class BattleSimulation {
       }
     }
 
-    // Poison Zone expansion/shrink (uses dynamic schedule.poisonStartSec)
-    if (this.elapsedSec >= this.schedule.poisonStartSec) {
+    // Anti-stagnation detector: if >= 8.5s pass without any fire, hit, or active capture,
+    // pull poison shrink forward smoothly to eliminate dead-air lulls without cutting short active fights
+    if (
+      !this.poisonActive &&
+      this.elapsedSec >= 9.0 &&
+      this.elapsedSec - this.lastCombatOrCapSec >= 8.5
+    ) {
+      const targetStart = this.elapsedSec + 2.5;
+      if (targetStart < this.effectivePoisonStartSec) {
+        this.effectivePoisonStartSec = targetStart;
+      }
+    }
+
+    // Poison Zone expansion/shrink (uses dynamic effectivePoisonStartSec)
+    if (this.elapsedSec >= this.effectivePoisonStartSec) {
       if (!this.poisonActive) {
         this.poisonActive = true;
         this.addFeed('毒圈开始收缩！速向安全区中心靠拢', '#16A34A', { kind: 'poison' });
       }
-      const pElapsed = this.elapsedSec - this.schedule.poisonStartSec;
-      const shrinkProgress = clamp(pElapsed / 30, 0, 1);
+      const pElapsed = this.elapsedSec - this.effectivePoisonStartSec;
+      const lullBoost = this.elapsedSec - this.lastCombatOrCapSec >= 6.5 ? 1.25 : 1.0;
+      const shrinkProgress = clamp((pElapsed * lullBoost) / 30, 0, 1);
       this.poisonCurrentRadius = this.poisonMaxRadius * (1 - shrinkProgress);
       if (pElapsed < 10) this.poisonDps = 8;
       else if (pElapsed < 20) this.poisonDps = 15;
@@ -915,18 +1011,25 @@ export class BattleSimulation {
 
         if (nearbyEnemies.length > 0 || nearbyBullets.length > 0) {
           tank.empPulseCooldown = 8.0;
+          const clearedCount = Math.min(2, nearbyBullets.length);
+          tank.badgeMetrics.empSilenced += nearbyEnemies.length;
+          tank.badgeMetrics.empBulletsCleared += clearedCount;
+          this.recordPublicClue(tank.id, '过载EMP');
           for (const enemy of nearbyEnemies) {
             const dur = 0.8 * (1 - enemy.stats.debuffResist);
             enemy.silenceTimer = Math.max(enemy.silenceTimer, dur);
             enemy.recentDamagers.set(tank.id, this.elapsedSec);
           }
-          for (let i = 0; i < Math.min(2, nearbyBullets.length); i++) {
+          for (let i = 0; i < clearedCount; i++) {
             nearbyBullets[i].removed = true;
           }
+          const empParts: string[] = [];
+          if (nearbyEnemies.length > 0) empParts.push(`哑火${nearbyEnemies.length}`);
+          if (clearedCount > 0) empParts.push(`清弹${clearedCount}`);
           this.emitVfx('emp_pulse', tank.x, tank.y, {
             radius: empRadius,
             color: '#06B6D4',
-            text: 'EMP 脉冲!',
+            text: empParts.length > 0 ? `EMP ${empParts.join('·')}` : 'EMP 脉冲!',
             actorId: tank.id,
             subKind: 'emp_overload',
           });
@@ -934,10 +1037,11 @@ export class BattleSimulation {
       }
     }
 
-    // Engineering 3: proximity_mine (every 9s * cdMult lay a mine, max 2 active per owner)
+    // Engineering 3: proximity_mine (every 9s * cdMult lay a mine; prefer >=3-exit intersections with 1.8s grace)
     if (tank.stats.badges.has('proximity_mine')) {
       tank.mineCooldown -= dt;
-      if (tank.mineCooldown <= 0) {
+      const atJunction = this.pathfinder.getCellExitCount(tank.x, tank.y) >= 3;
+      if (tank.mineCooldown <= 0 && (atJunction || tank.mineCooldown <= -1.8)) {
         const ownMines = this.mines.filter((m) => m.ownerId === tank.id);
         if (ownMines.length >= 2) {
           const oldest = ownMines[0];
@@ -970,12 +1074,13 @@ export class BattleSimulation {
       }
     }
 
-    // Engineering 9: mini_turret (deploy 1 auto turret per tank; rebuilds after cooldown if destroyed)
+    // Engineering 9: mini_turret (deploy 1 auto turret at a >=3-exit intersection when possible; 1.8s grace)
     if (tank.stats.badges.has('mini_turret')) {
       const hasTurret = this.turrets.some((tr) => tr.ownerId === tank.id);
       if (!hasTurret) {
         tank.turretCooldown -= dt;
-        if (tank.turretCooldown <= 0) {
+        const atJunction = this.pathfinder.getCellExitCount(tank.x, tank.y) >= 3;
+        if (tank.turretCooldown <= 0 && (atJunction || tank.turretCooldown <= -1.8)) {
           const maxHp = Math.round(60 * tank.stats.gadgetPowerMult);
           this.turrets.push({
             id: this.nextEventId++,
@@ -993,8 +1098,10 @@ export class BattleSimulation {
           });
           this.emitVfx('turret_deploy', tank.x, tank.y, {
             color: tank.color,
-            text: '部署哨戒炮',
+            text: atJunction ? '路口部署哨戒' : '部署哨戒炮',
+            actorId: tank.id,
           });
+          this.recordPublicClue(tank.id, '迷你哨戒');
           tank.turretCooldown = 12.0 * tank.stats.gadgetCdMult;
         }
       }
@@ -1166,6 +1273,40 @@ export class BattleSimulation {
     return bestPos;
   }
 
+  private pickRicochetCornerPos(tank: TankEntity, enemy: TankEntity): Vec2 | null {
+    const safeLimit = Math.max(65, this.poisonCurrentRadius - 35);
+    const candidates = this.maze.junctions
+      .filter((j) => {
+        const dSelf = dist(tank.x, tank.y, j.x, j.y);
+        if (dSelf < 24 || dSelf > 210) return false;
+        const dEnemy = dist(j.x, j.y, enemy.x, enemy.y);
+        if (dEnemy < 85 || dEnemy > 280) return false;
+        if (this.poisonActive && dist(j.x, j.y, this.poisonCenterX, this.poisonCenterY) > safeLimit) {
+          return false;
+        }
+        return !hasLineOfSight(j.x, j.y, enemy.x, enemy.y, this.maze.walls, this.destroyedWalls, WALL_HALF);
+      })
+      .sort((a, b) => distSq(tank.x, tank.y, a.x, a.y) - distSq(tank.x, tank.y, b.x, b.y))
+      .slice(0, 3);
+
+    for (const j of candidates) {
+      const bankAngles = findAnalyticalRicochetAngles(
+        j.x,
+        j.y,
+        enemy.x,
+        enemy.y,
+        360,
+        this.maze.walls,
+        this.destroyedWalls,
+        false,
+      );
+      if (bankAngles.length > 0) {
+        return { x: j.x, y: j.y };
+      }
+    }
+    return null;
+  }
+
   private pickPatrolPoint(tank: TankEntity): Vec2 {
     const safeLimit = Math.max(85, this.poisonCurrentRadius - 45);
     const candidates = this.maze.junctions.filter((j) => {
@@ -1269,25 +1410,30 @@ export class BattleSimulation {
       interface MacroOption {
         pos: Vec2;
         score: number;
+        intent?: string;
       }
       const options: MacroOption[] = [];
 
       // Poison pull (highest priority when outside or near edge of safe zone)
       const distToSafeCenter = dist(tank.x, tank.y, this.poisonCenterX, this.poisonCenterY);
-      const poisonWarning = this.elapsedSec >= this.schedule.poisonStartSec - 6;
+      const poisonWarning = this.elapsedSec >= this.effectivePoisonStartSec - 6;
       if (this.poisonActive || poisonWarning) {
         const safeMargin = this.poisonCurrentRadius - 42;
         if (distToSafeCenter > safeMargin) {
           const urgency = this.poisonActive ? 1200 + (distToSafeCenter - safeMargin) * 4 : 520;
-          options.push({ pos: { x: this.poisonCenterX, y: this.poisonCenterY }, score: urgency });
+          options.push({
+            pos: { x: this.poisonCenterX, y: this.poisonCenterY },
+            score: urgency,
+            intent: '撤入安全区',
+          });
         }
       }
 
-      // Active Checkpoints (poison-aware evaluation)
+      // Active Checkpoints (maze path-distance & ETA-aware evaluation)
       const poisonShrinkRate = this.poisonMaxRadius / 30;
       for (const cp of this.checkpoints) {
-        const d = dist(tank.x, tank.y, cp.x, cp.y);
-        let weight = cp.kind === 'golden' ? 420 : 280;
+        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, cp.x, cp.y);
+        let weight = cp.kind === 'golden' ? 430 : 285;
         if (goal === 'capture') weight *= 1.55;
         else if (goal === 'treasure' && cp.kind === 'golden') weight *= 1.65;
         else if (goal === 'hunt') weight *= 0.65;
@@ -1295,9 +1441,27 @@ export class BattleSimulation {
         if (tank.stats.badges.has('prophet_bounty')) weight += 120;
         if (tank.stats.badges.has('fast_hack')) weight += 70;
 
-        // Penalize checkpoints that are outside (or will fall outside) the poison safe zone
+        const selfEta = d / Math.max(40, tank.stats.moveSpeed);
+        let capIntent = cp.kind === 'golden' ? '抢黄金点' : '抢打卡点';
+        if (dist(tank.x, tank.y, cp.x, cp.y) <= cp.radius + 4) {
+          capIntent = '打卡读条中';
+        } else if (visibleEnemies.length > 0) {
+          let bestEnemyEta = Infinity;
+          for (const e of visibleEnemies) {
+            const eEta = dist(e.x, e.y, cp.x, cp.y) / Math.max(40, e.stats.moveSpeed);
+            if (eEta < bestEnemyEta) bestEnemyEta = eEta;
+          }
+          const deltaEta = selfEta - bestEnemyEta;
+          if (deltaEta > 1.4 && cp.progress > 0.55) {
+            weight -= 120;
+            capIntent = '绕后截打卡';
+          } else if (deltaEta > 0.2 && deltaEta <= 1.4) {
+            capIntent = `抢点差 ${deltaEta.toFixed(1)}s`;
+          }
+        }
+
         if (this.poisonActive || poisonWarning) {
-          const travelSec = d / Math.max(40, tank.stats.moveSpeed);
+          const travelSec = selfEta;
           const capSec =
             (1 - cp.progress) * (GAME_CONSTANTS.BASE_CAPTURE_TIME / tank.stats.captureSpeedMult);
           const totalCommitSec = travelSec + capSec;
@@ -1315,7 +1479,6 @@ export class BattleSimulation {
             const fatalDetour = estimatedPoisonDmg >= tank.hp * 0.85;
 
             if (isLowHp && lowReaction === 'suicide_cap' && !fatalDetour && !outsideNow) {
-              // Suicide-cap allows calculated risk only when survivable before completion
               weight -= 180 + overshoot * 1.5;
             } else {
               weight -= (outsideNow ? 950 : 620) + overshoot * 4.5 + (fatalDetour ? 450 : 0);
@@ -1323,13 +1486,11 @@ export class BattleSimulation {
           }
         }
 
-        // Stealth stance prefers safer, uncontested checkpoints
         if (stance === 'stealth') {
           const enemyNearCp = visibleEnemies.some((e) => dist(e.x, e.y, cp.x, cp.y) < 150);
           if (enemyNearCp) weight -= 220;
         }
 
-        // Team split synergy: slightly reduce weight if an ally is already capping this point
         if (this.mode === 'team' && tank.strategy.teamSynergy === 'split') {
           const allyNear = this.tanks.some(
             (a) => a.alive && a.id !== tank.id && this.areAllies(tank, a) && dist(a.x, a.y, cp.x, cp.y) < 85,
@@ -1337,13 +1498,13 @@ export class BattleSimulation {
           if (allyNear) weight -= 160;
         }
 
-        options.push({ pos: { x: cp.x, y: cp.y }, score: weight - d * 0.42 });
+        options.push({ pos: { x: cp.x, y: cp.y }, score: weight - d * 0.42, intent: capIntent });
       }
 
       // Prophet Bounty (Tactics 9): pre-rotate to guaranteed spawns appearing within 3s!
       if (tank.stats.badges.has('prophet_bounty')) {
         for (const s of this.getGuaranteedUpcomingSpawns()) {
-          const d = dist(tank.x, tank.y, s.x, s.y);
+          const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, s.x, s.y);
           let bonus = s.kind === 'chest' ? 480 : s.kind === 'golden' ? 520 : 380;
           if (this.poisonActive) {
             const sDist = dist(s.x, s.y, this.poisonCenterX, this.poisonCenterY);
@@ -1351,80 +1512,103 @@ export class BattleSimulation {
               bonus -= 750 + (sDist - this.poisonCurrentRadius) * 4;
             }
           }
-          options.push({ pos: { x: s.x, y: s.y }, score: bonus - d * 0.35 });
+          options.push({ pos: { x: s.x, y: s.y }, score: bonus - d * 0.35, intent: '先知抢跑点位' });
         }
       }
 
       // Active Respec Chests
       for (const ch of this.chests) {
-        const d = dist(tank.x, tank.y, ch.x, ch.y);
+        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, ch.x, ch.y);
         let weight = 360;
         if (goal === 'treasure') weight = 620;
         else if (goal === 'balanced') weight = 380;
-        options.push({ pos: { x: ch.x, y: ch.y }, score: weight - d * 0.45 });
+        options.push({ pos: { x: ch.x, y: ch.y }, score: weight - d * 0.45, intent: '奔袭洗点宝箱' });
+      }
+
+      // Engineering style: seek a nearby >=3-exit intersection when turret is ready to deploy
+      const wantsTurretDeploy =
+        tank.stats.badges.has('mini_turret') &&
+        !this.turrets.some((tr) => tr.ownerId === tank.id) &&
+        tank.turretCooldown <= 0.4;
+      if (wantsTurretDeploy && this.pathfinder.getCellExitCount(tank.x, tank.y) < 3) {
+        let bestJ: Vec2 | null = null;
+        let bestJd = Infinity;
+        for (const j of this.maze.junctions) {
+          if (this.pathfinder.getCellExitCount(j.x, j.y) < 3) continue;
+          const jd = dist(tank.x, tank.y, j.x, j.y);
+          if (jd < bestJd && jd < 220) {
+            bestJd = jd;
+            bestJ = { x: j.x, y: j.y };
+          }
+        }
+        if (bestJ) {
+          options.push({ pos: bestJ, score: 340 - bestJd * 0.35, intent: '路口部署哨戒' });
+        }
       }
 
       // Enemy Engagement / Avoidance (strictly using visible enemies or recent memory)
       if (primaryEnemy) {
-        const d = dist(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y);
+        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y);
+        const directDist = dist(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y);
         let huntWeight = 230;
         if (goal === 'hunt') huntWeight = 420;
         else if (goal === 'capture') huntWeight = 130;
 
         if (isLowHp && lowReaction === 'survive') {
           const fleePos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 260);
-          options.push({ pos: fleePos, score: 560 });
+          options.push({ pos: fleePos, score: 560, intent: '残血撤出火线' });
         } else if (isLowHp && lowReaction === 'berserk') {
-          options.push({ pos: { x: primaryEnemy.x, y: primaryEnemy.y }, score: 580 - d * 0.2 });
+          options.push({ pos: { x: primaryEnemy.x, y: primaryEnemy.y }, score: 580 - d * 0.2, intent: '残血拼命反打' });
         } else if (stance === 'stealth') {
-          // Actively evade enemies and find cover even without Optical Camo
-          if (d < 210) {
+          if (directDist < 210) {
             const coverPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 240);
-            options.push({ pos: coverPos, score: 400 });
+            options.push({ pos: coverPos, score: 400, intent: '绕掩体避视野' });
           }
         } else if (stance === 'rush') {
-          // Close aggressively to optimal CQC distance (~75px) without face-hugging walls/barrels
-          if (d < 68) {
+          if (directDist < 68) {
             const strafePos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 95);
-            options.push({ pos: strafePos, score: huntWeight + 100 });
+            options.push({ pos: strafePos, score: huntWeight + 100, intent: '近距拉扯压制' });
           } else {
             options.push({
               pos: { x: primaryEnemy.x, y: primaryEnemy.y },
               score: huntWeight + 120 - d * 0.25,
+              intent: '贴脸突进交火',
             });
           }
         } else if (stance === 'kite') {
-          // If enemy currently has Unyielding Bastion invuln shell, kite wider into cover to ride out 1.5s
-          if (primaryEnemy.invulnTimer > 0 && d < 215) {
+          if (primaryEnemy.invulnTimer > 0 && directDist < 215) {
             const coverPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 235);
-            options.push({ pos: coverPos, score: huntWeight + 150 });
-          } else if (d < 145) {
+            options.push({ pos: coverPos, score: huntWeight + 150, intent: '避开对手无敌' });
+          } else if (directDist < 145) {
             const kitePos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 195);
-            options.push({ pos: kitePos, score: huntWeight + 95 });
+            options.push({ pos: kitePos, score: huntWeight + 95, intent: '风筝拉扯距离' });
           } else {
             options.push({
               pos: { x: primaryEnemy.x, y: primaryEnemy.y },
               score: huntWeight - d * 0.35,
+              intent: '中距拉扯消耗',
             });
           }
         } else if (stance === 'ricochet') {
-          // Prefer staying ~170-230px away near wall corners where bank shots excel
-          if (d < 125) {
+          const bankCorner = this.pickRicochetCornerPos(tank, primaryEnemy);
+          if (bankCorner) {
+            options.push({ pos: bankCorner, score: huntWeight + 135, intent: '绕墙找折射角' });
+          } else if (directDist < 125) {
             const bankPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 200);
-            options.push({ pos: bankPos, score: huntWeight + 75 });
+            options.push({ pos: bankPos, score: huntWeight + 75, intent: '后撤架折射墙' });
           } else {
             options.push({
               pos: { x: primaryEnemy.x, y: primaryEnemy.y },
               score: huntWeight + 30 - d * 0.3,
+              intent: '逼近寻折射位',
             });
           }
         }
       } else if (recentMemPos && stance !== 'stealth' && !(isLowHp && lowReaction === 'survive')) {
-        // Investigate last known enemy position briefly
-        const dMem = dist(tank.x, tank.y, recentMemPos.x, recentMemPos.y);
+        const dMem = this.pathfinder.estimatePathDistance(tank.x, tank.y, recentMemPos.x, recentMemPos.y);
         if (dMem > 42) {
           const memWeight = goal === 'hunt' ? 280 : 170;
-          options.push({ pos: recentMemPos, score: memWeight - dMem * 0.3 });
+          options.push({ pos: recentMemPos, score: memWeight - dMem * 0.3, intent: '追索残影坐标' });
         }
       }
 
@@ -1442,7 +1626,7 @@ export class BattleSimulation {
           }
         }
         if (nearestAlly && nearestDist > 140) {
-          options.push({ pos: { x: nearestAlly.x, y: nearestAlly.y }, score: 215 });
+          options.push({ pos: { x: nearestAlly.x, y: nearestAlly.y }, score: 215, intent: '向队友靠拢' });
         }
       }
 
@@ -1456,12 +1640,22 @@ export class BattleSimulation {
       ) {
         tank.patrolPos = this.pickPatrolPoint(tank);
       }
-      options.push({ pos: tank.patrolPos, score: 65 });
+      options.push({ pos: tank.patrolPos, score: 65, intent: '迷宫巡航索敌' });
+
+      // Target continuity hysteresis: avoid ping-pong oscillation between close-scored options
+      if (tank.goalPos) {
+        for (const opt of options) {
+          if (dist(opt.pos.x, opt.pos.y, tank.goalPos.x, tank.goalPos.y) <= 48) {
+            opt.score += 55;
+          }
+        }
+      }
 
       options.sort((a, b) => b.score - a.score);
-      const chosen = options[0].pos;
-      tank.goalPos = chosen;
-      tank.path = this.pathfinder.findPath(tank.x, tank.y, chosen.x, chosen.y);
+      const chosenOpt = options[0];
+      tank.goalPos = chosenOpt.pos;
+      tank.intentHint = chosenOpt.intent;
+      tank.path = this.pathfinder.findPath(tank.x, tank.y, chosenOpt.pos.x, chosenOpt.pos.y);
     }
 
     // 2. Micro Aiming & Shooting Layer
@@ -1774,7 +1968,11 @@ export class BattleSimulation {
     isSniperBeam = false,
   ): void {
     tank.lastFireTime = this.elapsedSec;
+    this.lastCombatOrCapSec = this.elapsedSec;
     const isFan = !forceSingle && tank.stats.badges.has('fan_barrage');
+    if (isFan) this.recordPublicClue(tank.id, '三发扇形');
+    if (isWallBreaker) this.recordPublicClue(tank.id, '破墙巨炮');
+    if (isSniperBeam) this.recordPublicClue(tank.id, '穿透狙击');
     const offsets = isFan ? [-0.16, 0, 0.16] : [0];
     const dmgScale = isFan ? 0.46 : forceSingle && tank.stats.badges.has('fan_barrage') ? 0.65 : 1.0;
 
@@ -1803,13 +2001,15 @@ export class BattleSimulation {
       const shellSpeed = shellSniper ? tank.stats.bulletSpeed * 1.9 : tank.stats.bulletSpeed;
       const shellDmg = tank.stats.bulletDamage * dmgScale * (shellSniper ? 1.15 : 1.0);
 
+      const sx = tank.x + cos * spawnDist;
+      const sy = tank.y + sin * spawnDist;
       this.bullets.push({
         id: this.nextBulletId++,
         ownerId: tank.id,
         teamId: tank.teamId,
         color: shellSniper ? '#F59E0B' : shellWallBreaker ? '#F97316' : tank.color,
-        x: tank.x + cos * spawnDist,
-        y: tank.y + sin * spawnDist,
+        x: sx,
+        y: sy,
         vx: cos * shellSpeed,
         vy: sin * shellSpeed,
         speed: shellSpeed,
@@ -1821,10 +2021,12 @@ export class BattleSimulation {
         isWallBreaker: shellWallBreaker,
         isExplosive: tank.stats.badges.has('he_splash'),
         isHoming: tank.stats.badges.has('magnetic_curve'),
+        actuallyCurved: false,
         ricochetAmp: tank.stats.badges.has('ricochet_amp'),
         armorPiercing: tank.stats.badges.has('armor_piercing'),
         isSniperBeam: shellSniper,
         pierceRemaining: shellSniper ? 1 : 0,
+        tracePoints: [{ x: Math.round(sx * 10) / 10, y: Math.round(sy * 10) / 10 }],
       });
     }
 
@@ -1836,6 +2038,7 @@ export class BattleSimulation {
         x2: tank.x + Math.cos(baseAngle) * 140,
         y2: tank.y + Math.sin(baseAngle) * 140,
         color: isSniperBeam ? '#F59E0B' : isWallBreaker ? '#F97316' : tank.color,
+        actorId: tank.id,
       },
     );
   }
@@ -1895,11 +2098,53 @@ export class BattleSimulation {
 
       const bSpeedSq = b.vx * b.vx + b.vy * b.vy;
       if (bSpeedSq < 1) continue;
-      const tClosest = clamp((rx * b.vx + ry * b.vy) / bSpeedSq, 0, lookahead);
+
+      // Truncate bullet lookahead ray against first maze wall; if blocked before reaching tank, check 1-bounce reflection!
+      let segOriginX = b.x;
+      let segOriginY = b.y;
+      let segVx = b.vx;
+      let segVy = b.vy;
+      let segDur = lookahead;
+
+      const wallAhead = sweepBulletAgainstWalls(
+        b.x,
+        b.y,
+        b.vx * lookahead,
+        b.vy * lookahead,
+        b.radius,
+        WALL_HALF,
+        this.maze.walls,
+        this.destroyedWalls,
+      );
+      if (wallAhead) {
+        const hitTime = wallAhead.t * lookahead;
+        const directT = clamp((rx * b.vx + ry * b.vy) / bSpeedSq, 0, hitTime);
+        const directMiss = Math.hypot(
+          tank.x - (b.x + b.vx * directT),
+          tank.y - (b.y + b.vy * directT),
+        );
+        const dangerCheckR = tank.effectiveRadius + b.radius + (hasNimble ? 18 : 9);
+        if (directMiss < dangerCheckR && directT > 0) {
+          segDur = hitTime;
+        } else if (b.bounces < b.maxBounces && hitTime < lookahead) {
+          const dot = b.vx * wallAhead.nx + b.vy * wallAhead.ny;
+          segOriginX = wallAhead.x + wallAhead.nx * 0.4;
+          segOriginY = wallAhead.y + wallAhead.ny * 0.4;
+          segVx = b.vx - 2 * dot * wallAhead.nx;
+          segVy = b.vy - 2 * dot * wallAhead.ny;
+          segDur = lookahead - hitTime;
+        } else {
+          continue;
+        }
+      }
+
+      const relX = tank.x - segOriginX;
+      const relY = tank.y - segOriginY;
+      const tClosest = clamp((relX * segVx + relY * segVy) / bSpeedSq, 0, segDur);
       if (tClosest <= 0) continue;
 
-      const closestX = b.x + b.vx * tClosest;
-      const closestY = b.y + b.vy * tClosest;
+      const closestX = segOriginX + segVx * tClosest;
+      const closestY = segOriginY + segVy * tClosest;
       const missX = tank.x - closestX;
       const missY = tank.y - closestY;
       const missDist = Math.hypot(missX, missY);
@@ -2168,7 +2413,16 @@ export class BattleSimulation {
         if (bestTarget) {
           const desired = Math.atan2(bestTarget.y - b.y, bestTarget.x - b.x);
           const diff = angleDiff(curAngle, desired);
-          const newAngle = curAngle + clamp(diff, -4.4 * dt, 4.4 * dt);
+          const steer = clamp(diff, -4.4 * dt, 4.4 * dt);
+          if (Math.abs(steer) > 0.025) {
+            if (!b.actuallyCurved) {
+              b.actuallyCurved = true;
+              const shooter = this.tankById.get(b.ownerId);
+              if (shooter) shooter.badgeMetrics.magneticCurves++;
+              this.recordPublicClue(b.ownerId, '磁吸折射');
+            }
+          }
+          const newAngle = curAngle + steer;
           b.vx = Math.cos(newAngle) * b.speed;
           b.vy = Math.sin(newAngle) * b.speed;
         }
@@ -2236,6 +2490,8 @@ export class BattleSimulation {
             hitTank.phantomCooldown <= 0
           ) {
             hitTank.phantomCooldown = 5.0;
+            hitTank.badgeMetrics.phantomDodges++;
+            this.recordPublicClue(hitTank.id, '残影滑步');
             if (!b.ignoredTankIds) b.ignoredTankIds = new Set();
             b.ignoredTankIds.add(hitTank.id);
             this.emitVfx('phantom_dodge', hitTank.x, hitTank.y, {
@@ -2260,6 +2516,8 @@ export class BattleSimulation {
           ) {
             hitTank.orbitShieldReady = false;
             hitTank.orbitShieldCooldown = 8.0 * hitTank.stats.gadgetCdMult;
+            hitTank.badgeMetrics.orbitBlocks++;
+            this.recordPublicClue(hitTank.id, '旋转能量盾');
             this.emitVfx('shield_block', hitTank.x, hitTank.y, {
               color: '#EA580C',
               text: b.isSniperBeam ? '破盾穿透!' : '能量盾格挡!',
@@ -2274,6 +2532,23 @@ export class BattleSimulation {
             directDamageScale = 0.5;
           }
 
+          const impactX = scanX + (endX - scanX) * hitT;
+          const impactY = scanY + (endY - scanY) * hitT;
+          const hitSubT = clamp(1 - (remDt * (1 - segT * hitT)) / Math.max(1e-5, dt), 0, 1);
+          this.pendingBulletEvents.push({
+            bulletId: b.id,
+            subT: Math.round(hitSubT * 1000) / 1000,
+            x: Math.round(impactX * 10) / 10,
+            y: Math.round(impactY * 10) / 10,
+            kind: 'hit',
+            ownerId: b.ownerId,
+            targetId: hitTank.id,
+            bounces: b.bounces,
+          });
+          if (b.tracePoints && b.tracePoints.length < 8) {
+            b.tracePoints.push({ x: Math.round(impactX * 10) / 10, y: Math.round(impactY * 10) / 10 });
+          }
+
           this.applyBulletDirectHit(b, hitTank, directDamageScale);
           if (b.isExplosive) {
             this.triggerExplosion(b, hitTank.x, hitTank.y, hitTank.id);
@@ -2282,10 +2557,12 @@ export class BattleSimulation {
           // Precision 9: piercing_sniper can pierce 1 enemy tank and keep flying!
           if (b.isSniperBeam && (b.pierceRemaining ?? 0) > 0) {
             b.pierceRemaining = (b.pierceRemaining ?? 1) - 1;
+            const shooter = this.tankById.get(b.ownerId);
+            if (shooter) shooter.badgeMetrics.sniperPierces++;
             if (!b.ignoredTankIds) b.ignoredTankIds = new Set();
             b.ignoredTankIds.add(hitTank.id);
-            scanX = scanX + (endX - scanX) * hitT;
-            scanY = scanY + (endY - scanY) * hitT;
+            scanX = impactX;
+            scanY = impactY;
             continue;
           }
 
@@ -2329,6 +2606,7 @@ export class BattleSimulation {
           b.x = wallHit.x + wallHit.nx * 0.4;
           b.y = wallHit.y + wallHit.ny * 0.4;
           remDt *= 1 - segT;
+          const wallSubT = clamp(1 - remDt / Math.max(1e-5, dt), 0, 1);
 
           // Firepower 9: wall_breaker destroys destructible internal maze walls!
           if (b.isWallBreaker && wallHit.wall.destructible) {
@@ -2336,8 +2614,18 @@ export class BattleSimulation {
             this.pathfinder.openWall(wallHit.wall.id);
             const shooter = this.tankById.get(b.ownerId);
             if (shooter) shooter.wallsBroken++;
+            this.pendingBulletEvents.push({
+              bulletId: b.id,
+              subT: Math.round(wallSubT * 1000) / 1000,
+              x: Math.round(b.x * 10) / 10,
+              y: Math.round(b.y * 10) / 10,
+              kind: 'wall_break',
+              ownerId: b.ownerId,
+              bounces: b.bounces,
+            });
             this.emitVfx('wall_break', (wallHit.wall.x1 + wallHit.wall.x2) / 2, (wallHit.wall.y1 + wallHit.wall.y2) / 2, {
               color: '#F97316',
+              actorId: b.ownerId,
             });
             if (b.isExplosive) {
               this.triggerExplosion(b, b.x, b.y);
@@ -2357,6 +2645,19 @@ export class BattleSimulation {
             break;
           }
 
+          if (b.tracePoints && b.tracePoints.length < 8) {
+            b.tracePoints.push({ x: Math.round(b.x * 10) / 10, y: Math.round(b.y * 10) / 10 });
+          }
+          this.pendingBulletEvents.push({
+            bulletId: b.id,
+            subT: Math.round(wallSubT * 1000) / 1000,
+            x: Math.round(b.x * 10) / 10,
+            y: Math.round(b.y * 10) / 10,
+            kind: 'bounce',
+            ownerId: b.ownerId,
+            bounces: b.bounces,
+          });
+
           // After bouncing off a wall, only keep ignoring tanks still overlapping the bullet
           if (b.ignoredTankIds && b.ignoredTankIds.size > 0) {
             for (const ignoredId of Array.from(b.ignoredTankIds)) {
@@ -2371,7 +2672,7 @@ export class BattleSimulation {
           const dot = b.vx * wallHit.nx + b.vy * wallHit.ny;
           b.vx = b.vx - 2 * dot * wallHit.nx;
           b.vy = b.vy - 2 * dot * wallHit.ny;
-          this.emitVfx('ricochet', b.x, b.y, { color: b.color });
+          this.emitVfx('ricochet', b.x, b.y, { color: b.color, actorId: b.ownerId });
         } else {
           b.x = endX;
           b.y = endY;
@@ -2406,10 +2707,9 @@ export class BattleSimulation {
       if (t.id !== b.ownerId && this.mode === 'team' && b.teamId !== null && b.teamId === t.teamId) {
         continue;
       }
-      // Self-damage rules: brief muzzle grace (0.16s) AND immune if Armor 3 blast_liner
+      // Self-damage rules: brief muzzle grace (0.16s); Armor 3 blast_liner reduces self-damage by 70% in applyDamage
       if (t.id === b.ownerId) {
         if (b.age < GAME_CONSTANTS.SELF_DAMAGE_GRACE_SEC && b.bounces === 0) continue;
-        if (t.stats.badges.has('blast_liner')) continue;
       }
 
       const hitR = t.effectiveRadius + b.radius;
@@ -2434,10 +2734,25 @@ export class BattleSimulation {
     // Ballistics 6: ricochet_amp (+25% per bounce, max 3 stacks)
     if (b.ricochetAmp && b.bounces > 0) {
       dmg *= 1 + 0.25 * Math.min(b.bounces, 3);
+      if (shooter && shooter.id !== target.id) shooter.badgeMetrics.ricochetAmpHits++;
+    }
+    if (b.actuallyCurved && shooter && shooter.id !== target.id) {
+      shooter.badgeMetrics.magneticHits++;
+    }
+    if (b.isSniperBeam && shooter && shooter.id !== target.id) {
+      shooter.badgeMetrics.sniperHits++;
+    }
+    if (b.isTurretShot && shooter && shooter.id !== target.id) {
+      shooter.badgeMetrics.turretHits++;
+      this.recordPublicClue(shooter.id, '迷你哨戒');
     }
     // Firepower 3: armor_piercing (+5% target max HP)
     if (b.armorPiercing) {
-      dmg += target.maxHp * 0.05;
+      const apBonus = target.maxHp * 0.05;
+      dmg += apBonus;
+      if (shooter && shooter.id !== target.id) {
+        shooter.badgeMetrics.armorPiercingBonus += apBonus;
+      }
     }
 
     // Precision: critical strike + Weakpoint Crit (6 pts: 1.6x, 2x crit chance on capturing or >=70% HP targets)
@@ -2455,7 +2770,10 @@ export class BattleSimulation {
       if (Math.random() < chance) {
         isCrit = true;
         b.isCrit = true;
+        const beforeCrit = dmg;
         dmg *= shooter.stats.critMult;
+        shooter.badgeMetrics.critCount++;
+        shooter.badgeMetrics.critBonusDamage += dmg - beforeCrit;
       }
     }
 
@@ -2477,6 +2795,8 @@ export class BattleSimulation {
             ) {
               cp.progress = Math.max(0, cp.progress - 0.25);
               target.disruptCooldown = 0.6;
+              shooter.badgeMetrics.empDisrupts++;
+              this.recordPublicClue(shooter.id, '震荡打断');
               this.emitVfx('emp_pulse', cp.x, cp.y, {
                 radius: 26,
                 color: '#06B6D4',
@@ -2508,6 +2828,7 @@ export class BattleSimulation {
       bounces: b.bounces,
       ignoreOverhealShield: Boolean(b.isSniperBeam),
       isCrit,
+      tracePoints: b.tracePoints,
     });
   }
 
@@ -2631,13 +2952,15 @@ export class BattleSimulation {
           const cos = Math.cos(tr.turretAngle);
           const sin = Math.sin(tr.turretAngle);
           const speed = 275;
+          const tsx = tr.x + cos * (tr.radius + 4);
+          const tsy = tr.y + sin * (tr.radius + 4);
           this.bullets.push({
             id: this.nextBulletId++,
             ownerId: tr.ownerId,
             teamId: tr.teamId,
             color: tr.color,
-            x: tr.x + cos * (tr.radius + 4),
-            y: tr.y + sin * (tr.radius + 4),
+            x: tsx,
+            y: tsy,
             vx: cos * speed,
             vy: sin * speed,
             speed,
@@ -2652,9 +2975,11 @@ export class BattleSimulation {
             ricochetAmp: false,
             armorPiercing: false,
             isTurretShot: true,
+            tracePoints: [{ x: Math.round(tsx * 10) / 10, y: Math.round(tsy * 10) / 10 }],
           });
-          this.emitVfx('fire', tr.x + cos * (tr.radius + 4), tr.y + sin * (tr.radius + 4), {
+          this.emitVfx('fire', tsx, tsy, {
             color: tr.color,
+            actorId: tr.ownerId,
           });
         }
       }
@@ -2663,15 +2988,14 @@ export class BattleSimulation {
 
   private triggerExplosion(b: BulletEntity, x: number, y: number, excludeTankId?: string): void {
     const splashRadius = 42;
-    this.emitVfx('explosion', x, y, { radius: splashRadius, color: '#F97316' });
+    this.emitVfx('explosion', x, y, { radius: splashRadius, color: '#F97316', actorId: b.ownerId });
+    this.recordPublicClue(b.ownerId, '高爆溅射');
 
     for (const t of this.tanks) {
       if (!t.alive || t.id === excludeTankId) continue;
       if (t.id !== b.ownerId && this.mode === 'team' && b.teamId !== null && b.teamId === t.teamId) {
         continue;
       }
-      if (t.id === b.ownerId && t.stats.badges.has('blast_liner')) continue;
-
       const d = dist(x, y, t.x, t.y);
       if (d <= splashRadius + t.effectiveRadius) {
         const falloff = clamp(1 - d / (splashRadius + t.effectiveRadius), 0.35, 1.0);
@@ -2696,6 +3020,7 @@ export class BattleSimulation {
       bounces?: number;
       ignoreOverhealShield?: boolean;
       isCrit?: boolean;
+      tracePoints?: Array<{ x: number; y: number }>;
     },
   ): void {
     const isPoison = source.kind === 'poison';
@@ -2705,6 +3030,18 @@ export class BattleSimulation {
     let dmg = Math.max(0, amount);
     if (isPoison && target.stats.poisonResistPct > 0) {
       dmg *= 1 - target.stats.poisonResistPct;
+    } else if (!isPoison) {
+      // Engineering composite armor DR (+1.5%/pt, ignores piercing sniper half)
+      if (target.stats.engineeringDamageResistPct > 0) {
+        const dr = source.kind === 'sniper'
+          ? target.stats.engineeringDamageResistPct * 0.5
+          : target.stats.engineeringDamageResistPct;
+        dmg *= 1 - dr;
+      }
+      // Armor 3 blast_liner: 70% self-ricochet / self-splash damage reduction
+      if (attackerId === target.id && target.stats.badges.has('blast_liner')) {
+        dmg *= 0.3;
+      }
     }
 
     // Absorb non-poison damage with Overheal Siphon shield (unless piercing sniper ignores it)
@@ -2712,11 +3049,46 @@ export class BattleSimulation {
     if (!isPoison && !source.ignoreOverhealShield && target.overhealShield > 0 && dmg > 0) {
       absorbed = Math.min(target.overhealShield, dmg);
       target.overhealShield -= absorbed;
+      target.badgeMetrics.overhealAbsorbed += absorbed;
       dmg -= absorbed;
     }
 
     const effectiveDmg = Math.min(target.hp, dmg);
-    if (source.isCrit && effectiveDmg + absorbed >= 0.5) {
+    const totalShownDmg = effectiveDmg + absorbed;
+    const attacker = attackerId ? this.tankById.get(attackerId) : null;
+
+    if (totalShownDmg >= 0.5) {
+      const logCause: KillCause = isPoison
+        ? 'poison'
+        : attacker && attacker.id === target.id
+          ? source.kind === 'splash'
+            ? 'self_splash'
+            : 'self_ricochet'
+          : source.kind === 'mine'
+            ? 'mine'
+            : source.kind === 'turret'
+              ? 'turret'
+              : source.kind === 'sniper'
+                ? 'sniper'
+                : source.kind === 'splash'
+                  ? 'splash'
+                  : (source.bounces ?? 0) >= 1
+                    ? 'ricochet'
+                    : 'direct';
+      target.damageLog.push({
+        time: this.elapsedSec,
+        sourceId: isPoison ? 'poison' : (attacker?.id ?? 'unknown'),
+        sourceName: isPoison ? '迷宫毒圈' : (attacker?.id === target.id ? '自身反弹/溅射' : (attacker?.name ?? '未知')),
+        color: isPoison ? '#16A34A' : (attacker?.color ?? '#64748b'),
+        amount: totalShownDmg,
+        cause: logCause,
+      });
+      if (target.damageLog.length > 36) {
+        target.damageLog.splice(0, target.damageLog.length - 36);
+      }
+    }
+
+    if (source.isCrit && totalShownDmg >= 0.5) {
       const shownCrit = Math.round(effectiveDmg > 0 ? effectiveDmg : absorbed);
       this.emitVfx('crit_hit', target.x, target.y, {
         color: '#F59E0B',
@@ -2724,10 +3096,21 @@ export class BattleSimulation {
         actorId: attackerId ?? undefined,
         targetId: target.id,
       });
+    } else if (!isPoison && source.kind !== 'splash' && totalShownDmg >= 1) {
+      // Dedicated regular hit VFX for crisp focus-prioritized metallic audio feedback
+      this.emitVfx('hit', target.x, target.y, {
+        color: attacker?.color ?? '#64748b',
+        actorId: attackerId ?? undefined,
+        targetId: target.id,
+      });
     }
-    const attacker = attackerId ? this.tankById.get(attackerId) : null;
+
     if (!isPoison && attacker && attacker.id !== target.id) {
       attacker.damageDealt += effectiveDmg;
+      if (source.kind === 'mine') {
+        attacker.badgeMetrics.mineHits++;
+        this.recordPublicClue(attacker.id, '感应地雷');
+      }
       if (!this.areAllies(attacker, target)) {
         target.recentDamagers.set(attacker.id, this.elapsedSec);
         // Sustain: lifesteal (+3%/pt; doubled under 40% HP with blood_surge)
@@ -2737,7 +3120,8 @@ export class BattleSimulation {
               ? 2.0
               : 1.0;
           const healAmt = effectiveDmg * attacker.stats.lifestealPct * surgeMult;
-          this.healTank(attacker, healAmt, true);
+          const healed = this.healTank(attacker, healAmt, true);
+          attacker.badgeMetrics.lifestealHealed += healed.hpGained + healed.shieldGained;
         }
       }
     }
@@ -2753,24 +3137,29 @@ export class BattleSimulation {
       if (!isPoison && target.stats.badges.has('unyielding_bastion') && !target.bastionUsed) {
         target.bastionUsed = true;
         target.bastionTriggered = true;
+        target.badgeMetrics.bastionAt = this.elapsedSec;
+        this.recordPublicClue(target.id, '不屈壁垒');
         target.hp = 1;
         target.invulnTimer = 1.25;
-        this.emitVfx('shield_pop', target.x, target.y, {
-          radius: 95,
-          color: '#3B82F6',
-          text: '不屈壁垒!',
-          actorId: target.id,
-          targetId: target.id,
-        });
         // Mark enemy bullets within 95px for removal (safe mid-updateBullets traversal in any order)
+        let cleared = 0;
         for (const bul of this.bullets) {
           if (bul.removed) continue;
           if (bul.ownerId === target.id) continue;
           if (this.mode === 'team' && bul.teamId !== null && bul.teamId === target.teamId) continue;
           if (dist(bul.x, bul.y, target.x, target.y) <= 95) {
             bul.removed = true;
+            cleared++;
           }
         }
+        target.badgeMetrics.bastionBulletsCleared += cleared;
+        this.emitVfx('shield_pop', target.x, target.y, {
+          radius: 95,
+          color: '#3B82F6',
+          text: cleared > 0 ? `不屈壁垒 · 清${cleared}弹!` : '不屈壁垒!',
+          actorId: target.id,
+          targetId: target.id,
+        });
         return;
       }
 
@@ -2789,11 +3178,13 @@ export class BattleSimulation {
         angle: Math.round(target.angle * 1000) / 1000,
         color: target.color,
       });
+      const isSelfKillNow = !isPoison && Boolean(attacker && attacker.id === target.id);
       this.emitVfx('kill', target.x, target.y, {
         color: target.color,
         radius: 34,
         actorId: !isPoison && attacker && attacker.id !== target.id ? attacker.id : undefined,
         targetId: target.id,
+        subKind: isSelfKillNow ? 'self_kill' : undefined,
       });
 
       const killerId = !isPoison && attacker && attacker.id !== target.id ? attacker.id : null;
@@ -2835,6 +3226,9 @@ export class BattleSimulation {
         );
       } else if (attacker) {
         attacker.killsThisRound++;
+        if (attacker.bastionTriggered) {
+          attacker.badgeMetrics.bastionPostKills++;
+        }
         const cause: KillCause =
           source.kind === 'mine'
             ? 'mine'
@@ -2872,6 +3266,7 @@ export class BattleSimulation {
         if (attacker.alive && attacker.stats.badges.has('blood_harvest')) {
           const harvestAmt = attacker.maxHp * 0.2;
           const healed = this.healTank(attacker, harvestAmt, true);
+          attacker.badgeMetrics.bloodHarvestHealed += healed.hpGained + healed.shieldGained;
           const hpInt = Math.round(healed.hpGained);
           const shInt = Math.round(healed.shieldGained);
           if (hpInt > 0 || shInt > 0) {
@@ -2899,8 +3294,63 @@ export class BattleSimulation {
           this.emitVfx('dash', attacker.x, attacker.y, {
             color: '#EC4899',
             text: '狂热就绪!',
+            actorId: attacker.id,
           });
         }
+      }
+
+      // Snapshot verifiable Death Recap (last 5s damage breakdown + killer trace) strictly for victim's private view
+      const cutoff = this.elapsedSec - 5.0;
+      const dmgMap = new Map<string, SelfDeathDamageEntry>();
+      for (const entry of target.damageLog) {
+        if (entry.time < cutoff) continue;
+        const key = `${entry.sourceId}:${entry.cause}`;
+        const existing = dmgMap.get(key);
+        if (existing) {
+          existing.amount += entry.amount;
+        } else {
+          dmgMap.set(key, {
+            sourceId: entry.sourceId,
+            sourceName: entry.sourceName,
+            color: entry.color,
+            amount: entry.amount,
+            cause: entry.cause,
+          });
+        }
+      }
+      const last5sDamage = Array.from(dmgMap.values())
+        .map((e) => ({ ...e, amount: Math.round(e.amount) }))
+        .filter((e) => e.amount > 0)
+        .sort((a, b) => b.amount - a.amount)
+        .slice(0, 4);
+
+      const finalCause: KillCause = target.deathCause ?? (isPoison ? 'poison' : 'direct');
+      const finalTracePts =
+        source.tracePoints && source.tracePoints.length >= 2
+          ? [...source.tracePoints]
+          : undefined;
+      target.deathRecap = {
+        eliminatedAtSec: Math.round(this.elapsedSec * 10) / 10,
+        killerId: isPoison ? null : (attacker?.id ?? null),
+        killerName: isPoison ? '迷宫毒圈' : (attacker?.id === target.id ? `${target.name}（自伤）` : (attacker?.name ?? '未知')),
+        killerColor: isPoison ? '#16A34A' : (attacker?.color ?? target.color),
+        cause: finalCause,
+        bounces,
+        last5sDamage,
+        tracePoints: finalTracePts,
+      };
+
+      // Highlight ricochet / sniper / decisive kill trajectory polyline on battlefield
+      if (finalTracePts && (bounces >= 1 || finalCause === 'sniper' || isSelfKillNow)) {
+        this.lastKillTrace = {
+          points: finalTracePts,
+          bounces,
+          killerName: isSelfKillNow ? `${target.name}(乌龙)` : (attacker?.name ?? ''),
+          victimId: target.id,
+          cause: finalCause,
+          color: isSelfKillNow ? '#EF4444' : (attacker?.color ?? '#F59E0B'),
+        };
+        this.lastKillTraceAt = this.elapsedSec;
       }
 
       // Check if this owner (player or whole team) is now fully eliminated
@@ -2959,8 +3409,10 @@ export class BattleSimulation {
         const capSpeed =
           (fastestTank.stats.captureSpeedMult * teamBonus) / GAME_CONSTANTS.BASE_CAPTURE_TIME;
         cp.progress = Math.min(1, cp.progress + capSpeed * dt);
+        this.lastCombatOrCapSec = this.elapsedSec;
 
         if (cp.progress >= 1) {
+          this.lastCombatOrCapSec = this.elapsedSec;
           // Capture completed! Check if ANY teammate inside the circle has prophet_bounty
           const hasProphetBonus = tanksIn.some((t) => t.stats.badges.has('prophet_bounty'));
           const bonusPt = hasProphetBonus ? 1 : 0;
@@ -2975,10 +3427,22 @@ export class BattleSimulation {
             }
           }
 
+          // Guaranteed final duel: golden objective grants immediate combat buff (ammo refill + 35 temporary shield)
+          const isFinalDuelGolden = this.isGuaranteedFinalDuel && cp.kind === 'golden';
+          if (isFinalDuelGolden) {
+            fastestTank.ammo = fastestTank.maxAmmo;
+            fastestTank.reloadTimer = 0;
+            fastestTank.overhealShield = Math.min(55, fastestTank.overhealShield + 35);
+          }
+
           this.emitVfx('capture_done', cp.x, cp.y, {
             color: fastestTank.color,
             radius: cp.radius + 14,
-            text: isCoop ? `协同 +${totalPts}点` : `+${totalPts}点`,
+            text: isFinalDuelGolden
+              ? '决战增益! 满弹+35盾'
+              : isCoop
+                ? `协同 +${totalPts}点`
+                : `+${totalPts}点`,
             actorId: fastestTank.id,
             subKind: cp.kind === 'golden' ? 'golden_capture' : undefined,
           });
@@ -3099,11 +3563,24 @@ export class BattleSimulation {
         };
       }
 
+      const perPlayerAttributions: Record<string, SelfRoundAttribution> = {};
+      for (const t of this.tanks) {
+        perPlayerAttributions[t.id] = this.buildAttributionFor(t);
+      }
+      const publicClues: ObservedPublicClue[] = [];
+      for (const [targetId, tags] of this.publicClueMap.entries()) {
+        for (const tag of tags) {
+          publicClues.push({ round: this.round, targetId, tag });
+        }
+      }
+
       this.result = {
         durationSec: Math.round(this.elapsedSec * 10) / 10,
         winnerOwnerKey,
         eliminationOrder: [...this.eliminationOrder],
         perPlayerStats,
+        perPlayerAttributions,
+        publicClues,
       };
     }
   }
@@ -3151,6 +3628,7 @@ export class BattleSimulation {
       bounces: b.bounces,
       isWallBreaker: b.isWallBreaker,
       isHoming: b.isHoming && b.bounces >= 1,
+      actuallyCurved: b.actuallyCurved || undefined,
       isExplosive: b.isExplosive,
       isSniperBeam: b.isSniperBeam || undefined,
       isCrit: b.isCrit || undefined,
@@ -3218,9 +3696,15 @@ export class BattleSimulation {
 
     const warningSec = this.poisonActive
       ? 0
-      : Math.max(0, Math.ceil(this.schedule.poisonStartSec - this.elapsedSec));
+      : Math.max(0, Math.ceil(this.effectivePoisonStartSec - this.elapsedSec));
 
     const prophetHints = forPlayerId ? this.getProphetHints(forPlayerId) : undefined;
+    const selfDeathRecap = forPlayerId ? this.getDeathRecapFor(forPlayerId) : undefined;
+    const selfIntentHint = forPlayerId ? this.getIntentHintFor(forPlayerId) : undefined;
+    const activeKillTrace =
+      this.lastKillTrace && (this.finished || this.elapsedSec - this.lastKillTraceAt <= 2.2)
+        ? this.lastKillTrace
+        : undefined;
 
     return {
       seq: this.tickSeq,
@@ -3251,8 +3735,100 @@ export class BattleSimulation {
         dps: this.poisonDps,
       },
       vfx: this.pendingVfx,
+      bulletEvents: this.pendingBulletEvents.length > 0 ? this.pendingBulletEvents : undefined,
+      finalKillTrace: activeKillTrace,
       killFeed: this.killFeed,
       prophetHints,
+      selfDeathRecap,
+      selfIntentHint,
+    };
+  }
+
+  private recordPublicClue(tankId: string, tag: string): void {
+    let set = this.publicClueMap.get(tankId);
+    if (!set) {
+      set = new Set<string>();
+      this.publicClueMap.set(tankId, set);
+    }
+    if (set.size < 4) set.add(tag);
+  }
+
+  getDeathRecapFor(forPlayerId: string): SelfDeathRecap | undefined {
+    const t = this.tankById.get(forPlayerId);
+    if (!t || t.alive) return undefined;
+    return t.deathRecap;
+  }
+
+  getIntentHintFor(forPlayerId: string): string | undefined {
+    const t = this.tankById.get(forPlayerId);
+    if (!t || !t.alive) return undefined;
+    return t.intentHint;
+  }
+
+  private buildAttributionFor(t: TankEntity): SelfRoundAttribution {
+    const m = t.badgeMetrics;
+    const impacts: SelfBadgeImpact[] = [];
+    const push = (badgeId: BadgeId, triggers: number, summary: string) => {
+      if (triggers > 0) impacts.push({ badgeId, triggers, summary });
+    };
+
+    if (t.bastionTriggered && m.bastionAt !== null) {
+      const endT = t.eliminatedAt ?? this.elapsedSec;
+      const extraSec = Math.max(0, endT - m.bastionAt);
+      const parts = [`清弹 ${m.bastionBulletsCleared} 发`, `多活 ${extraSec.toFixed(1)}s`];
+      if (m.bastionPostKills > 0) parts.push(`锁血后反杀 ${m.bastionPostKills} 人`);
+      push('unyielding_bastion', 1, parts.join(' · '));
+    }
+    if (m.magneticCurves > 0) {
+      push('magnetic_curve', m.magneticCurves, `实际拐弯 ${m.magneticCurves} 次 · 命中 ${m.magneticHits} 发`);
+    }
+    if (m.sniperHits > 0 || m.sniperPierces > 0) {
+      push('piercing_sniper', Math.max(1, m.sniperHits), `命中 ${m.sniperHits} 发 · 穿透 ${m.sniperPierces} 次`);
+    }
+    if (m.empSilenced > 0 || m.empBulletsCleared > 0) {
+      push('overload_pulse', m.empSilenced + m.empBulletsCleared, `沉默 ${m.empSilenced} 人次 · 清弹 ${m.empBulletsCleared} 发`);
+    }
+    if (m.empDisrupts > 0) {
+      push('disrupt_shock', m.empDisrupts, `打断打卡 ${m.empDisrupts} 次`);
+    }
+    if (t.wallsBroken > 0) {
+      push('wall_breaker', t.wallsBroken, `炸毁迷宫墙 ${t.wallsBroken} 段`);
+    }
+    if (m.orbitBlocks > 0) {
+      push('orbit_shield', m.orbitBlocks, `自动格挡 ${m.orbitBlocks} 发敌弹`);
+    }
+    if (m.phantomDodges > 0) {
+      push('phantom_step', m.phantomDodges, `残影免疫直击 ${m.phantomDodges} 次`);
+    }
+    if (m.critCount > 0 && t.stats.badges.has('weakpoint_crit')) {
+      push('weakpoint_crit', m.critCount, `暴击 ${m.critCount} 次 · 额外伤害 +${Math.round(m.critBonusDamage)}`);
+    }
+    if (m.ricochetAmpHits > 0) {
+      push('ricochet_amp', m.ricochetAmpHits, `弹射增伤命中 ${m.ricochetAmpHits} 发`);
+    }
+    if (m.armorPiercingBonus >= 5) {
+      push('armor_piercing', 1, `破甲穿透累计 +${Math.round(m.armorPiercingBonus)} 伤`);
+    }
+    if (m.mineHits > 0) {
+      push('proximity_mine', m.mineHits, `地雷炸中 ${m.mineHits} 人次`);
+    }
+    if (m.turretHits > 0) {
+      push('mini_turret', m.turretHits, `哨戒炮命中 ${m.turretHits} 发`);
+    }
+    if (m.bloodHarvestHealed >= 1) {
+      push('blood_harvest', 1, `击杀回复 +${Math.round(m.bloodHarvestHealed)} HP/盾`);
+    }
+    if (m.overhealAbsorbed >= 1) {
+      push('overheal_siphon', 1, `过量护盾吸收 ${Math.round(m.overhealAbsorbed)} 伤害`);
+    }
+    if (m.lifestealHealed >= 5 && t.stats.badges.has('blood_surge')) {
+      push('blood_surge', 1, `战斗吸血累计 +${Math.round(m.lifestealHealed)} HP`);
+    }
+
+    return {
+      round: this.round,
+      deathRecap: t.deathRecap,
+      badgeImpacts: impacts.slice(0, 8),
     };
   }
 
@@ -3272,5 +3848,6 @@ export class BattleSimulation {
 
   flushVfx(): void {
     this.pendingVfx = [];
+    this.pendingBulletEvents = [];
   }
 }

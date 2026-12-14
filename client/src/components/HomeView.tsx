@@ -286,6 +286,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <BlueprintTankEmblem />
             <h1 className="home-title">TANK WAR</h1>
           </div>
+          <p className="home-tagline">构筑流派 · AI 自动跳弹对战</p>
         </header>
 
         {/* Single Centered Tactical Console (AABB Collision Target) */}
@@ -393,7 +394,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={() => onQuickSolo(name, 3, 'ffa')}
                   >
                     <span className="tac-mode-inner">
-                      <span className="tac-mode-code">FFA-04</span>
+                      <span className="tac-mode-code">FFA-04 · 含3 AI</span>
                       <span className="tac-mode-label">4人混战</span>
                     </span>
                   </button>
@@ -404,7 +405,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={() => onQuickSolo(name, 5, 'ffa')}
                   >
                     <span className="tac-mode-inner">
-                      <span className="tac-mode-code">FFA-06</span>
+                      <span className="tac-mode-code">FFA-06 · 含5 AI</span>
                       <span className="tac-mode-label">6人混战</span>
                     </span>
                   </button>
@@ -415,7 +416,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={() => onQuickSolo(name, 7, 'ffa')}
                   >
                     <span className="tac-mode-inner">
-                      <span className="tac-mode-code">FFA-08</span>
+                      <span className="tac-mode-code">FFA-08 · 含7 AI</span>
                       <span className="tac-mode-label">8人混战</span>
                     </span>
                   </button>
@@ -426,7 +427,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={() => onQuickSolo(name, 3, 'team')}
                   >
                     <span className="tac-mode-inner">
-                      <span className="tac-mode-code">TEAM-2V2</span>
+                      <span className="tac-mode-code">2V2 · 含3 AI</span>
                       <span className="tac-mode-label">2v2 组队</span>
                     </span>
                   </button>

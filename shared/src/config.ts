@@ -17,8 +17,9 @@ export const GAME_CONSTANTS = {
   COMMANDER_START_HP: 100,
   OPENING_POINTS: 12,
   BASE_ROUND_POINTS: 2,
-  INTEREST_UNIT: 10,
-  INTEREST_MAX: 5,
+  INTEREST_UNIT: 6,
+  INTEREST_MAX: 3,
+  MAX_HOF_LINES: 2,
   ASSIST_WINDOW_SEC: 5.0,
   MVP_BONUS_POINTS: 2,
   SVP_BONUS_POINTS: 1,
@@ -159,8 +160,8 @@ export const ATTRIBUTES_META: Record<AttrKey, AttrMeta> = {
     name: '工程',
     en: 'ENGINEERING',
     color: '#EA580C',
-    growthDesc: '每点装置冷却 -6%，装置伤害与耐久 +10%',
-    summary: (lvl) => `装置冷却 -${lvl * 6}% · 强度 +${lvl * 10}%`,
+    growthDesc: '每点受击减伤 +0.8%，装置冷却 -6%，装置强度 +10%',
+    summary: (lvl) => `减伤 ${(lvl * 0.8).toFixed(1)}% · 冷却 -${lvl * 6}%`,
   },
   sustain: {
     key: 'sustain',
@@ -292,8 +293,8 @@ export const BADGES: BadgeDef[] = [
     threshold: 3,
     tier: 'bronze',
     name: '防爆内衬',
-    shortDesc: '完全免疫自身反弹弹与溅射误伤',
-    desc: '完全免疫自身反弹子弹与高爆溅射的误伤，放心在窄道疯狂扫射。',
+    shortDesc: '自身反弹与溅射误伤大幅减免 70%',
+    desc: '自身反弹子弹与高爆溅射造成的误伤减免 70%，极大降低窄道暴毙风险同时保留极端残血反弹悬念。',
   },
   {
     id: 'regen_shield',
@@ -899,6 +900,7 @@ export function computeTankStats(attrs: Attributes): ComputedTankStats {
     debuffResist: Math.min(0.6, emp * 0.05),
     gadgetCdMult: Math.max(0.4, 1 - engineering * 0.06),
     gadgetPowerMult: 1 + engineering * 0.1,
+    engineeringDamageResistPct: Math.min(0.08, engineering * 0.008),
     lifestealPct: sustain * 0.03,
     poisonResistPct: Math.min(0.5, sustain * 0.03),
     badges,
@@ -1036,13 +1038,58 @@ export function computeRoundHpLoss(round: number, rank: number): number {
   return 14 + 3 * offset;
 }
 
-/** Interest: +1 per 10 unspent points, capped at +5 (50 unspent points). */
+/** Interest: short-cycle +1 per 6 unspent points, capped at +3 (18 unspent points). */
 export function computeInterestPoints(unspentPoints: number): number {
   if (unspentPoints <= 0) return 0;
   return Math.min(
     GAME_CONSTANTS.INTEREST_MAX,
     Math.floor(unspentPoints / GAME_CONSTANTS.INTEREST_UNIT),
   );
+}
+
+/** Tiered NBA-2K style point cost per attribute level: Lv1-3 = 1pt, Lv4-6 = 2pts, Lv7-10 = 3pts. */
+export function getAttrLevelStepCost(targetLevel: number): number {
+  if (targetLevel <= 3) return 1;
+  if (targetLevel <= 6) return 2;
+  return 3;
+}
+
+/** Point delta needed to move an attribute from `fromLevel` to `toLevel` (negative if lowering). */
+export function getAttrCostDelta(fromLevel: number, toLevel: number): number {
+  if (toLevel === fromLevel) return 0;
+  if (toLevel > fromLevel) {
+    let cost = 0;
+    for (let lvl = fromLevel + 1; lvl <= toLevel; lvl++) {
+      cost += getAttrLevelStepCost(lvl);
+    }
+    return cost;
+  }
+  let refund = 0;
+  for (let lvl = toLevel + 1; lvl <= fromLevel; lvl++) {
+    refund += getAttrLevelStepCost(lvl);
+  }
+  return -refund;
+}
+
+/** Total build points spent across all 10 attributes under tiered 1/2/3 cost. */
+export function computeBuildPointCost(attrs: Attributes): number {
+  let total = 0;
+  for (const k of ATTR_KEYS) {
+    const v = attrs[k] ?? 0;
+    for (let lvl = 1; lvl <= v; lvl++) {
+      total += getAttrLevelStepCost(lvl);
+    }
+  }
+  return total;
+}
+
+/** Count how many attributes have reached HoF purple tier (>= 9). */
+export function countHofLines(attrs: Attributes): number {
+  let count = 0;
+  for (const k of ATTR_KEYS) {
+    if ((attrs[k] ?? 0) >= 9) count++;
+  }
+  return count;
 }
 
 /** Win/loss streak bonus (paid outside interest cap): 2~3 -> +1, 4~5 -> +2, 6+ -> +3. */

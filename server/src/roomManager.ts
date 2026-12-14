@@ -8,20 +8,25 @@ import {
   type Attributes,
   type BattleSnapshot,
   type BrainStrategy,
+  computeBuildPointCost,
   computeInterestPoints,
   computeRoundHpLoss,
   computeRoundScore,
   computeStreakBonus,
+  countHofLines,
   DEFAULT_ATTRIBUTES,
   DEFAULT_STRATEGY,
   GAME_CONSTANTS,
   generate2KArchetype,
+  getAttrCostDelta,
+  getAttrLevelStepCost,
   getUnlockedBadges,
   IDLE_ROOM_TIMEOUT_MS,
   isValidRoomCode,
   MAZE_BY_ID,
   MAZES,
   normalizeRoomCode,
+  type ObservedPublicClue,
   type PlayerPrivateState,
   type PlayerPublicState,
   type PostBattleBanner,
@@ -35,7 +40,7 @@ import {
   type RoundPlacementEntry,
   type RoundPlayerBreakdown,
   type RoundSummary,
-  sumAttributes,
+  type SelfRoundAttribution,
   TANK_COLORS,
   TEAM_META,
   type TeamPublicState,
@@ -76,6 +81,11 @@ interface InternalPlayer {
   assistsTotal: number;
   capturesTotal: number;
   damageTotal: number;
+  eliminatedRound?: number;
+  eliminatedOrder?: number;
+  finalRank?: number;
+  draftStrategy?: BrainStrategy;
+  lastRoundAttribution?: SelfRoundAttribution;
 }
 
 interface InternalTeam {
@@ -101,7 +111,9 @@ interface Room {
   battleLingerRemaining: number;
   postBattleBanner?: PostBattleBanner;
   lastRoundSummary?: RoundSummary;
+  recentPublicClues: ObservedPublicClue[];
   champion?: RoomStatePayload['champion'];
+  eliminationCounter: number;
   pendingMatchOver: boolean;
   phaseTimer: ReturnType<typeof setTimeout> | null;
   earlyAdvanceTimer: ReturnType<typeof setTimeout> | null;
@@ -323,6 +335,8 @@ export class RoomManager {
       mazeDeck: [],
       sim: null,
       battleLingerRemaining: 0,
+      recentPublicClues: [],
+      eliminationCounter: 0,
       pendingMatchOver: false,
       phaseTimer: null,
       earlyAdvanceTimer: null,
@@ -791,7 +805,9 @@ export class RoomManager {
     this.clearAllDisconnectTimers(room);
     room.round = 0;
     room.lastRoundSummary = undefined;
+    room.recentPublicClues = [];
     room.champion = undefined;
+    room.eliminationCounter = 0;
     room.mazeDeck = shuffle(MAZES.map((m) => m.id));
     this.syncTeams(room);
 
@@ -827,6 +843,11 @@ export class RoomManager {
       p.assistsTotal = 0;
       p.capturesTotal = 0;
       p.damageTotal = 0;
+      p.eliminatedRound = undefined;
+      p.eliminatedOrder = undefined;
+      p.finalRank = undefined;
+      p.draftStrategy = undefined;
+      p.lastRoundAttribution = undefined;
     }
 
     this.enterPrepPhase(room);
@@ -888,13 +909,23 @@ export class RoomManager {
     room.battleLingerRemaining = 0;
     room.postBattleBanner = undefined;
 
-    const prepMs = room.config.prepDurationSec * 1000;
+    const aliveConnectedHumans = room.players.filter(
+      (p) => !p.isBot && p.aliveInMatch && p.connected,
+    );
+    const prepMs =
+      aliveConnectedHumans.length === 0
+        ? 2000
+        : room.config.prepDurationSec * 1000;
     room.phaseEndsAt = Date.now() + prepMs;
 
     for (const p of room.players) {
       p.ready = p.isBot || !p.aliveInMatch;
       p.buildVersion++;
       p.lastAckOpId = undefined;
+      if (!p.isBot && p.aliveInMatch && p.draftStrategy) {
+        p.strategy = { ...p.draftStrategy };
+        p.draftStrategy = undefined;
+      }
       if (p.isBot && p.aliveInMatch) {
         this.runBotPrep(room, p);
       }
@@ -931,35 +962,46 @@ export class RoomManager {
     const reserve = Math.max(0, opts?.reservePoints ?? 0);
     const snapToThresholds = opts?.snapToThresholds ?? (difficulty === 'all_star' || difficulty === 'hof');
     const attrs: Attributes = { ...baseAttrs };
-    let available = Math.max(0, totalPoints - sumAttributes(attrs) - reserve);
+    let available = Math.max(0, totalPoints - computeBuildPointCost(attrs) - reserve);
+
+    const canRaiseTo = (k: (typeof ATTR_KEYS)[number], target: number): boolean => {
+      if (target > GAME_CONSTANTS.MAX_ATTR_LEVEL) return false;
+      if (target >= 9 && attrs[k] < 9 && countHofLines(attrs) >= GAME_CONSTANTS.MAX_HOF_LINES) {
+        return false;
+      }
+      return getAttrCostDelta(attrs[k], target) <= available;
+    };
 
     if (difficulty === 'rookie') {
-      // Rookie spends everything freely by preference weights with noise, ignoring 3/6/9 breakpoints
       while (available > 0) {
         let bestKey: (typeof ATTR_KEYS)[number] | null = null;
+        let bestCost = 0;
         let bestScore = -Infinity;
         for (const k of ATTR_KEYS) {
-          if (attrs[k] >= GAME_CONSTANTS.MAX_ATTR_LEVEL) continue;
+          const next = attrs[k] + 1;
+          if (!canRaiseTo(k, next)) continue;
+          const cost = getAttrLevelStepCost(next);
           const score = weights[k] * 6 + Math.random() * 16;
           if (score > bestScore) {
             bestScore = score;
             bestKey = k;
+            bestCost = cost;
           }
         }
-        if (!bestKey) break;
+        if (!bestKey || bestCost <= 0) break;
         attrs[bestKey]++;
-        available--;
+        available -= bestCost;
       }
       return attrs;
     }
 
-    // Pro / All-Star / HoF: threshold-aware allocation
+    // Pro / All-Star / HoF: threshold-aware allocation under 1/2/3 tiered cost & max-2 HoF cap
     if (snapToThresholds) {
-      // Pass 1: Buy complete 3/6/9 badge breakpoints on positive-weight attributes first
       let bought = true;
       while (bought && available > 0) {
         bought = false;
         let bestKey: (typeof ATTR_KEYS)[number] | null = null;
+        let bestTarget = 0;
         let bestCost = 0;
         let bestScore = -Infinity;
 
@@ -969,31 +1011,30 @@ export class RoomManager {
           const w = weights[k];
           if (w <= 0) continue;
           const nextTh = cur < 3 ? 3 : cur < 6 ? 6 : 9;
-          const cost = nextTh - cur;
-          if (cost > available) continue;
           if (isOpeningRound && nextTh >= 9) continue;
+          if (!canRaiseTo(k, nextTh)) continue;
+          const cost = getAttrCostDelta(cur, nextTh);
 
-          let score = w * 14 - cost * 1.5 + Math.random() * 3;
-          if (nextTh === 9 && !isOpeningRound && w >= 4) score += 22;
+          let score = w * 14 - cost * 1.1 + Math.random() * 3;
+          if (nextTh === 9 && !isOpeningRound && w >= 4) score += 24;
           else if (nextTh === 6 && w >= 3) score += 12;
           else if (nextTh === 3 && w >= 2) score += 8;
 
           if (score > bestScore) {
             bestScore = score;
             bestKey = k;
+            bestTarget = nextTh;
             bestCost = cost;
           }
         }
 
         if (bestKey && bestCost > 0) {
-          attrs[bestKey] += bestCost;
+          attrs[bestKey] = bestTarget;
           available -= bestCost;
           bought = true;
         }
       }
 
-      // Pass 2 (late-game overflow): once all positive-weight stats hit 9, invest excess into
-      // high-value utility breakpoints (3/6/9) and then 9->10 caps so high-tier AI never floats idle wealth
       if (!isOpeningRound && available >= 3) {
         const utilityFallbackOrder: Array<(typeof ATTR_KEYS)[number]> = [
           'armor',
@@ -1014,46 +1055,47 @@ export class RoomManager {
             const cur = attrs[k];
             if (cur >= 9) continue;
             const nextTh = cur < 3 ? 3 : cur < 6 ? 6 : 9;
-            const cost = nextTh - cur;
-            if (cost > available) continue;
-            attrs[k] += cost;
+            if (!canRaiseTo(k, nextTh)) continue;
+            const cost = getAttrCostDelta(cur, nextTh);
+            attrs[k] = nextTh;
             available -= cost;
             boughtFallback = true;
             break;
           }
         }
       }
-      if (!isOpeningRound && available > 0) {
+      if (!isOpeningRound && available >= 3) {
         const capCandidates = [...ATTR_KEYS]
           .filter((k) => attrs[k] === 9)
           .sort((a, b) => weights[b] - weights[a]);
         for (const k of capCandidates) {
-          if (available <= 0) break;
+          const stepCost = getAttrLevelStepCost(10);
+          if (available < stepCost) break;
           attrs[k] = 10;
-          available--;
+          available -= stepCost;
         }
       }
-      // All-Star & HoF intentionally keep small odd scraps (1~2 pts) unspent toward next threshold/interest
       return attrs;
     }
 
-    // Pro: prioritizes reachable 3/6 thresholds, spends remaining on top weights on R1 or leaves small scraps later
+    // Pro: prioritizes reachable 3/6 thresholds under tiered cost & max-2 HoF cap
     while (available > 0) {
       let bestKey: (typeof ATTR_KEYS)[number] | null = null;
+      let bestCost = 0;
       let bestScore = -Infinity;
 
       for (const k of ATTR_KEYS) {
         const cur = attrs[k];
-        if (cur >= GAME_CONSTANTS.MAX_ATTR_LEVEL) continue;
+        const next = cur + 1;
+        if (!canRaiseTo(k, next)) continue;
+        const stepCost = getAttrLevelStepCost(next);
         const w = weights[k];
         let score = w * 10 + Math.random() * 6;
 
         const nextTh = cur < 3 ? 3 : cur < 6 ? 6 : cur < 9 ? 9 : null;
-        if (nextTh !== null && w >= 2) {
-          const needed = nextTh - cur;
-          if (needed > 0 && needed <= available) {
-            score += Math.max(0, (4 - needed) * 6);
-          }
+        if (nextTh !== null && w >= 2 && canRaiseTo(k, nextTh)) {
+          const needed = getAttrCostDelta(cur, nextTh);
+          score += Math.max(0, (10 - needed) * 2.5);
         }
 
         if (isOpeningRound && cur >= 6) {
@@ -1066,15 +1108,15 @@ export class RoomManager {
         if (score > bestScore) {
           bestScore = score;
           bestKey = k;
+          bestCost = stepCost;
         }
       }
-      if (!bestKey) break;
-      // On R2+, if remaining points can't reach any threshold and we already have >= 10 unspent, stop to keep scraps
+      if (!bestKey || bestCost <= 0) break;
       if (!isOpeningRound && available <= 2 && attrs[bestKey] % 3 === 0) {
         break;
       }
       attrs[bestKey]++;
-      available--;
+      available -= bestCost;
     }
 
     return attrs;
@@ -1090,7 +1132,9 @@ export class RoomManager {
         : bot.commanderHp;
 
     const isOpeningRound = room.round === 1;
-    const unspentNow = Math.max(0, bot.totalPointsEarned - sumAttributes(bot.attributes));
+    const unspentNow = Math.max(0, bot.totalPointsEarned - computeBuildPointCost(bot.attributes));
+    const unit = GAME_CONSTANTS.INTEREST_UNIT;
+    const maxBank = unit * GAME_CONSTANTS.INTEREST_MAX;
 
     const baseWeights: Record<(typeof ATTR_KEYS)[number], number> = { ...persona.weights };
     if (
@@ -1101,28 +1145,22 @@ export class RoomManager {
       baseWeights.armor = 4;
     }
 
-    // Decide how many unspent points to reserve for TFT-style interest based on AI difficulty.
-    // IMPORTANT: Never reserve on R1 (0-pt naked opening caused severe win-rate inversion);
-    // build a solid 12-pt R1 board first, then farm interest smoothly from R2+ when healthy.
+    // Short-cycle interest banking (unit=6, maxBank=18 -> +3/round):
     let reservePoints = 0;
     if (!isOpeningRound && diff === 'all_star') {
-      // All-Star saves 10~20 points for +1~+2 interest on R2~R5 when healthy
       if (hp >= 50 && room.round <= 5) {
-        if (room.round >= 3 && unspentNow >= 20) reservePoints = 20;
-        else if (unspentNow >= 10) reservePoints = 10;
+        if (room.round >= 3 && unspentNow >= unit * 2) reservePoints = unit * 2;
+        else if (unspentNow >= unit) reservePoints = unit;
       }
     } else if (!isOpeningRound && diff === 'hof') {
-      // Hall of Fame executes disciplined auto-battler economy after a strong R1 opening:
-      // - R2~R6 when healthy or in controlled loss streak: scale bank 10 -> 20 -> 30 (up to 40)
-      // - Late game (R7+) or low HP (<48): cash in bank (all-in!) to spike HoF 9-pt purple badges
-      const healthyOrControlledLoss = hp >= 52 || (bot.lossStreak >= 2 && hp >= 38);
+      const healthyOrControlledLoss = hp >= 50 || (bot.lossStreak >= 2 && hp >= 36);
       if (healthyOrControlledLoss && room.round <= 6) {
         const targetBank =
-          room.round === 2 ? 10 : room.round === 3 ? 20 : room.round <= 5 ? 30 : 20;
-        const maxAchievableBank = Math.floor(unspentNow / 10) * 10;
+          room.round === 2 ? unit : room.round === 3 ? unit * 2 : maxBank;
+        const maxAchievableBank = Math.floor(unspentNow / unit) * unit;
         reservePoints = Math.min(targetBank, maxAchievableBank);
-      } else if (hp >= 68 && room.round >= 7 && unspentNow >= 30) {
-        reservePoints = 20;
+      } else if (hp >= 65 && room.round >= 7 && unspentNow >= unit * 2) {
+        reservePoints = unit * 2;
       }
     }
 
@@ -1203,7 +1241,6 @@ export class RoomManager {
 
     // Strict integer validation against lockedAttributes and totalPointsEarned
     const sanitized: Attributes = DEFAULT_ATTRIBUTES();
-    let total = 0;
     for (const k of ATTR_KEYS) {
       const raw = (attributes as Record<string, unknown>)[k];
       if (typeof raw !== 'number' || !Number.isInteger(raw)) {
@@ -1218,10 +1255,18 @@ export class RoomManager {
         return;
       }
       sanitized[k] = raw;
-      total += raw;
     }
 
-    if (total > player.totalPointsEarned) {
+    if (countHofLines(sanitized) > GAME_CONSTANTS.MAX_HOF_LINES) {
+      this.broadcaster.sendError(
+        socketId,
+        `每辆坦克最多同时激活 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章路线（可用洗点券转型）`,
+      );
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+
+    if (computeBuildPointCost(sanitized) > player.totalPointsEarned) {
       this.broadcaster.sendError(socketId, '分配点数超出当前可用上限');
       this.sendRoomStateToPlayer(room, player);
       return;
@@ -1301,6 +1346,94 @@ export class RoomManager {
     }
   }
 
+  commitRespecDraft(
+    socketId: string,
+    attributes: Attributes,
+    strategy: BrainStrategy,
+    round?: number,
+    opId?: string,
+  ): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (round !== undefined && round !== room.round) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+    if (opId && player.processedRespecOpIds.has(opId)) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+    if (player.respecCoupons <= 0) {
+      this.broadcaster.sendError(socketId, '没有可用的洗点券');
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+
+    const sanitized: Attributes = DEFAULT_ATTRIBUTES();
+    for (const k of ATTR_KEYS) {
+      const raw = (attributes as Record<string, unknown>)[k];
+      if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > GAME_CONSTANTS.MAX_ATTR_LEVEL) {
+        this.broadcaster.sendError(socketId, '洗点草稿属性点数无效');
+        this.sendRoomStateToPlayer(room, player);
+        return;
+      }
+      sanitized[k] = raw;
+    }
+    if (countHofLines(sanitized) > GAME_CONSTANTS.MAX_HOF_LINES) {
+      this.broadcaster.sendError(
+        socketId,
+        `每辆坦克最多同时激活 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章路线`,
+      );
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+    if (computeBuildPointCost(sanitized) > player.totalPointsEarned) {
+      this.broadcaster.sendError(socketId, '洗点草稿分配点数超出可用上限');
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+    if (
+      !VALID_STRATEGY_VALUES.primaryGoal.has(strategy.primaryGoal) ||
+      !VALID_STRATEGY_VALUES.engageStance.has(strategy.engageStance) ||
+      !VALID_STRATEGY_VALUES.targetPriority.has(strategy.targetPriority) ||
+      !VALID_STRATEGY_VALUES.lowHpReaction.has(strategy.lowHpReaction) ||
+      !VALID_STRATEGY_VALUES.teamSynergy.has(strategy.teamSynergy)
+    ) {
+      this.broadcaster.sendError(socketId, '坦克大脑策略选项无效');
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+
+    const wasReady = player.ready;
+    player.respecCoupons--;
+    player.lockedAttributes = DEFAULT_ATTRIBUTES();
+    player.attributes = sanitized;
+    player.strategy = {
+      primaryGoal: strategy.primaryGoal,
+      engageStance: strategy.engageStance,
+      targetPriority: strategy.targetPriority,
+      lowHpReaction: strategy.lowHpReaction,
+      teamSynergy: strategy.teamSynergy,
+    };
+    player.ready = false;
+    player.buildVersion++;
+    player.lastAckOpId = opId;
+    if (opId) {
+      player.processedRespecOpIds.add(opId);
+    }
+
+    this.syncPrepReadyTimer(room);
+
+    // Silent secret respec: never leak coupon usage to opponents
+    if (wasReady) {
+      this.broadcastRoomState(room);
+    } else {
+      this.sendRoomStateToPlayer(room, player);
+    }
+  }
+
   setReady(socketId: string, ready: boolean, round?: number, buildVersion?: number): void {
     const ctx = this.getContext(socketId);
     if (!ctx) return;
@@ -1318,6 +1451,32 @@ export class RoomManager {
     player.ready = ready;
     this.syncPrepReadyTimer(room);
     this.broadcastRoomState(room);
+  }
+
+  setBattleDraftStrategy(socketId: string, strategy: BrainStrategy): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'battle' && room.phase !== 'round_end') return;
+    if (!player.aliveInMatch) return;
+    if (
+      !strategy ||
+      !VALID_STRATEGY_VALUES.primaryGoal.has(strategy.primaryGoal) ||
+      !VALID_STRATEGY_VALUES.engageStance.has(strategy.engageStance) ||
+      !VALID_STRATEGY_VALUES.targetPriority.has(strategy.targetPriority) ||
+      !VALID_STRATEGY_VALUES.lowHpReaction.has(strategy.lowHpReaction) ||
+      !VALID_STRATEGY_VALUES.teamSynergy.has(strategy.teamSynergy)
+    ) {
+      return;
+    }
+    player.draftStrategy = {
+      primaryGoal: strategy.primaryGoal,
+      engageStance: strategy.engageStance,
+      targetPriority: strategy.targetPriority,
+      lowHpReaction: strategy.lowHpReaction,
+      teamSynergy: strategy.teamSynergy,
+    };
+    this.sendRoomStateToPlayer(room, player);
   }
 
   private syncPrepReadyTimer(room: Room): void {
@@ -1367,7 +1526,7 @@ export class RoomManager {
     for (const p of room.players) {
       if (p.aliveInMatch) {
         p.lockedAttributes = { ...p.attributes };
-        const unspent = Math.max(0, p.totalPointsEarned - sumAttributes(p.attributes));
+        const unspent = Math.max(0, p.totalPointsEarned - computeBuildPointCost(p.attributes));
         p.lockedInterestPoints = computeInterestPoints(unspent);
       } else {
         p.lockedInterestPoints = 0;
@@ -1495,8 +1654,15 @@ export class RoomManager {
             // Alive players with Tactics 9 (prophet_bounty) receive secret 3s spawn predictions ONLY when non-empty
             const hasProphet = p.aliveInMatch && p.attributes.tactics >= 9;
             const hints = hasProphet ? room.sim.getProphetHints(p.id) : undefined;
-            if (hints && hints.length > 0) {
-              const snap = { ...baseSnap, prophetHints: hints };
+            const selfDeathRecap = p.aliveInMatch ? room.sim.getDeathRecapFor(p.id) : undefined;
+            const selfIntentHint = p.aliveInMatch ? room.sim.getIntentHintFor(p.id) : undefined;
+            if ((hints && hints.length > 0) || selfDeathRecap || selfIntentHint) {
+              const snap: BattleSnapshot = {
+                ...baseSnap,
+                ...(hints && hints.length > 0 ? { prophetHints: hints } : {}),
+                ...(selfDeathRecap ? { selfDeathRecap } : {}),
+                ...(selfIntentHint ? { selfIntentHint } : {}),
+              };
               this.broadcaster.sendBattleSnapshot(sid, snap);
             } else if (this.broadcaster.sendRaw) {
               if (serializedBaseMsg === null) {
@@ -1733,8 +1899,15 @@ export class RoomManager {
             awardPts;
 
           m.commanderHp = team.commanderHp;
-          if (eliminatedNow) m.aliveInMatch = false;
+          if (eliminatedNow) {
+            m.aliveInMatch = false;
+            if (m.eliminatedOrder === undefined) {
+              m.eliminatedRound = room.round;
+              m.eliminatedOrder = ++room.eliminationCounter;
+            }
+          }
           m.totalPointsEarned += memberGained;
+          const memberChestsEarned = room.config.respecChestForTeam ? teamChests : (st?.chests ?? 0);
           if (room.config.respecChestForTeam && teamChests > 0) {
             m.respecCoupons += teamChests;
           }
@@ -1747,6 +1920,7 @@ export class RoomManager {
             assists: st?.assists ?? 0,
             captures: st?.captures ?? 0,
             capturePoints: st?.capturePoints ?? 0,
+            chestsEarned: memberChestsEarned,
             damageDealt: st?.damageDealt ?? 0,
             roundScore: computeRoundScore(st?.kills ?? 0, st?.assists ?? 0, st?.capturePoints ?? 0),
             pointsInterest: interestPts,
@@ -1839,6 +2013,11 @@ export class RoomManager {
         const eliminatedNow = p.commanderHp <= 0 && p.aliveInMatch;
         if (eliminatedNow) {
           p.aliveInMatch = false;
+          if (p.eliminatedOrder === undefined) {
+            p.eliminatedRound = room.round;
+            // Higher rank number = eliminated earlier within this round; assign order later after loop or use rank tie-break
+            p.eliminatedOrder = room.round * 100 - rank;
+          }
         }
 
         const isWin = rank <= winCutoff;
@@ -1937,6 +2116,16 @@ export class RoomManager {
       if (dmgLeader) dmgLeader.highlights.unshift('伤害王');
     }
 
+    // Persist strictly-private per-player combat attribution & rolling 3-round public clues
+    for (const p of room.players) {
+      p.lastRoundAttribution = res.perPlayerAttributions[p.id];
+    }
+    const minClueRound = Math.max(1, room.round - 2);
+    room.recentPublicClues = [
+      ...room.recentPublicClues.filter((c) => c.round >= minClueRound && c.round !== room.round),
+      ...res.publicClues,
+    ];
+
     const winner = placements[0];
     room.lastRoundSummary = {
       round: room.round,
@@ -1982,6 +2171,23 @@ export class RoomManager {
       }
     }
 
+    if (matchOver && room.config.mode === 'ffa') {
+      const sortedFfa = [...room.players].sort((a, b) => {
+        const aChamp = room.champion?.id === a.id ? 1 : 0;
+        const bChamp = room.champion?.id === b.id ? 1 : 0;
+        if (aChamp !== bChamp) return bChamp - aChamp;
+        if (a.aliveInMatch !== b.aliveInMatch) return a.aliveInMatch ? -1 : 1;
+        if (a.commanderHp !== b.commanderHp) return b.commanderHp - a.commanderHp;
+        const aOrd = a.eliminatedOrder ?? 999999;
+        const bOrd = b.eliminatedOrder ?? 999999;
+        if (aOrd !== bOrd) return bOrd - aOrd;
+        return b.killsTotal - a.killsTotal || b.damageTotal - a.damageTotal;
+      });
+      sortedFfa.forEach((p, idx) => {
+        p.finalRank = idx + 1;
+      });
+    }
+
     room.phaseGeneration++;
     const gen = room.phaseGeneration;
     room.sim = null;
@@ -2019,9 +2225,74 @@ export class RoomManager {
 
   private checkAllHumansSkipSummary(room: Room): void {
     if (room.phase !== 'round_end') return;
-    const connectedHumans = room.players.filter((p) => !p.isBot && p.connected);
-    if (connectedHumans.length > 0 && connectedHumans.every((p) => p.skipSummaryReady)) {
+    const aliveConnectedHumans = room.players.filter(
+      (p) => !p.isBot && p.connected && p.aliveInMatch,
+    );
+    if (aliveConnectedHumans.length > 0) {
+      if (aliveConnectedHumans.every((p) => p.skipSummaryReady)) {
+        this.advanceFromRoundEnd(room);
+      }
+      return;
+    }
+    // No alive humans left: any connected spectator human clicking skip advances immediately
+    const anySpectatorSkipped = room.players.some(
+      (p) => !p.isBot && p.connected && p.skipSummaryReady,
+    );
+    if (anySpectatorSkipped) {
       this.advanceFromRoundEnd(room);
+    }
+  }
+
+  fastForwardBots(socketId: string): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room } = ctx;
+    if (room.phase === 'lobby' || room.phase === 'match_end') return;
+    const aliveHumans = room.players.filter((p) => !p.isBot && p.aliveInMatch && p.connected);
+    if (aliveHumans.length > 0) {
+      this.broadcaster.sendError(socketId, '仍有存活玩家在场，无法快进比赛');
+      return;
+    }
+
+    // Synchronously resolve remaining bot-only rounds up to match_end (safety cap 25 rounds)
+    if (room.phaseTimer) clearTimeout(room.phaseTimer);
+    this.clearEarlyAdvanceTimer(room);
+    if (room.simInterval) clearInterval(room.simInterval);
+    room.phaseTimer = null;
+    room.simInterval = null;
+
+    let guard = 0;
+    const tickRate = 30;
+    const dt = 1 / tickRate;
+    const getPhase = (): RoomPhase => room.phase;
+    while (getPhase() !== 'match_end' && guard < 25) {
+      guard++;
+      if (getPhase() === 'round_end') {
+        this.advanceFromRoundEnd(room);
+        if (getPhase() === 'match_end') break;
+      }
+      if (getPhase() === 'prep') {
+        this.enterBattlePhase(room);
+      }
+      if (getPhase() === 'battle' && room.sim) {
+        if (room.simInterval) {
+          clearInterval(room.simInterval);
+          room.simInterval = null;
+        }
+        let ticks = 0;
+        while (!room.sim.finished && ticks < tickRate * (GAME_CONSTANTS.MAX_BATTLE_SEC + 5)) {
+          room.sim.step(dt);
+          room.sim.flushVfx();
+          ticks++;
+        }
+        this.finishBattle(room);
+      }
+    }
+
+    if (getPhase() === 'round_end' && room.pendingMatchOver) {
+      this.advanceFromRoundEnd(room);
+    } else {
+      this.broadcastRoomState(room);
     }
   }
 
@@ -2071,6 +2342,8 @@ export class RoomManager {
         damageTotal: p.damageTotal,
         winStreak: p.winStreak,
         lossStreak: p.lossStreak,
+        eliminatedRound: p.eliminatedRound,
+        finalRank: p.finalRank,
         revealedBuild: shouldReveal ? this.buildRevealed(p) : undefined,
       };
     });
@@ -2083,7 +2356,7 @@ export class RoomManager {
       aliveInMatch: t.aliveInMatch,
     }));
 
-    const availablePoints = Math.max(0, viewer.totalPointsEarned - sumAttributes(viewer.attributes));
+    const availablePoints = Math.max(0, viewer.totalPointsEarned - computeBuildPointCost(viewer.attributes));
     const selfPrivate: PlayerPrivateState = {
       attributes: { ...viewer.attributes },
       lockedAttributes: { ...viewer.lockedAttributes },
@@ -2113,6 +2386,9 @@ export class RoomManager {
       teams,
       selfId: viewer.id,
       selfPrivate,
+      selfRoundAttribution: viewer.lastRoundAttribution,
+      publicClues: room.recentPublicClues,
+      pendingDraftStrategy: viewer.draftStrategy,
       currentMazeId: room.currentMazeId,
       lastRoundSummary: room.lastRoundSummary,
       champion: room.champion,

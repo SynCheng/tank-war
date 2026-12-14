@@ -7,14 +7,17 @@ import {
   type BadgeDef,
   BADGES,
   type BrainStrategy,
+  computeBuildPointCost,
   computeInterestPoints,
   computeTankStats,
+  countHofLines,
   DEFAULT_ATTRIBUTES,
   GAME_CONSTANTS,
   generate2KArchetype,
+  getAttrCostDelta,
+  getAttrLevelStepCost,
   type RoomStatePayload,
   STRATEGY_META,
-  sumAttributes,
 } from '@tank-war/shared';
 import {
   AlertTriangle,
@@ -33,9 +36,16 @@ import { sfx } from '../sfx';
 import type { ConnectionStatus } from '../socket';
 import { BadgeHoverPopover } from './BadgeHoverPopover';
 import { BadgePreviewCanvas } from './BadgePreviewCanvas';
+import {
+  AttrIcon,
+  BadgeIcon,
+  RespecTicketIcon,
+  StrategyIcon,
+} from './BlueprintIcons';
 import { BuildCard } from './BuildCard';
 import { GoldPointsMedallion } from './GoldPointsMedallion';
 import { RadarChart10 } from './RadarChart10';
+import { StageTimelineBar } from './StageTimelineBar';
 
 export interface OpponentWatchNote {
   targetId: string;
@@ -49,11 +59,14 @@ interface PrepViewProps {
   room: RoomStatePayload;
   connStatus: ConnectionStatus;
   errorSeq?: number;
-  watchNote?: OpponentWatchNote | null;
-  onClearWatchNote?: () => void;
+  modalBlocked?: boolean;
+  watchNotes?: OpponentWatchNote[];
+  onRemoveWatchNote?: (targetId: string) => void;
   onUpdateBuild: (attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) => boolean;
   onUseRespec: (round: number, opId: string) => boolean;
+  onCommitRespec: (attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) => boolean;
   onSetReady: (ready: boolean, round: number, buildVersion: number) => boolean;
+  onFastForwardBots?: () => void;
 }
 
 const PrepCountdown: React.FC<{
@@ -132,11 +145,14 @@ export const PrepView: React.FC<PrepViewProps> = ({
   room,
   connStatus,
   errorSeq = 0,
-  watchNote,
-  onClearWatchNote,
+  modalBlocked = false,
+  watchNotes = [],
+  onRemoveWatchNote,
   onUpdateBuild,
-  onUseRespec,
+  onUseRespec: _onUseRespec,
+  onCommitRespec,
   onSetReady,
+  onFastForwardBots,
 }) => {
   const selfPub = room.players.find((p) => p.id === room.selfId);
   const selfPriv = room.selfPrivate!;
@@ -156,17 +172,22 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const [touchBadge, setTouchBadge] = useState<BadgeDef | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{ key: AttrKey; level: number } | null>(null);
   const [showRespecModal, setShowRespecModal] = useState(false);
+  const [respecDraftMode, setRespecDraftMode] = useState(false);
   const [pendingRespecOpId, setPendingRespecOpId] = useState<string | null>(null);
   const [pendingBuildOpId, setPendingBuildOpId] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'build' | 'brain' | 'standings'>('build');
   const [mobileRadarOpen, setMobileRadarOpen] = useState(false);
-  const [undoStack, setUndoStack] = useState<Attributes[]>([]);
+  const [undoStack, setUndoStack] = useState<Array<{ attrs: Attributes; strategy: BrainStrategy }>>([]);
   const [justUnlockedIds, setJustUnlockedIds] = useState<Set<string>>(() => new Set());
   const [archetypeFlash, setArchetypeFlash] = useState(false);
 
-  const lockedFloor = useMemo(
+  const serverLockedFloor = useMemo(
     () => normalizeAttrs(selfPriv.lockedAttributes ?? selfPriv.attributes),
     [selfPriv.lockedAttributes, selfPriv.attributes],
+  );
+  const lockedFloor = useMemo(
+    () => (respecDraftMode ? DEFAULT_ATTRIBUTES() : serverLockedFloor),
+    [respecDraftMode, serverLockedFloor],
   );
 
   const prevRoundRef = useRef(room.round);
@@ -175,6 +196,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const prevConnStatusRef = useRef(connStatus);
   const pendingBuildOpIdRef = useRef<string | null>(null);
   const pendingRespecOpIdRef = useRef<string | null>(null);
+  const pendingReadyRef = useRef(false);
+  const preDraftSnapshotRef = useRef<{ attrs: Attributes; strategy: BrainStrategy } | null>(null);
   const opSeqRef = useRef(0);
   const prevArchetypeRef = useRef<string>(generate2KArchetype(selfPriv.attributes));
   const isConnected = connStatus === 'connected';
@@ -190,6 +213,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const clearPendingOps = () => {
     pendingBuildOpIdRef.current = null;
     pendingRespecOpIdRef.current = null;
+    pendingReadyRef.current = false;
     setPendingBuildOpId(null);
     setPendingRespecOpId(null);
   };
@@ -211,6 +235,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
       prevRoundRef.current = room.round;
       clearPendingOps();
       setShowRespecModal(false);
+      setRespecDraftMode(false);
+      preDraftSnapshotRef.current = null;
       setTouchBadge(null);
       setHoveredBadgeInfo(null);
       setUndoStack([]);
@@ -222,6 +248,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
     if (serverErrorOccurred || justReconnected) {
       clearPendingOps();
       setShowRespecModal(false);
+      setRespecDraftMode(false);
+      preDraftSnapshotRef.current = null;
       setAttrs(normalizeAttrs(selfPriv.attributes));
       setStrategy({ ...selfPriv.strategy });
       return;
@@ -232,10 +260,17 @@ export const PrepView: React.FC<PrepViewProps> = ({
       if (ackOp === activeRespecOp || respecUsed) {
         clearPendingOps();
         setShowRespecModal(false);
+        setRespecDraftMode(false);
+        preDraftSnapshotRef.current = null;
         setUndoStack([]);
         setAttrs(normalizeAttrs(selfPriv.attributes));
         setStrategy({ ...selfPriv.strategy });
       }
+      return;
+    }
+
+    // While user is editing a local respec draft, never overwrite local draft from background room:state updates
+    if (respecDraftMode) {
       return;
     }
 
@@ -247,6 +282,10 @@ export const PrepView: React.FC<PrepViewProps> = ({
         setPendingBuildOpId(null);
         setAttrs(normalizeAttrs(selfPriv.attributes));
         setStrategy({ ...selfPriv.strategy });
+        if (pendingReadyRef.current) {
+          pendingReadyRef.current = false;
+          onSetReady(true, room.round, selfPriv.buildVersion);
+        }
       }
       return;
     }
@@ -262,6 +301,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
     selfPriv.lastAckOpId,
     errorSeq,
     connStatus,
+    respecDraftMode,
+    onSetReady,
   ]);
 
   useEffect(() => {
@@ -272,11 +313,12 @@ export const PrepView: React.FC<PrepViewProps> = ({
   }, [isConnected]);
 
   const totalBudget = selfPub?.totalPointsEarned ?? GAME_CONSTANTS.OPENING_POINTS;
-  const spent = sumAttributes(attrs);
-  const lockedSpent = sumAttributes(lockedFloor);
+  const spent = computeBuildPointCost(attrs);
+  const lockedSpent = computeBuildPointCost(lockedFloor);
   const roundSpent = Math.max(0, spent - lockedSpent);
   const hasRoundEdits = spent > lockedSpent;
   const available = Math.max(0, totalBudget - spent);
+  const hofLineCount = countHofLines(attrs);
   const archetypeTitle = generate2KArchetype(attrs);
   const unlockedCount = useMemo(
     () => BADGES.filter((b) => attrs[b.attr] >= b.threshold).length,
@@ -303,6 +345,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
 
   // Keyboard shortcut: R to toggle ready (respecting inputs, modals, repeat & modifiers)
   useEffect(() => {
+    if (modalBlocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       if (showRespecModal || touchBadge) {
@@ -314,14 +357,19 @@ export const PrepView: React.FC<PrepViewProps> = ({
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key.toLowerCase() === 'r' && alive && isConnected && pendingRespecOpId === null && (isReady || pendingBuildOpId === null)) {
+      if (e.key.toLowerCase() === 'r' && alive && isConnected && pendingRespecOpId === null && !respecDraftMode) {
         e.preventDefault();
-        onSetReady(!isReady, room.round, selfPriv.buildVersion);
+        if (!isReady && pendingBuildOpIdRef.current !== null) {
+          pendingReadyRef.current = true;
+        } else {
+          pendingReadyRef.current = false;
+          onSetReady(!isReady, room.round, selfPriv.buildVersion);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [alive, isConnected, isReady, pendingRespecOpId, pendingBuildOpId, showRespecModal, touchBadge, room.round, selfPriv.buildVersion, onSetReady]);
+  }, [modalBlocked, alive, isConnected, isReady, pendingRespecOpId, respecDraftMode, showRespecModal, touchBadge, room.round, selfPriv.buildVersion, onSetReady]);
 
   const markNewlyUnlocked = (prevAttrs: Attributes, nextAttrs: Attributes) => {
     const newly = BADGES.filter(
@@ -337,21 +385,27 @@ export const PrepView: React.FC<PrepViewProps> = ({
           ? 'silver'
           : 'bronze';
       sfx.playBadgeUnlock(highest);
-    } else if (sumAttributes(nextAttrs) > sumAttributes(prevAttrs)) {
+    } else if (computeBuildPointCost(nextAttrs) > computeBuildPointCost(prevAttrs)) {
       sfx.playUiTick(true);
-    } else if (sumAttributes(nextAttrs) < sumAttributes(prevAttrs)) {
+    } else if (computeBuildPointCost(nextAttrs) < computeBuildPointCost(prevAttrs)) {
       sfx.playUiTick(false);
     }
   };
 
   const commitChange = (nextAttrs: Attributes, nextStrat: BrainStrategy, recordUndo = false) => {
     if (!canEdit) return;
+    pendingReadyRef.current = false;
+    if (recordUndo) {
+      setUndoStack((prev) => [...prev.slice(-11), { attrs: { ...attrs }, strategy: { ...strategy } }]);
+    }
+    if (respecDraftMode) {
+      setAttrs(nextAttrs);
+      setStrategy(nextStrat);
+      return;
+    }
     const opId = `b_${room.round}_${++opSeqRef.current}`;
     const sent = onUpdateBuild(nextAttrs, nextStrat, room.round, opId);
     if (!sent) return;
-    if (recordUndo) {
-      setUndoStack((prev) => [...prev.slice(-11), { ...attrs }]);
-    }
     pendingBuildOpIdRef.current = opId;
     setPendingBuildOpId(opId);
     setAttrs(nextAttrs);
@@ -374,13 +428,18 @@ export const PrepView: React.FC<PrepViewProps> = ({
     return `余 ${afterAvail} · 保持满息 +${nextInterest}`;
   };
 
+  const isHofBlockedFor = (key: AttrKey, targetVal: number): boolean =>
+    targetVal >= 9 && attrs[key] < 9 && hofLineCount >= GAME_CONSTANTS.MAX_HOF_LINES;
+
   const adjustAttr = (key: AttrKey, delta: number) => {
     if (!canEdit) return;
     const cur = attrs[key];
     const min = lockedFloor[key];
     const nextVal = cur + delta;
     if (nextVal < min || nextVal > GAME_CONSTANTS.MAX_ATTR_LEVEL) return;
-    if (delta > 0 && delta > available) return;
+    if (isHofBlockedFor(key, nextVal)) return;
+    const cost = getAttrCostDelta(cur, nextVal);
+    if (cost > available) return;
     const nextAttrs = { ...attrs, [key]: nextVal };
     markNewlyUnlocked(attrs, nextAttrs);
     commitChange(nextAttrs, strategy, true);
@@ -391,9 +450,10 @@ export const PrepView: React.FC<PrepViewProps> = ({
     const cur = attrs[key];
     const min = lockedFloor[key];
     const clamped = Math.max(min, Math.min(GAME_CONSTANTS.MAX_ATTR_LEVEL, targetVal));
-    const delta = clamped - cur;
-    if (delta === 0) return;
-    if (delta > available) return;
+    if (clamped === cur) return;
+    if (isHofBlockedFor(key, clamped)) return;
+    const cost = getAttrCostDelta(cur, clamped);
+    if (cost > available) return;
     const nextAttrs = { ...attrs, [key]: clamped };
     markNewlyUnlocked(attrs, nextAttrs);
     commitChange(nextAttrs, strategy, true);
@@ -404,11 +464,11 @@ export const PrepView: React.FC<PrepViewProps> = ({
     const prev = undoStack[undoStack.length - 1];
     // Validate against lockedFloor
     for (const k of ATTR_KEYS) {
-      if (prev[k] < lockedFloor[k]) return;
+      if (prev.attrs[k] < lockedFloor[k]) return;
     }
     setUndoStack((s) => s.slice(0, -1));
     sfx.playUiTick(false);
-    commitChange(prev, strategy, false);
+    commitChange(prev.attrs, prev.strategy, false);
   };
 
   const handleRevertRoundPoints = () => {
@@ -421,13 +481,44 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const setStratField = <K extends keyof BrainStrategy>(field: K, val: BrainStrategy[K]) => {
     if (!canEdit) return;
     sfx.playUiTick(true);
-    commitChange(attrs, { ...strategy, [field]: val }, false);
+    commitChange(attrs, { ...strategy, [field]: val }, true);
+  };
+
+  const startRespecDraft = () => {
+    if (!canEdit || selfPriv.respecCoupons <= 0) return;
+    preDraftSnapshotRef.current = { attrs: { ...attrs }, strategy: { ...strategy } };
+    setUndoStack([]);
+    setRespecDraftMode(true);
+    setAttrs(DEFAULT_ATTRIBUTES());
+    setShowRespecModal(false);
+    sfx.playUiTick(false);
+  };
+
+  const cancelRespecDraft = () => {
+    if (preDraftSnapshotRef.current) {
+      setAttrs(preDraftSnapshotRef.current.attrs);
+      setStrategy(preDraftSnapshotRef.current.strategy);
+    }
+    preDraftSnapshotRef.current = null;
+    setUndoStack([]);
+    setRespecDraftMode(false);
+    sfx.playUiTick(false);
+  };
+
+  const confirmRespecDraft = () => {
+    if (!canEdit || !respecDraftMode) return;
+    const opId = `r_${room.round}_${++opSeqRef.current}`;
+    const sent = onCommitRespec(attrs, strategy, room.round, opId);
+    if (!sent) return;
+    pendingRespecOpIdRef.current = opId;
+    setPendingRespecOpId(opId);
+    sfx.playUiTick(true);
   };
 
   const activeHumans = room.players.filter((p) => !p.isBot && p.aliveInMatch && p.connected);
   const readyHumans = activeHumans.filter((p) => p.ready).length;
   const readyDisabled =
-    !isConnected || pendingRespecOpId !== null || (!isReady && pendingBuildOpId !== null);
+    !isConnected || pendingRespecOpId !== null || respecDraftMode || (!isReady && pendingBuildOpId !== null);
 
   // Eliminated players' revealed builds for Spectator Prep View
   const revealedPlayers = useMemo(
@@ -533,7 +624,19 @@ export const PrepView: React.FC<PrepViewProps> = ({
               <Eye size={13} /> 已淘汰 · 可提前查看已亮牌流派
             </span>
           </div>
-          <PrepCountdown phaseEndsAt={room.phaseEndsAt} alive={false} isReady={true} available={0} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {activeHumans.length === 0 && onFastForwardBots && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={onFastForwardBots}
+                title="场上已无存活真人，立即快进至终局结果"
+              >
+                快进至终局结果
+              </button>
+            )}
+            <PrepCountdown phaseEndsAt={room.phaseEndsAt} alive={false} isReady={true} available={0} />
+          </div>
         </div>
 
         <div className="prep-grid">
@@ -606,14 +709,14 @@ export const PrepView: React.FC<PrepViewProps> = ({
             </button>
           )}
 
-          {selfPriv.respecCoupons > 0 && (
+          {selfPriv.respecCoupons > 0 && !respecDraftMode && (
             <button
               className="btn btn-purple btn-sm"
               disabled={!canEdit}
               onClick={() => setShowRespecModal(true)}
-              title="消耗 1 张洗点券，返还所有已分配属性点数重新构筑（对对手完全保密）"
+              title="进入本地洗点草稿，重配确认生效后才消耗 1 张洗点券（对对手完全保密）"
             >
-              <RotateCcw size={13} />{' '}
+              <RespecTicketIcon size={14} color="#ffffff" />{' '}
               {pendingRespecOpId ? '洗点中...' : `洗点券 ×${selfPriv.respecCoupons}`}
             </button>
           )}
@@ -643,20 +746,86 @@ export const PrepView: React.FC<PrepViewProps> = ({
         </div>
       </div>
 
-      {/* Observation Reminder from Previous Round */}
-      {watchNote && (
-        <div className="prep-obs-strip" role="note">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span className="color-dot" style={{ background: watchNote.targetColor, width: 10, height: 10 }} />
-            <strong>R{watchNote.round} 留意对象 · {watchNote.targetName}</strong>
-            <span style={{ color: 'var(--text-secondary)' }}>{watchNote.summaryText}</span>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>（上轮公开观察，对手本轮可能转型）</span>
+      {/* Continuous Match Stage & Event Timeline */}
+      <StageTimelineBar
+        round={room.round}
+        phase="prep"
+        mode={room.config.mode}
+        aliveUnits={room.players.filter((p) => p.aliveInMatch).length}
+      />
+
+      {/* Local Respec Draft Banner (atomic commit — zero accidental empty-tank round) */}
+      {respecDraftMode && (
+        <div className="respec-draft-banner" role="status">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <RotateCcw size={15} color="#6d28d9" />
+            <strong>洗点草稿模式</strong>
+            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              已解锁全部 <strong className="mono-num">{totalBudget}</strong> 点自由重配（当前剩余{' '}
+              <strong className="mono-num">{available}</strong> 点）· 点击「确认生效」才会扣 1 张洗点券；超时未确认将保留原构筑。
+            </span>
           </div>
-          {onClearWatchNote && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onClearWatchNote}>
-              清除标记
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={cancelRespecDraft}
+            >
+              放弃草稿（还原）
             </button>
-          )}
+            <button
+              type="button"
+              className="btn btn-purple btn-sm"
+              disabled={!canEdit}
+              onClick={confirmRespecDraft}
+            >
+              <CheckCircle2 size={14} /> 确认洗点生效（扣 1 券）
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Rival Observation Reminders (up to 2 rivals + rolling 3-round public battlefield clues) */}
+      {watchNotes.length > 0 && (
+        <div className="prep-obs-stack" role="note">
+          {watchNotes.map((wn) => {
+            const matchingPlayerIds =
+              wn.targetId.startsWith('team_')
+                ? room.players
+                    .filter((p) => `team_${p.teamId}` === wn.targetId)
+                    .map((p) => p.id)
+                : [wn.targetId];
+            const clues = Array.from(
+              new Set(
+                (room.publicClues ?? [])
+                  .filter((c) => matchingPlayerIds.includes(c.targetId))
+                  .map((c) => `R${c.round}·${c.tag}`),
+              ),
+            ).slice(-5);
+            return (
+              <div key={wn.targetId} className="prep-obs-strip">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="color-dot" style={{ background: wn.targetColor, width: 10, height: 10 }} />
+                  <strong>留意对象 · {wn.targetName}</strong>
+                  <span style={{ color: 'var(--text-secondary)' }}>{wn.summaryText}</span>
+                  {clues.map((cl) => (
+                    <span key={cl} className="clue-chip">
+                      {cl}
+                    </span>
+                  ))}
+                </div>
+                {onRemoveWatchNote && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => onRemoveWatchNote(wn.targetId)}
+                  >
+                    移除
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -698,8 +867,16 @@ export const PrepView: React.FC<PrepViewProps> = ({
           className={`panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}
           style={{ gap: 10, padding: 14 }}
         >
-          <div className="panel-title">
-            <Award size={17} color="#d9440d" /> 属性 &amp; 徽章
+          <div className="panel-title" style={{ justifyContent: 'space-between', width: '100%' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Award size={17} color="#d9440d" /> 属性 &amp; 徽章
+            </span>
+            <span className="mono-num" style={{ fontSize: 11, fontWeight: 800, color: 'var(--text-muted)' }}>
+              铜1 · 银2 · 紫3点/级 ｜ 名人堂紫章{' '}
+              <strong style={{ color: hofLineCount >= GAME_CONSTANTS.MAX_HOF_LINES ? '#6d28d9' : 'var(--text-main)' }}>
+                {hofLineCount}/{GAME_CONSTANTS.MAX_HOF_LINES}
+              </strong>
+            </span>
           </div>
 
           <div className="attr-grid-10">
@@ -711,14 +888,24 @@ export const PrepView: React.FC<PrepViewProps> = ({
               const isPreviewRow = previewTarget?.key === key;
               const previewLevel = isPreviewRow ? previewTarget.level : null;
               const previewAttrs =
-                previewLevel !== null && previewLevel > val && previewLevel - val <= available
+                previewLevel !== null &&
+                previewLevel > val &&
+                !isHofBlockedFor(key, previewLevel) &&
+                getAttrCostDelta(val, previewLevel) <= available
                   ? { ...attrs, [key]: previewLevel }
                   : null;
+              const nextStepCost =
+                val < GAME_CONSTANTS.MAX_ATTR_LEVEL ? getAttrLevelStepCost(val + 1) : 0;
+              const nextStepBlocked =
+                val >= GAME_CONSTANTS.MAX_ATTR_LEVEL ||
+                isHofBlockedFor(key, val + 1) ||
+                nextStepCost > available;
 
               return (
                 <div key={key} className="attr-row attr-row-compact">
                   <div className="attr-row-top">
                     <div className="attr-row-title-wrap">
+                      <AttrIcon attr={key} size={15} color={meta.color} />
                       <span style={{ fontWeight: 900, fontSize: 13.5, color: meta.color, flexShrink: 0 }}>
                         {meta.name}
                       </span>
@@ -752,8 +939,15 @@ export const PrepView: React.FC<PrepViewProps> = ({
                       <button
                         type="button"
                         className="step-btn"
-                        disabled={!canEdit || val >= GAME_CONSTANTS.MAX_ATTR_LEVEL || available <= 0}
+                        disabled={!canEdit || nextStepBlocked}
                         onClick={() => adjustAttr(key, 1)}
+                        title={
+                          isHofBlockedFor(key, val + 1)
+                            ? `已达 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章上限，可用洗点券换线`
+                            : val < GAME_CONSTANTS.MAX_ATTR_LEVEL
+                              ? `升至 ${val + 1} 级需 ${nextStepCost} 点`
+                              : '已满级'
+                        }
                         aria-label={`增加${meta.name}`}
                       >
                         +
@@ -777,7 +971,10 @@ export const PrepView: React.FC<PrepViewProps> = ({
                             : segLevel === 9
                               ? 'threshold-9'
                               : '';
-                      const affordableJump = segLevel <= val || segLevel - val <= available;
+                      const stepJumpCost = getAttrCostDelta(val, segLevel);
+                      const hofBlocked = isHofBlockedFor(key, segLevel);
+                      const affordableJump =
+                        !hofBlocked && (segLevel <= val || stepJumpCost <= available);
                       return (
                         <button
                           key={segLevel}
@@ -802,13 +999,15 @@ export const PrepView: React.FC<PrepViewProps> = ({
                             boxShadow: filled && !isLocked ? `inset 0 0 0 1px rgba(255,255,255,0.4)` : undefined,
                           }}
                           title={
-                            segLevel < floor
-                              ? `已锁定至少 ${floor} 点`
-                              : segLevel > val && !affordableJump
-                                ? `需要 ${segLevel - val} 点（当前余 ${available} 点）`
-                                : segLevel > val
-                                  ? `花费 ${segLevel - val} 点升至 ${meta.name} ${segLevel}（${formatSpendImpactHint(segLevel - val)}）`
-                                  : `调整 ${meta.name} 至 ${segLevel} 点`
+                            hofBlocked
+                              ? `已达 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章上限（可使用洗点券转型）`
+                              : segLevel < floor
+                                ? `已锁定至少 ${floor} 点`
+                                : segLevel > val && !affordableJump
+                                  ? `需 ${stepJumpCost} 点（当前余 ${available} 点）`
+                                  : segLevel > val
+                                    ? `花费 ${stepJumpCost} 点升至 ${meta.name} ${segLevel}（${formatSpendImpactHint(stepJumpCost)}）`
+                                    : `调整 ${meta.name} 至 ${segLevel} 级`
                           }
                           aria-label={`${meta.name} ${segLevel} 点`}
                         />
@@ -820,8 +1019,9 @@ export const PrepView: React.FC<PrepViewProps> = ({
                   <div className="badge-row">
                     {attrBadges.map((b) => {
                       const unlocked = val >= b.threshold;
-                      const need = Math.max(0, b.threshold - val);
-                      const canJump = canEdit && !unlocked && need <= available;
+                      const need = unlocked ? 0 : getAttrCostDelta(val, b.threshold);
+                      const hofBlocked = !unlocked && isHofBlockedFor(key, b.threshold);
+                      const canJump = canEdit && !unlocked && !hofBlocked && need <= available;
                       const justPop = justUnlockedIds.has(b.id);
                       return (
                         <button
@@ -860,9 +1060,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
                             }
                           }}
                         >
-                          <span className="badge-tier-tag">
-                            {b.threshold}·{b.tier === 'hof' ? '紫' : b.tier === 'silver' ? '银' : '铜'}
-                          </span>
+                          <BadgeIcon badgeId={b.id} tier={b.tier} unlocked={unlocked} size={17} />
                           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
                             {b.name}
                           </span>
@@ -871,11 +1069,11 @@ export const PrepView: React.FC<PrepViewProps> = ({
                               className="mono-num"
                               style={{
                                 fontSize: 9.5,
-                                color: canJump ? 'var(--bp-orange)' : 'var(--text-muted)',
+                                color: hofBlocked ? '#71717a' : canJump ? 'var(--bp-orange)' : 'var(--text-muted)',
                                 flexShrink: 0,
                               }}
                             >
-                              {canJump ? `+${need}` : `差${need}`}
+                              {hofBlocked ? '满2紫' : canJump ? `${need}点` : `需${need}`}
                             </span>
                           )}
                         </button>
@@ -888,11 +1086,19 @@ export const PrepView: React.FC<PrepViewProps> = ({
           </div>
         </div>
 
-        {/* Right: 10-Axis Radar Chart (Pinned Top on Desktop, Collapsible on Mobile) + Strategy + Match Standings */}
+        {/* Right: Economy Medallion + Radar + Strategy (+ 3rd col Standings on >=1680px) */}
         <div
           className={`prep-right-col ${mobileTab === 'build' ? 'prep-right-build-mobile' : ''}`}
-          style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
         >
+          <GoldPointsMedallion
+            availablePoints={available}
+            winStreak={selfPriv.winStreak}
+            lossStreak={selfPriv.lossStreak}
+            mode="prep"
+            inline
+          />
+
           <div className={`panel-card radar-panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}>
             <button
               type="button"
@@ -909,7 +1115,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
                 previewAttributes={
                   previewTarget &&
                   previewTarget.level > attrs[previewTarget.key] &&
-                  previewTarget.level - attrs[previewTarget.key] <= available
+                  !isHofBlockedFor(previewTarget.key, previewTarget.level) &&
+                  getAttrCostDelta(attrs[previewTarget.key], previewTarget.level) <= available
                     ? { ...attrs, [previewTarget.key]: previewTarget.level }
                     : null
                 }
@@ -942,7 +1149,10 @@ export const PrepView: React.FC<PrepViewProps> = ({
               return (
                 <div key={field} className="strategy-group">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 13, fontWeight: 800 }}>{meta.label}</span>
+                    <span style={{ fontSize: 13, fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <StrategyIcon field={field} size={13} color="#6d28d9" />
+                      {meta.label}
+                    </span>
                     <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                       {field === 'primaryGoal' && activeVal === 'treasure' && room.round === 1
                         ? 'R1 无宝箱，优先转向黄金点'
@@ -970,7 +1180,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
             })}
           </div>
 
-          <div className={mobileTab !== 'standings' ? 'prep-col-hidden-mobile' : ''}>
+          <div className={`prep-standings-col ${mobileTab !== 'standings' ? 'prep-col-hidden-mobile' : ''}`}>
             {standingsPanel}
           </div>
         </div>
@@ -1040,8 +1250,12 @@ export const PrepView: React.FC<PrepViewProps> = ({
           anchorEl={hoveredBadgeInfo.el}
           anchorRect={hoveredBadgeInfo.rect}
           costHint={(() => {
-            const need = hoveredBadgeInfo.badge.threshold - attrs[hoveredBadgeInfo.badge.attr];
-            if (need <= 0) return '已解锁生效';
+            const b = hoveredBadgeInfo.badge;
+            if (attrs[b.attr] >= b.threshold) return '已解锁生效';
+            if (isHofBlockedFor(b.attr, b.threshold)) {
+              return `已达 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章上限，可用洗点券换线`;
+            }
+            const need = getAttrCostDelta(attrs[b.attr], b.threshold);
             if (need <= available) {
               return `点击花 ${need} 点解锁 · ${formatSpendImpactHint(need)}`;
             }
@@ -1174,7 +1388,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
             )}
 
             <p style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-              此操作对所有对手<strong>完全静默保密</strong>且不可撤销。洗点后可自由重配所有 10 维属性，请注意留足重配时间。
+              点击下方将先进入<strong>本地洗点草稿模式</strong>（不立刻扣券）：重配完成后点击「确认洗点生效」才会一次性消耗 1 张洗点券；若中途取消或倒计时结束，将自动保留原构筑且不扣券。
             </p>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 2, flexWrap: 'wrap' }}>
@@ -1198,30 +1412,15 @@ export const PrepView: React.FC<PrepViewProps> = ({
                 type="button"
                 className="btn btn-purple btn-sm"
                 disabled={!canEdit}
-                onClick={() => {
-                  if (!canEdit) return;
-                  const opId = `r_${room.round}_${++opSeqRef.current}`;
-                  const sent = onUseRespec(room.round, opId);
-                  if (!sent) return;
-                  pendingRespecOpIdRef.current = opId;
-                  setPendingRespecOpId(opId);
-                  setShowRespecModal(false);
-                  sfx.playUiTick(false);
-                }}
+                onClick={startRespecDraft}
               >
-                <RotateCcw size={14} /> 确认消耗 1 券洗点
+                <RotateCcw size={14} /> 进入洗点草稿（确认后扣 1 券）
               </button>
             </div>
           </div>
         </div>
       )}
-      {/* Persistent Bottom-Right Golden Points & Interest Medallion */}
-      <GoldPointsMedallion
-        availablePoints={available}
-        winStreak={selfPriv.winStreak}
-        lossStreak={selfPriv.lossStreak}
-        mode="prep"
-      />
+      {/* GoldPointsMedallion is now docked inline in the right column to eliminate desktop occlusion */}
     </div>
   );
 };

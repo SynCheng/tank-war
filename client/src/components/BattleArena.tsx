@@ -11,6 +11,7 @@ import { sfx } from '../sfx';
 
 export interface BattlePerfStats {
   fps: number;
+  renderMs?: number;
   wsAvgMs: number;
   wsMaxMs: number;
   bufferFrames: number;
@@ -168,6 +169,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
   } | null>(null);
   const stallMsRef = useRef<number>(0);
   const resyncCountRef = useRef<number>(0);
+  const hpTrailRef = useRef<Map<string, number>>(new Map());
+  const hitstopUntilRef = useRef<number>(0);
 
   const clearTransientVfx = () => {
     particlesRef.current.length = 0;
@@ -176,6 +179,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     bulletTrailsRef.current.clear();
     wallBreachesRef.current.length = 0;
     seenDestroyedWallsRef.current.clear();
+    hpTrailRef.current.clear();
+    hitstopUntilRef.current = 0;
     poisonWarnPlayedRef.current = false;
     shakeRef.current = { mag: 0, time: 0, maxTime: 0.1 };
   };
@@ -264,14 +269,16 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     });
   }, []);
 
-  const triggerShake = (mag: number, duration: number) => {
+  const triggerShake = (mag: number, duration: number, forceOverride = false) => {
     if (reducedMotionRef.current) return;
-    if (mag >= 2.5) {
+    if (mag >= 2.5 && !forceOverride) {
       const now = performance.now();
       if (now - lastHeavyShakeAtRef.current < 320) return;
       lastHeavyShakeAtRef.current = now;
+    } else if (forceOverride && mag >= 2.5) {
+      lastHeavyShakeAtRef.current = performance.now();
     }
-    if (mag >= shakeRef.current.mag || shakeRef.current.time <= 0) {
+    if (forceOverride || mag >= shakeRef.current.mag || shakeRef.current.time <= 0) {
       shakeRef.current = { mag, time: duration, maxTime: duration };
     }
   };
@@ -316,6 +323,23 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
             color: ev.color || '#f59e0b',
             life: 0.18,
             maxLife: 0.18,
+          });
+        }
+        break;
+      }
+      case 'hit': {
+        for (let i = 0; i < 4; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = 35 + Math.random() * 55;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.2,
+            color: '#F8FAFC',
+            life: 0.16,
+            maxLife: 0.16,
           });
         }
         break;
@@ -585,7 +609,20 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         break;
       }
       case 'kill': {
-        triggerShake(3.8, 0.18);
+        triggerShake(isPriority ? 4.4 : 3.6, 0.2, true);
+        if (isPriority && !reducedMotionRef.current) {
+          hitstopUntilRef.current = Math.max(hitstopUntilRef.current, performance.now() + 55);
+        }
+        if (ev.subKind === 'self_kill') {
+          floats.push({
+            x: ev.x,
+            y: ev.y - 26,
+            text: '反弹乌龙!',
+            color: '#DC2626',
+            life: 1.25,
+            maxLife: 1.25,
+          });
+        }
         rings.push({
           x: ev.x,
           y: ev.y,
@@ -1178,22 +1215,31 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         for (const tr of snap.turrets) {
           ctx.save();
           ctx.translate(tr.x, tr.y);
-          // Octagonal sentry base
+          // Distinct 3-leg tripod sentry silhouette
+          ctx.strokeStyle = '#18181B';
+          ctx.lineWidth = 2.4;
+          for (let leg = 0; leg < 3; leg++) {
+            const la = -Math.PI / 2 + (leg * Math.PI * 2) / 3;
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(Math.cos(la) * 13, Math.sin(la) * 13);
+            ctx.stroke();
+          }
           ctx.fillStyle = '#27272A';
           ctx.strokeStyle = tr.color;
           ctx.lineWidth = 2;
           ctx.beginPath();
-          ctx.arc(0, 0, 10, 0, Math.PI * 2);
+          ctx.arc(0, 0, 8.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
 
           // Rotating mini barrel
           ctx.rotate(tr.turretAngle);
           ctx.fillStyle = tr.color;
-          ctx.fillRect(2, -2.2, 12, 4.4);
+          ctx.fillRect(2, -2.2, 13, 4.4);
           ctx.fillStyle = '#F8FAFC';
           ctx.beginPath();
-          ctx.arc(0, 0, 4.2, 0, Math.PI * 2);
+          ctx.arc(0, 0, 3.8, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
 
@@ -1301,6 +1347,15 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         ctx.fillRect(br.x2 - 4, br.y2 - 4, 8, 8);
         ctx.restore();
       }
+      // Map sub-tick bounce events from nextSnap for exact wall-kiss piecewise interpolation
+      const bounceEventByBullet = new Map<number, { x: number; y: number; subT: number }>();
+      if (nextSnap.bulletEvents && nextSnap.bulletEvents.length > 0) {
+        for (const be of nextSnap.bulletEvents) {
+          if (be.kind === 'bounce' && !bounceEventByBullet.has(be.bulletId)) {
+            bounceEventByBullet.set(be.bulletId, { x: be.x, y: be.y, subT: be.subT });
+          }
+        }
+      }
       prevBulletMap.clear();
       for (let i = 0; i < prevSnap.bullets.length; i++) {
         const pb = prevSnap.bullets[i];
@@ -1310,9 +1365,24 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       for (const b of nextSnap.bullets) {
         activeBulletIds.add(b.id);
         const pb = prevBulletMap.get(b.id);
-        const canInterp = pb && Math.hypot(b.x - pb.x, b.y - pb.y) < 65;
-        const bx = canInterp ? lerp(pb.x, b.x, interpAlpha) : b.x;
-        const by = canInterp ? lerp(pb.y, b.y, interpAlpha) : b.y;
+        const bounceEv = bounceEventByBullet.get(b.id);
+        let bx = b.x;
+        let by = b.y;
+        if (pb && bounceEv) {
+          const split = Math.max(0.05, Math.min(0.95, bounceEv.subT));
+          if (interpAlpha <= split) {
+            const u = interpAlpha / split;
+            bx = lerp(pb.x, bounceEv.x, u);
+            by = lerp(pb.y, bounceEv.y, u);
+          } else {
+            const u = (interpAlpha - split) / (1 - split);
+            bx = lerp(bounceEv.x, b.x, u);
+            by = lerp(bounceEv.y, b.y, u);
+          }
+        } else if (pb && Math.hypot(b.x - pb.x, b.y - pb.y) < 65) {
+          bx = lerp(pb.x, b.x, interpAlpha);
+          by = lerp(pb.y, b.y, interpAlpha);
+        }
 
         // Update short bullet trail history
         let trail = bulletTrailsRef.current.get(b.id);
@@ -1326,12 +1396,13 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           if (trail.length > 7) trail.shift();
         }
 
+        const showMagneticGlow = Boolean(b.actuallyCurved);
         ctx.save();
         // Render tapered trail
         if (trail.length >= 2) {
           const trailColor = b.isSniperBeam
             ? '#F59E0B'
-            : b.isHoming
+            : showMagneticGlow
               ? '#A855F7'
               : b.isWallBreaker
                 ? '#F97316'
@@ -1344,9 +1415,9 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
             const p1 = trail[ti];
             if (Math.hypot(p1.x - p0.x, p1.y - p0.y) > 75) continue;
             const frac = ti / trail.length;
-            ctx.globalAlpha = frac * (b.isSniperBeam ? 0.85 : b.bounces > 0 || b.isHoming ? 0.52 : 0.26);
+            ctx.globalAlpha = frac * (b.isSniperBeam ? 0.88 : b.bounces > 0 || showMagneticGlow ? 0.56 : 0.26);
             ctx.strokeStyle = trailColor;
-            ctx.lineWidth = Math.max(1.2, b.radius * (b.isSniperBeam ? 1.5 : 1.15) * frac);
+            ctx.lineWidth = Math.max(1.2, b.radius * (b.isSniperBeam ? 1.55 : 1.15) * frac);
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
             ctx.lineTo(p1.x, p1.y);
@@ -1355,12 +1426,12 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           ctx.globalAlpha = 1;
         }
 
-        // Ricochet / Wall-breaker / Homing / Sniper soft aura
-        if (b.bounces > 0 || b.isWallBreaker || b.isHoming || b.isSniperBeam) {
+        // Ricochet / Wall-breaker / Actually-curved Magnetic / Sniper soft aura
+        if (b.bounces > 0 || b.isWallBreaker || showMagneticGlow || b.isSniperBeam) {
           ctx.fillStyle = b.isSniperBeam
             ? 'rgba(250, 204, 21, 0.38)'
-            : b.isHoming
-              ? 'rgba(168, 85, 247, 0.26)'
+            : showMagneticGlow
+              ? 'rgba(168, 85, 247, 0.30)'
               : b.isWallBreaker
                 ? 'rgba(249, 115, 22, 0.28)'
                 : `${b.color}38`;
@@ -1383,30 +1454,81 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           ctx.closePath();
           ctx.fill();
           ctx.stroke();
+        } else if (b.isWallBreaker) {
+          // Heavy blunt square-bevel siege warhead silhouette
+          const r = b.radius + 0.6;
+          ctx.fillStyle = '#F97316';
+          ctx.strokeStyle = '#18181B';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.roundRect(bx - r, by - r, r * 2, r * 2, 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#FEF08A';
+          ctx.fillRect(bx - 1.8, by - 1.8, 3.6, 3.6);
         } else {
           ctx.fillStyle = b.isSniperBeam
             ? '#FEF08A'
-            : b.isWallBreaker
-              ? '#F97316'
-              : b.isExplosive
-                ? '#DC2626'
-                : '#1E293B';
+            : b.isExplosive
+              ? '#DC2626'
+              : '#1E293B';
           ctx.beginPath();
           ctx.arc(bx, by, b.radius, 0, Math.PI * 2);
           ctx.fill();
 
-          if (b.isWallBreaker || b.bounces > 0 || b.isHoming || b.isSniperBeam) {
+          if (b.bounces > 0 || showMagneticGlow || b.isSniperBeam) {
             ctx.strokeStyle = b.isSniperBeam
               ? '#D97706'
-              : b.isWallBreaker
-                ? '#FDE047'
-                : b.isHoming
-                  ? '#C084FC'
-                  : b.color;
+              : showMagneticGlow
+                ? '#C084FC'
+                : b.color;
             ctx.lineWidth = 1.8;
             ctx.stroke();
           }
         }
+        ctx.restore();
+      }
+
+      // 6b. Highlighted Decisive / Ricochet Kill Trajectory Replay Polyline
+      if (snap.finalKillTrace && snap.finalKillTrace.points.length >= 2) {
+        const kt = snap.finalKillTrace;
+        ctx.save();
+        ctx.strokeStyle = kt.color;
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([6, 4]);
+        ctx.globalAlpha = 0.86;
+        ctx.beginPath();
+        ctx.moveTo(kt.points[0].x, kt.points[0].y);
+        for (let i = 1; i < kt.points.length; i++) {
+          ctx.lineTo(kt.points[i].x, kt.points[i].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (let i = 1; i < kt.points.length - 1; i++) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.strokeStyle = kt.color;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(kt.points[i].x, kt.points[i].y, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        const endPt = kt.points[kt.points.length - 1];
+        const tagLabel =
+          kt.cause === 'self_ricochet'
+            ? `${kt.bounces}跳乌龙`
+            : kt.cause === 'sniper'
+              ? '狙击贯杀'
+              : `${kt.bounces}跳绝杀`;
+        ctx.font = 'bold 11px ui-monospace, monospace';
+        const tw = ctx.measureText(tagLabel).width + 12;
+        ctx.fillStyle = 'rgba(24, 24, 27, 0.88)';
+        ctx.beginPath();
+        ctx.roundRect(endPt.x - tw / 2, endPt.y - 26, tw, 17, 3);
+        ctx.fill();
+        ctx.fillStyle = '#FEF08A';
+        ctx.textAlign = 'center';
+        ctx.fillText(tagLabel, endPt.x, endPt.y - 14);
         ctx.restore();
       }
       // Prune trails of expired bullets
@@ -1431,9 +1553,24 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           snap.poison.active &&
           Math.hypot(t.x - snap.poison.centerX, t.y - snap.poison.centerY) >
             snap.poison.currentRadius;
+        const syncedTank: TankSnap = {
+          ...t,
+          hp: discreteTank.hp,
+          lastHitAge: discreteTank.lastHitAge,
+          lastFireAge: discreteTank.lastFireAge,
+          invulnerable: discreteTank.invulnerable,
+          overhealShield: discreteTank.overhealShield,
+        };
+        const hpRatioNow = Math.max(0, Math.min(1, discreteTank.hp / Math.max(1, discreteTank.maxHp)));
+        const prevTrail = hpTrailRef.current.get(t.id) ?? hpRatioNow;
+        const nextTrail =
+          prevTrail > hpRatioNow
+            ? Math.max(hpRatioNow, prevTrail - dt * 1.4)
+            : hpRatioNow;
+        hpTrailRef.current.set(t.id, nextTrail);
         drawTank(
           ctx,
-          t,
+          syncedTank,
           pt,
           interpAlpha,
           isSelfTank,
@@ -1442,6 +1579,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           inPoison,
           snap.elapsedSec,
           now,
+          nextTrail,
         );
       }
 
@@ -1525,8 +1663,9 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         }
         p.x += p.vx * dt;
         p.y += p.vy * dt;
-        p.vx *= 0.92;
-        p.vy *= 0.92;
+        const damp = Math.pow(0.92, dt * 60);
+        p.vx *= damp;
+        p.vy *= damp;
         ctx.save();
         ctx.globalAlpha = p.life / p.maxLife;
         ctx.fillStyle = p.color;
@@ -1636,6 +1775,7 @@ function drawTank(
   inPoison: boolean,
   elapsedSec: number,
   now: number,
+  hpTrailRatio?: number,
 ): void {
   const x = pt ? lerp(pt.x, t.x, alpha) : t.x;
   const y = pt ? lerp(pt.y, t.y, alpha) : t.y;
@@ -1881,6 +2021,10 @@ function drawTank(
 
   ctx.fillStyle = 'rgba(24, 24, 27, 0.86)';
   ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
+  if (typeof hpTrailRatio === 'number' && hpTrailRatio > hpRatio + 0.01) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.fillRect(barX, barY, barW * Math.min(1, hpTrailRatio), barH);
+  }
   ctx.fillStyle = inPoison
     ? '#16A34A'
     : hpRatio > 0.5

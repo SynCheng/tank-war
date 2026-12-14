@@ -8,6 +8,14 @@ import {
   TEAM_META,
 } from '@tank-war/shared';
 import { Bot, Check, Copy, Crown, LogOut, Play, Settings, Trash2, Users } from 'lucide-react';
+import { MiniTankSvg } from './BlueprintIcons';
+
+const AI_DIFF_SUMMARY: Record<string, string> = {
+  rookie: '随意加点、直线交火，不主动攒利息或洗点',
+  pro: '按流派凑 3/6/9 徽章，残血会尝试洗点保命',
+  all_star: '精准预判折射与躲弹，中前期主动运营存利息',
+  hof: '满级折射微操 + 纪律性经济爆发，后期直冲名人堂紫章',
+};
 
 interface LobbyViewProps {
   room: RoomStatePayload;
@@ -217,12 +225,18 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           )}
 
           <div className="roster-list">
-            {room.players.map((p) => {
+            {room.players.map((p, idx) => {
               const isOfflineHuman = !p.isBot && !p.connected;
+              const seatLabel = String(idx + 1).padStart(2, '0');
               return (
                 <div key={p.id} className={`roster-row ${isOfflineHuman ? 'offline' : ''}`}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <span className="color-dot" style={{ background: p.color }} />
+                    <MiniTankSvg
+                      color={p.color}
+                      size={36}
+                      label={seatLabel}
+                      isBot={p.isBot}
+                    />
                     <div>
                       <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         {p.name}
@@ -391,6 +405,9 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     );
                   })}
                 </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                  {AI_DIFF_SUMMARY[room.config.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY]}
+                </div>
               </div>
 
               {room.config.mode === 'team' && (
@@ -452,6 +469,79 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               </div>
             </>
           )}
+
+          {/* Blueprint Formation Preview Board (fills right card cleanly & restores tank identity) */}
+          <div className="lobby-formation-board" aria-label="出战编队预览">
+            <div className="lobby-formation-head">
+              <span className="mono-num">DEPLOY.GRID // {room.config.mode === 'team' ? `${populatedTeamCount} 队对抗` : `${activeRoster.length} 车混战`}</span>
+              <span className="mono-num" style={{ color: 'var(--bp-orange)' }}>
+                READY {activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS}
+              </span>
+            </div>
+            {room.config.mode === 'team' ? (
+              <div className="lobby-formation-teams">
+                {TEAM_META.slice(0, room.config.teamCount).map((tm) => {
+                  const members = activeRoster.filter((p) => p.teamId === tm.teamId);
+                  return (
+                    <div
+                      key={tm.teamId}
+                      className="lobby-formation-bay"
+                      style={{ borderTop: `2.5px solid ${tm.color}` }}
+                    >
+                      <div className="lobby-formation-bay-title" style={{ color: tm.color }}>
+                        {tm.name}
+                        <span className="mono-num">{members.length}</span>
+                      </div>
+                      <div className="lobby-formation-tanks">
+                        {members.length > 0 ? (
+                          members.map((m) => {
+                            const seat = String(room.players.findIndex((x) => x.id === m.id) + 1).padStart(2, '0');
+                            return (
+                              <div key={m.id} className="lobby-formation-unit" title={m.name}>
+                                <MiniTankSvg
+                                  color={tm.color}
+                                  size={38}
+                                  label={seat}
+                                  angleDeg={tm.teamId % 2 === 0 ? 0 : 180}
+                                  isBot={m.isBot}
+                                />
+                                <span className="lobby-formation-name">
+                                  {m.id === room.selfId ? `${m.name}(你)` : m.name}
+                                </span>
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <span className="lobby-formation-empty">待编入</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="lobby-formation-ffa">
+                {activeRoster.map((m, idx) => {
+                  const seat = String(room.players.findIndex((x) => x.id === m.id) + 1).padStart(2, '0');
+                  const angleDeg = Math.round((idx / Math.max(1, activeRoster.length)) * 360);
+                  return (
+                    <div key={m.id} className="lobby-formation-unit" title={m.name}>
+                      <MiniTankSvg
+                        color={m.color}
+                        size={40}
+                        label={seat}
+                        angleDeg={angleDeg}
+                        isBot={m.isBot}
+                      />
+                      <span className="lobby-formation-name">
+                        {m.id === room.selfId ? `${m.name}(你)` : m.name}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

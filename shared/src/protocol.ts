@@ -56,8 +56,17 @@ export type ClientMessage =
       opId?: string;
     }
   | { type: 'prep:useRespec'; round?: number; opId?: string }
+  | {
+      type: 'prep:commitRespec';
+      attributes: Attributes;
+      strategy: BrainStrategy;
+      round?: number;
+      opId?: string;
+    }
   | { type: 'prep:setReady'; ready: boolean; round?: number; buildVersion?: number }
+  | { type: 'battle:draftStrategy'; strategy: BrainStrategy }
   | { type: 'round:skipSummary'; round?: number }
+  | { type: 'room:fastForwardBots' }
   | { type: 'ping'; ts?: number };
 
 export type ServerMessage =

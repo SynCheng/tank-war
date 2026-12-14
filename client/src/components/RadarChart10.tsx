@@ -144,15 +144,40 @@ export const RadarChart10: React.FC<RadarChart10Props> = ({
           />
         )}
 
-        {/* Active attributes polygon */}
-        <polygon
-          points={valuePoints}
-          fill="rgba(217, 68, 13, 0.22)"
-          stroke="#d9440d"
-          strokeWidth="2"
-          strokeLinejoin="round"
-          style={{ transition: 'all 0.18s ease' }}
-        />
+        {/* Active attributes polygon (and radial bars when sparse <=2 non-zero dims) */}
+        {ATTR_KEYS.filter((k) => (attributes[k] ?? 0) > 0).length <= 2 ? (
+          <g>
+            {ATTR_KEYS.map((k, idx) => {
+              const val = attributes[k] ?? 0;
+              if (val <= 0) return null;
+              const pt = polarPoint(idx, n, val);
+              const meta = ATTRIBUTES_META[k];
+              return (
+                <line
+                  key={`spoke-${k}`}
+                  x1={CX}
+                  y1={CY}
+                  x2={pt.x}
+                  y2={pt.y}
+                  stroke={val >= 9 ? '#7c3aed' : meta.color}
+                  strokeWidth={val >= 9 ? 5.5 : 4.2}
+                  strokeLinecap="round"
+                  opacity={0.82}
+                  style={{ transition: 'all 0.18s ease' }}
+                />
+              );
+            })}
+          </g>
+        ) : (
+          <polygon
+            points={valuePoints}
+            fill="rgba(217, 68, 13, 0.22)"
+            stroke="#d9440d"
+            strokeWidth="2"
+            strokeLinejoin="round"
+            style={{ transition: 'all 0.18s ease' }}
+          />
+        )}
 
         {/* Vertex dots + Axis labels */}
         {ATTR_KEYS.map((k, idx) => {

@@ -418,7 +418,8 @@ export function runSimulationTests(): void {
     s.turrets.push({ ownerId: 'eng' });
     s.bullets = [makeBullet(502, 'assister', j.x - 20, j.y, 800, 0, 15)];
     s.updateBullets(1 / 30);
-    assert.equal(eng.hp, 25);
+    // Engineering 9 provides 7.2% composite damage reduction: 40 - 15 * (1 - 0.072) = 26.08
+    assert(Math.abs(eng.hp - 26.08) < 0.02, `Expected Engineering 9 DR HP ~26.08, got ${eng.hp}`);
 
     s.bullets = [makeBullet(503, 'sniper', j.x - 20, j.y, 800, 0, 60)];
     s.updateBullets(1 / 30);
@@ -627,7 +628,11 @@ export function runSimulationTests(): void {
       ];
       s.updateBullets(1 / 30);
       assert.equal(front.orbitShieldReady, false, 'Sniper must break front orbit shield');
-      assert.equal(front.maxHp - front.hp, 20, 'Front shielded tank must take 50% sniper base damage (20)');
+      // Front has Engineering 6 (4.8% DR, sniper pierces half -> 2.4% DR): 20 * 0.976 = 19.52
+      assert(
+        Math.abs(front.maxHp - front.hp - 19.52) < 0.05,
+        `Front shielded Engineering-6 tank must take ~19.52 sniper damage, got ${front.maxHp - front.hp}`,
+      );
       assert.equal(rear.maxHp - rear.hp, 40, 'Rear pierced tank must still take 100% sniper base damage (40), not 50%');
 
       // 11c. Silenced tank queued double_burst follow-up shot must be suppressed
