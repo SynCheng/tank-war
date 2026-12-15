@@ -5,6 +5,7 @@ import {
   type RoomPhase,
 } from '@tank-war/shared';
 import { GoldenDiamondIcon } from './BlueprintIcons';
+import { RulesButton } from './RulesButton';
 
 interface StageTimelineBarProps {
   round: number;
@@ -61,6 +62,7 @@ export const StageTimelineBar: React.FC<StageTimelineBarProps> = React.memo(
           {steps.map((st, idx) => (
             <React.Fragment key={st.key}>
               <span
+                aria-current={st.active ? 'step' : undefined}
                 className={`stage-tl-node ${st.active ? 'active' : st.done ? 'done' : ''}`}
               >
                 <i className="stage-tl-dot" />
@@ -91,6 +93,7 @@ export const StageTimelineBar: React.FC<StageTimelineBarProps> = React.memo(
               洗点箱 {schedule.chestMinSec}s
             </span>
           )}
+          <RulesButton />
         </div>
       </div>
     );

@@ -1,3 +1,4 @@
+import { RulesButton } from './RulesButton';
 import React from 'react';
 import { BADGE_BY_ID, computeBuildPointCost, type RoomStatePayload } from '@tank-war/shared';
 import { LogOut, RotateCcw } from 'lucide-react';
@@ -46,6 +47,7 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, justifyContent: 'center' }}>
           <MvpCrownIcon size={34} color="#d97706" />
           <MiniTankSvg color={champ?.color || '#d9440d'} size={56} angleDeg={-18} />
+          <RulesButton />
         </div>
         <div style={{ fontSize: 12.5, fontWeight: 800, color: '#b45309', letterSpacing: '0.12em' }}>
           经过 {room.round} 回合激战 · 总冠军诞生

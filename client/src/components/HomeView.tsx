@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ROOM_CODE_LENGTH } from '@tank-war/shared';
+import { ArrowRight, ChevronRight, Crosshair, Dices, LogIn, Pause, Play, Plus, Shuffle, UserRound, Zap } from 'lucide-react';
 import { HomeSimCanvas } from './HomeSimCanvas';
 
 interface HomeViewProps {
@@ -32,8 +33,6 @@ const RANDOM_CALLSIGNS = [
   '堡垒中尉',
 ];
 
-const CHAMFER_PX = 14;
-
 function sanitizeRoomCode(raw: string): string {
   const trimmed = raw.trim();
   // Support pasting full invite URLs like https://host/?room=A7K3
@@ -42,51 +41,52 @@ function sanitizeRoomCode(raw: string): string {
   return extracted.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, ROOM_CODE_LENGTH);
 }
 
-/** Minimalist geometric SVG Tank + Crosshair emblem */
-const BlueprintTankEmblem: React.FC = () => (
-  <svg
-    className="home-emblem-svg"
-    width="40"
-    height="40"
-    viewBox="0 0 40 40"
-    fill="none"
-    aria-hidden="true"
-  >
-    {/* Outer crosshair ticks */}
-    <path d="M20 2V7M20 33V38M2 20H7M33 20H38" stroke="#18181B" strokeWidth="1.4" />
-    <circle cx="20" cy="20" r="14.5" stroke="#18181B" strokeOpacity="0.22" strokeWidth="1" strokeDasharray="3 3" />
-    {/* Chamfered tank chassis */}
-    <polygon
-      points="12,13 24,13 27,16 27,24 24,27 12,27 9,24 9,16"
-      fill="rgba(255, 90, 31, 0.14)"
-      stroke="#18181B"
-      strokeWidth="1.5"
-    />
-    {/* Tracks */}
-    <rect x="11" y="10.5" width="14" height="2" fill="#18181B" />
-    <rect x="11" y="27.5" width="14" height="2" fill="#18181B" />
-    {/* Barrel */}
-    <line x1="20" y1="20" x2="34" y2="20" stroke="#18181B" strokeWidth="2.4" />
-    <line x1="30.5" y1="20" x2="34.5" y2="20" stroke="#FF5A1F" strokeWidth="2.4" />
-    {/* Turret core */}
-    <circle cx="18.5" cy="20" r="4" fill="#F4F3EE" stroke="#18181B" strokeWidth="1.5" />
-    <circle cx="18.5" cy="20" r="1.5" fill="#FF5A1F" />
+const QUICK_MODES = [
+  { mode: 'ffa', players: 4, label: '4 人混战' },
+  { mode: 'ffa', players: 6, label: '6 人混战' },
+  { mode: 'ffa', players: 8, label: '8 人混战' },
+  { mode: 'team', players: 4, label: '2v2 组队' },
+] as const;
+
+// Cut lettering follows the same angles as the console, independent of installed fonts.
+const TankWordmark = () => (
+  <svg viewBox="0 0 386 52" fill="currentColor" aria-hidden="true">
+    <path d="M9 31h59l6 6-11 13H12L2 40zM10 28l6-8h35l13 8zM23 17l6-12h19l8 12z"/>
+    <path d="M46 8L78 1v6L46 14zM74 1h9v7h-9z"/>
+    <path fill="var(--bp-orange)" d="M29 5h19l8 12H23zM15 21h26l-5 6H11z"/>
+    <path d="M35 1h10v4H35zM28 21h4l-5 6h-4zM20 21h4l-5 6h-4z"/>
+    <g fill="var(--bp-bg)">
+      {[17, 30, 43, 56].map(x => <circle key={x} cx={x} cy="40" r="4.5"/>)}
+    </g>
+    <g transform="translate(100 5) skewX(-10)" fillRule="evenodd">
+      <path d="M0 0h34v10H23v32H11V10H0z"/>
+      <path id="title-a" d="M31 42L41 0h17l10 42H56l-1.5-8h-10L43 42zm15-17h7l-3.5-16z"/>
+      <path d="M71 42V0h12l12 21V0h11v42H94L82 21v21zM111 0h12v16L134 0h14l-15 20 15 22h-15l-10-17v17h-12z"/>
+      <g fill="var(--bp-orange)">
+        <path d="M160 0h12l3 26 6-26h11l5 26 4-26h11l-9 42h-13l-4-22-5 22h-13z"/>
+        <use href="#title-a" x="178"/>
+        <path d="M249 0h29l7 7v15l-6 5 8 15h-14l-7-14h-5v14h-12zm12 10v9h12v-9z"/>
+      </g>
+    </g>
   </svg>
 );
 
-/** Minimalist Dice / Randomize SVG Icon */
-const RandomDiceIcon: React.FC = () => (
-  <svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-    <polygon
-      points="4,1.5 14,1.5 16.5,4 16.5,14 14,16.5 4,16.5 1.5,14 1.5,4"
-      stroke="currentColor"
-      strokeWidth="1.4"
-    />
-    <circle cx="6" cy="6" r="1.15" fill="currentColor" />
-    <circle cx="12" cy="6" r="1.15" fill="currentColor" />
-    <circle cx="9" cy="9" r="1.25" fill="#FF5A1F" />
-    <circle cx="6" cy="12" r="1.15" fill="currentColor" />
-    <circle cx="12" cy="12" r="1.15" fill="currentColor" />
+const FormationIcon = ({ players, team }: { players: number; team: boolean }) => (
+  <svg className="tac-formation" viewBox="0 0 44 44" fill="currentColor" aria-hidden="true">
+    {team ? (
+      <>
+        <path d="M4 6l13 7-13 7 3-7zm0 18l13 7-13 7 3-7zM40 6l-13 7 13 7-3-7zm0 18l-13 7 13 7-3-7z"/>
+        <path d="M22 3v38" stroke="currentColor" strokeDasharray="4 3" opacity=".6"/>
+      </>
+    ) : (
+      <>
+        <circle cx="22" cy="22" r="16" fill="none" stroke="currentColor" strokeDasharray="2 3" opacity=".42" />
+        <path d="M17 22h10M22 17v10" stroke="currentColor" strokeWidth="2"/>
+        {Array.from({ length: players }, (_, i) => (
+          <path key={i} d="M17 1l5 2 5-2-5 10z" transform={`rotate(${i * 360 / players} 22 22)`} />
+        ))}
+      </>
+    )}
   </svg>
 );
 
@@ -109,36 +109,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
     cleanedInitial[3] || '',
   ]);
   const [simSeed, setSimSeed] = useState<number>(1);
+  const [paused, setPaused] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const [diceSpin, setDiceSpin] = useState<boolean>(false);
   const [codeNotice, setCodeNotice] = useState<string | null>(null);
 
   const joinCode = codeSlots.join('');
   const isCodeComplete = codeSlots.every((c) => c.length === 1);
 
-  const consoleRef = useRef<HTMLDivElement | null>(null);
+  const consoleRef = useRef<HTMLElement | null>(null);
   const heroRef = useRef<HTMLElement | null>(null);
   const codeInputRefs = useRef<Array<HTMLInputElement | null>>([]);
-  const [consoleSize, setConsoleSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-
-  // Measure console exact width/height for razor-sharp 45-deg SVG border overlay
-  useEffect(() => {
-    const el = consoleRef.current;
-    if (!el) return;
-
-    const measure = () => {
-      const r = el.getBoundingClientRect();
-      setConsoleSize({ w: Math.round(r.width), h: Math.round(r.height) });
-    };
-    measure();
-
-    if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(measure);
-      ro.observe(el);
-      return () => ro.disconnect();
-    }
-    window.addEventListener('resize', measure);
-    return () => window.removeEventListener('resize', measure);
-  }, []);
 
   const persistName = (val: string) => {
     setName(val);
@@ -171,11 +151,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
       sanitized[3] || '',
     ];
     setCodeSlots(nextSlots);
-    const focusIdx = Math.min(3, sanitized.length === 4 ? 3 : sanitized.length);
+    const focusIdx = Math.min(ROOM_CODE_LENGTH - 1, sanitized.length);
     codeInputRefs.current[focusIdx]?.focus();
   };
 
   const handleCellChange = (index: number, raw: string) => {
+    setCodeNotice(null);
     const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
     if (!cleaned) {
       setCodeSlots((prev) => {
@@ -183,11 +164,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
         next[index] = '';
         return next;
       });
-      return;
-    }
-
-    if (cleaned.length > 1) {
-      applyCodeString(cleaned);
       return;
     }
 
@@ -205,6 +181,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const handleCellKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Backspace') {
       e.preventDefault();
+      setCodeNotice(null);
       if (codeSlots[index]) {
         setCodeSlots((prev) => {
           const next: [string, string, string, string] = [...prev];
@@ -234,7 +211,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       return;
     }
 
-    if (e.key === 'Enter' && isCodeComplete) {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing && isCodeComplete) {
       e.preventDefault();
       onJoinRoom(joinCode, name);
     }
@@ -247,45 +224,32 @@ export const HomeView: React.FC<HomeViewProps> = ({
     applyCodeString(pasted);
   };
 
-  const buildChamferPoints = (w: number, h: number, c: number): string => {
-    const x0 = 0.5;
-    const y0 = 0.5;
-    const x1 = w - 0.5;
-    const y1 = h - 0.5;
-    return [
-      `${x0 + c},${y0}`,
-      `${x1 - c},${y0}`,
-      `${x1},${y0 + c}`,
-      `${x1},${y1 - c}`,
-      `${x1 - c},${y1}`,
-      `${x0 + c},${y1}`,
-      `${x0},${y1 - c}`,
-      `${x0},${y0 + c}`,
-    ].join(' ');
-  };
-
   return (
     <div className="home-blueprint-root">
       {/* Live AI Ricochet Simulation Canvas Layer (z-index: 0) */}
-      <HomeSimCanvas consoleRef={consoleRef} heroRef={heroRef} simSeed={simSeed} />
+      <HomeSimCanvas consoleRef={consoleRef} heroRef={heroRef} simSeed={simSeed} paused={paused} />
 
       {/* Subtle corner tactical blueprint telemetry */}
       <div className="home-corner-tag home-corner-tl" aria-hidden="true">
-        <span>SECTOR-01 // GRID.120</span>
+        <Crosshair size={16} /> SECTOR-01 <span>//</span> GRID.120
       </div>
-      <div className="home-corner-tag home-corner-tr" aria-hidden="true">
-        <span>SYS.ONLINE</span>
+      <button
+        type="button"
+        className="home-corner-tag home-corner-tr"
+        onClick={() => setPaused(!paused)}
+        aria-label={paused ? '继续背景演示' : '暂停背景演示'}
+        title={paused ? '继续背景演示' : '暂停背景演示'}
+      >
         <i className="home-status-dot" />
-      </div>
+        {paused ? 'SIM.PAUSED' : 'SIM.LIVE'}
+        {paused ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}
+      </button>
 
       {/* Centered Foreground Stage */}
       <main className="home-stage">
         {/* Top Visual Header */}
         <header className="home-hero" ref={heroRef}>
-          <div className="home-title-row">
-            <BlueprintTankEmblem />
-            <h1 className="home-title">TANK WAR</h1>
-          </div>
+          <h1 className="home-title" aria-label="TANK WAR"><TankWordmark /></h1>
           <p className="home-tagline">构筑流派 · AI 自动跳弹对战</p>
         </header>
 
@@ -297,42 +261,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <span className="hud-bracket hud-bracket-bl" aria-hidden="true" />
           <span className="hud-bracket hud-bracket-br" aria-hidden="true" />
 
-          {/* Crisp 1px SVG 45-degree Chamfer Border Overlay */}
-          {consoleSize.w > 0 && consoleSize.h > 0 && (
-            <svg
-              className="home-console-border-svg"
-              width={consoleSize.w}
-              height={consoleSize.h}
-              viewBox={`0 0 ${consoleSize.w} ${consoleSize.h}`}
-              fill="none"
-              aria-hidden="true"
-            >
-              <polygon
-                points={buildChamferPoints(consoleSize.w, consoleSize.h, CHAMFER_PX)}
-                stroke="#18181B"
-                strokeWidth="1.2"
-                strokeOpacity="0.86"
-              />
-            </svg>
-          )}
-
-          {/* Frosted Blueprint Console Surface */}
           <div className="home-console-surface">
-            {/* Micro header strip */}
-            <div className="home-console-meta">
-              <span>CMD.DECK // 01</span>
-              <span>READY_FOR_DEPLOY</span>
-            </div>
-
             {/* Identity Bar */}
             <div className="home-identity-block">
               <div className="home-field-row">
                 <label className="home-field-label" htmlFor="commander-name-input">
-                  你的昵称
+                  指挥官昵称
                 </label>
                 <span className="home-field-code">CALLSIGN</span>
               </div>
               <div className="home-name-input-group">
+                <UserRound size={18} aria-hidden="true" />
                 <input
                   id="commander-name-input"
                   className="home-name-input"
@@ -348,93 +287,68 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   title="随机指挥官代号"
                   aria-label="随机指挥官代号"
                 >
-                  <RandomDiceIcon />
+                  <Dices size={20} aria-hidden="true" />
                 </button>
               </div>
             </div>
 
             {/* Dual Mode Tabs */}
             <div className="home-tabs" role="tablist" aria-label="开局方式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'quick'}
-                className={`home-tab-btn ${activeTab === 'quick' ? 'active' : ''}`}
-                onClick={() => setActiveTab('quick')}
-              >
-                <span className="home-tab-idx">01</span>
-                <span>极速开局</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'join'}
-                className={`home-tab-btn ${activeTab === 'join' ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveTab('join');
-                  window.setTimeout(() => {
-                    const firstEmpty = codeSlots.findIndex((c) => !c);
-                    const targetIdx = firstEmpty === -1 ? 3 : firstEmpty;
-                    codeInputRefs.current[targetIdx]?.focus();
-                  }, 20);
-                }}
-              >
-                <span className="home-tab-idx">02</span>
-                <span>加入好友房间</span>
-              </button>
+              {(['quick', 'join'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  id={`home-tab-${tab}`}
+                  type="button"
+                  role="tab"
+                  aria-controls="home-panel"
+                  aria-selected={activeTab === tab}
+                  tabIndex={activeTab === tab ? 0 : -1}
+                  className={`home-tab-btn ${activeTab === tab ? 'active' : ''}`}
+                  onKeyDown={(e) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+                    e.preventDefault();
+                    const next = e.key === 'Home' || (e.key !== 'End' && tab === 'join') ? 'quick' : 'join';
+                    setActiveTab(next);
+                    document.getElementById(`home-tab-${next}`)?.focus();
+                  }}
+                  onClick={() => {
+                    setActiveTab(tab);
+                    if (tab === 'join') {
+                      const firstEmpty = codeSlots.indexOf('');
+                      requestAnimationFrame(() => codeInputRefs.current[firstEmpty < 0 ? 3 : firstEmpty]?.focus());
+                    }
+                  }}
+                >
+                  {tab === 'quick' ? <Zap size={16} fill="currentColor" /> : <LogIn size={16} />}
+                  {tab === 'quick' ? '极速开局' : '加入好友房间'}
+                </button>
+              ))}
             </div>
 
-            {/* Tab 1: Quick Start & Create Room */}
             {activeTab === 'quick' && (
-              <div className="home-tab-panel" role="tabpanel">
+              <div className="home-tab-panel" role="tabpanel" id="home-panel" aria-labelledby="home-tab-quick">
                 <div className="home-mode-grid">
-                  <button
-                    type="button"
-                    className="tac-mode-btn tac-mode-orange"
-                    onClick={() => onQuickSolo(name, 3, 'ffa')}
-                  >
-                    <span className="tac-mode-inner">
-                      <span className="tac-mode-code">FFA-04 · 含3 AI</span>
-                      <span className="tac-mode-label">4人混战</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="tac-mode-btn tac-mode-orange"
-                    onClick={() => onQuickSolo(name, 5, 'ffa')}
-                  >
-                    <span className="tac-mode-inner">
-                      <span className="tac-mode-code">FFA-06 · 含5 AI</span>
-                      <span className="tac-mode-label">6人混战</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="tac-mode-btn tac-mode-orange"
-                    onClick={() => onQuickSolo(name, 7, 'ffa')}
-                  >
-                    <span className="tac-mode-inner">
-                      <span className="tac-mode-code">FFA-08 · 含7 AI</span>
-                      <span className="tac-mode-label">8人混战</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className="tac-mode-btn tac-mode-blue"
-                    onClick={() => onQuickSolo(name, 3, 'team')}
-                  >
-                    <span className="tac-mode-inner">
-                      <span className="tac-mode-code">2V2 · 含3 AI</span>
-                      <span className="tac-mode-label">2v2 组队</span>
-                    </span>
-                  </button>
+                  {QUICK_MODES.map(({ mode, players, label }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      className={`tac-mode-btn ${mode === 'team' ? 'tac-mode-blue' : ''}`}
+                      onClick={() => onQuickSolo(name, players - 1, mode)}
+                    >
+                      <span className="tac-mode-inner">
+                        <FormationIcon players={players} team={mode === 'team'} />
+                        <span>
+                          <span className="tac-mode-label">{label}</span>
+                          <span className="tac-mode-code">你 + {players - 1} AI</span>
+                        </span>
+                        <ChevronRight size={16} aria-hidden="true" />
+                      </span>
+                    </button>
+                  ))}
                 </div>
 
                 <div className="home-divider" aria-hidden="true">
-                  <span>MULTIPLAYER ROOM</span>
+                  <span>多人联机</span>
                 </div>
 
                 <div className="tac-primary-wrap">
@@ -448,8 +362,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={() => onCreateRoom(name)}
                   >
                     <span className="tac-primary-inner">
-                      <span className="tac-plus-mark">+</span>
-                      <span>创建好友开黑房间（生成邀请链接）</span>
+                      <Plus size={20} strokeWidth={2.5} />
+                      创建好友房间
                     </span>
                   </button>
                 </div>
@@ -458,8 +372,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
             {/* Tab 2: Join Friend Room (4-Box Monospace Code Input) */}
             {activeTab === 'join' && (
-              <div className="home-tab-panel" role="tabpanel">
-                {cleanedInitial.length === ROOM_CODE_LENGTH && (
+              <div className="home-tab-panel home-join-panel" role="tabpanel" id="home-panel" aria-labelledby="home-tab-join">
+                {isCodeComplete && joinCode === cleanedInitial && (
                   <div className="home-invite-banner">
                     <span>已收到 {cleanedInitial} 房间邀请 · 确认昵称即可加入</span>
                   </div>
@@ -485,12 +399,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           autoComplete="off"
                           autoCapitalize="characters"
                           spellCheck={false}
-                          maxLength={4}
+                          maxLength={1}
                           value={ch}
                           onChange={(e) => handleCellChange(idx, e.target.value)}
                           onKeyDown={(e) => handleCellKeyDown(idx, e)}
                           onPaste={handleCodePaste}
                           onFocus={(e) => e.currentTarget.select()}
+                          onClick={(e) => e.currentTarget.select()}
                           className="room-code-cell-input"
                           placeholder="—"
                           aria-label={`房间号第 ${idx + 1} 位`}
@@ -512,13 +427,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={() => onJoinRoom(joinCode, name)}
                   >
                     <span className="tac-primary-inner">
-                      <span>进入房间大厅</span>
+                      进入房间大厅 <ArrowRight size={18} />
                     </span>
                   </button>
                 </div>
 
-                {codeNotice && <p className="home-code-warn">{codeNotice}</p>}
-                <p className="home-join-hint">支持 2~8 人自由混战或组队对抗，也可直接粘贴邀请链接</p>
+                {codeNotice && <p className="home-code-warn" role="status">{codeNotice}</p>}
+                <p className="home-join-hint">支持 2–8 人对战，可直接粘贴邀请链接</p>
               </div>
             )}
           </div>
@@ -533,8 +448,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         title="点击重新生成背景迷宫与演示坦克"
       >
         <span className="home-sim-pill-inner">
-          <span className="home-sim-dot" aria-hidden="true" />
-          <span className="home-sim-label">演示场 · 换个迷宫</span>
+          <Shuffle size={16} aria-hidden="true" /> 换个迷宫
         </span>
       </button>
     </div>

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef } from 'react';
 
 interface HomeSimCanvasProps {
-  consoleRef: React.RefObject<HTMLDivElement | null>;
+  consoleRef: React.RefObject<HTMLElement | null>;
   heroRef?: React.RefObject<HTMLElement | null>;
   simSeed: number;
+  paused: boolean;
 }
 
 interface AABB {
@@ -361,8 +362,15 @@ function generateSparseMaze(
   return walls;
 }
 
-export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRef, simSeed }) => {
+export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRef, simSeed, paused }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pausedRef = useRef(paused);
+  const refresh = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    refresh.current?.();
+  }, [paused]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -615,6 +623,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
       rebuildObstacleCaches();
       rebuildWallsCache();
       pushTanksOutOfConsole();
+      if (pausedRef.current) refresh.current?.();
     };
 
     const handleResize = () => {
@@ -630,6 +639,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
         rebuildWallsCache();
         pushTanksOutOfConsole();
       }
+      if (pausedRef.current) refresh.current?.();
     };
 
     let resizeObserver: ResizeObserver | null = null;
@@ -1128,7 +1138,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
         if (!t.alive) continue;
 
         const isBlinking = t.invulnTimer > 0;
-        const blinkAlpha = isBlinking ? (Math.sin(nowSec * 24) > 0 ? 0.72 : 0.25) : 0.78;
+        const blinkAlpha = isBlinking && !pausedRef.current ? (Math.sin(nowSec * 24) > 0 ? 0.72 : 0.25) : 0.88;
 
         ctx.save();
         ctx.globalAlpha = blinkAlpha;
@@ -1315,14 +1325,11 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
         rafId = 0;
         return;
       }
-      rafId = window.requestAnimationFrame(frame);
+      rafId = pausedRef.current ? 0 : window.requestAnimationFrame(frame);
 
       const rawDt = (now - lastTime) / 1000;
       lastTime = now;
-      if (rawDt <= 0) return;
-      const dt = Math.min(rawDt, 0.05);
-
-      updateSimulation(dt);
+      if (!pausedRef.current && rawDt > 0) updateSimulation(Math.min(rawDt, 0.05));
 
       ctx.clearRect(0, 0, vw, vh);
       drawBlueprintWalls();
@@ -1345,6 +1352,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    refresh.current = handleVisibilityChange;
 
     if (!document.hidden) {
       rafId = window.requestAnimationFrame(frame);
@@ -1352,6 +1360,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
 
     return () => {
       isDisposed = true;
+      refresh.current = null;
       if (rafId) window.cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('resize', handleResize);

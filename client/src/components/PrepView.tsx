@@ -46,6 +46,7 @@ import { BuildCard } from './BuildCard';
 import { GoldPointsMedallion } from './GoldPointsMedallion';
 import { RadarChart10 } from './RadarChart10';
 import { StageTimelineBar } from './StageTimelineBar';
+import { RulesButton } from './RulesButton';
 
 export interface OpponentWatchNote {
   targetId: string;
@@ -74,8 +75,7 @@ const PrepCountdown: React.FC<{
   alive: boolean;
   isReady: boolean;
   available: number;
-  compact?: boolean;
-}> = React.memo(({ phaseEndsAt, alive, isReady, available, compact }) => {
+}> = React.memo(({ phaseEndsAt, alive, isReady, available }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const lastBeepSecRef = useRef<number>(-1);
 
@@ -99,8 +99,8 @@ const PrepCountdown: React.FC<{
     <div className="timer-box" title={secsLeft <= 5 && available > 0 ? `还剩 ${available} 点，可留到下轮` : undefined}>
       <Clock size={15} color={secsLeft <= 5 ? '#dc2626' : '#d9440d'} />
       <span className={`timer-num ${secsLeft <= 5 ? 'urgent' : ''}`}>{secsLeft}s</span>
-      {!compact && alive && !isReady && secsLeft <= 5 && available > 0 && (
-        <span style={{ fontSize: 11, fontWeight: 700, color: '#b45309' }}>余 {available} 点可留用</span>
+      {alive && !isReady && secsLeft <= 5 && available > 0 && (
+        <span className="timer-hint">余 {available} 点可留用</span>
       )}
     </div>
   );
@@ -636,6 +636,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
               </button>
             )}
             <PrepCountdown phaseEndsAt={room.phaseEndsAt} alive={false} isReady={true} available={0} />
+            <RulesButton />
           </div>
         </div>
 
@@ -671,8 +672,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
   return (
     <div className="prep-container">
       {/* Sticky Unified Tactical Stage Bar */}
-      <div className="prep-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+      <div className="prep-header prep-editor-header">
+        <div className="prep-header-info">
           <span className="stage-code-chip">R{String(room.round).padStart(2, '0')}</span>
           <div style={{ fontWeight: 900, fontSize: 16 }}>准备阶段</div>
           <span className="secret-pill" title="血量归零即被淘汰">
@@ -685,9 +686,20 @@ export const PrepView: React.FC<PrepViewProps> = ({
             <Sparkles size={13} /> {archetypeTitle}
             <span style={{ fontSize: 11, opacity: 0.75 }}>({unlockedCount}章)</span>
           </span>
+          {selfPriv.respecCoupons > 0 && !respecDraftMode && (
+            <button
+              className="btn btn-purple btn-sm"
+              disabled={!canEdit}
+              onClick={() => setShowRespecModal(true)}
+              title="进入本地洗点草稿，重配确认生效后才消耗 1 张洗点券（对对手完全保密）"
+            >
+              <RespecTicketIcon size={14} color="#ffffff" />{' '}
+              {pendingRespecOpId ? '洗点中...' : `洗点券 ×${selfPriv.respecCoupons}`}
+            </button>
+          )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div className="prep-header-actions">
           {undoStack.length > 0 && (
             <button
               className="btn btn-secondary btn-sm"
@@ -695,7 +707,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
               onClick={handleUndoStep}
               title="撤回上一步加点"
             >
-              <Undo2 size={13} /> 撤一步
+              <Undo2 size={14} /> <span>撤一步</span>
             </button>
           )}
           {hasRoundEdits && (
@@ -709,18 +721,6 @@ export const PrepView: React.FC<PrepViewProps> = ({
             </button>
           )}
 
-          {selfPriv.respecCoupons > 0 && !respecDraftMode && (
-            <button
-              className="btn btn-purple btn-sm"
-              disabled={!canEdit}
-              onClick={() => setShowRespecModal(true)}
-              title="进入本地洗点草稿，重配确认生效后才消耗 1 张洗点券（对对手完全保密）"
-            >
-              <RespecTicketIcon size={14} color="#ffffff" />{' '}
-              {pendingRespecOpId ? '洗点中...' : `洗点券 ×${selfPriv.respecCoupons}`}
-            </button>
-          )}
-
           <PrepCountdown
             phaseEndsAt={room.phaseEndsAt}
             alive={alive}
@@ -728,8 +728,9 @@ export const PrepView: React.FC<PrepViewProps> = ({
             available={available}
           />
 
+          <span className="prep-mobile-points mono-num">余{available} · 息+{currentInterest}</span>
           <button
-            className={`btn prep-desktop-ready ${isReady ? 'btn-secondary' : 'btn-success'}`}
+            className={`btn prep-ready ${isReady ? 'btn-secondary' : 'btn-success'}`}
             disabled={readyDisabled}
             onClick={() => onSetReady(!isReady, room.round, selfPriv.buildVersion)}
           >
@@ -864,8 +865,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
       <div className="prep-grid">
         {/* Left: 10-Attribute & 30 Badges Builder (Compact 2x5 Grid on Desktop) */}
         <div
-          className={`panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}
-          style={{ gap: 10, padding: 14 }}
+          className={`panel-card prep-builder ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}
         >
           <div className="panel-title" style={{ justifyContent: 'space-between', width: '100%' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -1184,63 +1184,6 @@ export const PrepView: React.FC<PrepViewProps> = ({
             {standingsPanel}
           </div>
         </div>
-      </div>
-
-      {/* Fixed Mobile Bottom Action Bar */}
-      <div className="prep-mobile-bottom-bar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <PrepCountdown
-            phaseEndsAt={room.phaseEndsAt}
-            alive={alive}
-            isReady={isReady}
-            available={available}
-            compact
-          />
-          <span
-            className="mono-num"
-            style={{
-              fontSize: 11.5,
-              fontWeight: 800,
-              color: currentInterest > 0 ? '#b45309' : '#047857',
-              background: currentInterest > 0 ? 'rgba(245,158,11,0.14)' : 'rgba(5,150,105,0.1)',
-              padding: '3px 7px',
-              borderRadius: 4,
-            }}
-          >
-            余{available} · 息+{currentInterest}
-          </span>
-          {undoStack.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={!canEdit}
-              onClick={handleUndoStep}
-              style={{ padding: '5px 8px' }}
-            >
-              <Undo2 size={13} />
-            </button>
-          )}
-          {hasRoundEdits && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={!canEdit}
-              onClick={handleRevertRoundPoints}
-              style={{ padding: '5px 8px' }}
-            >
-              撤本轮
-            </button>
-          )}
-        </div>
-        <button
-          type="button"
-          className={`btn ${isReady ? 'btn-secondary' : 'btn-success'}`}
-          disabled={readyDisabled}
-          onClick={() => onSetReady(!isReady, room.round, selfPriv.buildVersion)}
-        >
-          <CheckCircle2 size={15} />
-          {!isConnected ? '重连中...' : pendingBuildOpId ? '同步中...' : isReady ? `已准备 (${readyHumans}/${activeHumans.length})` : '准备完毕'}
-        </button>
       </div>
 
       {/* Desktop Badge Hover / Focus Micro-Animation Popover */}

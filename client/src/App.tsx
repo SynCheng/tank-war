@@ -14,7 +14,8 @@ import { PrepView, type OpponentWatchNote } from './components/PrepView';
 import { BattleView } from './components/BattleView';
 import { RoundSummaryView } from './components/RoundSummaryView';
 import { MatchEndView } from './components/MatchEndView';
-import { RulesFabAndModal } from './components/RulesModal';
+import { RulesButton, RulesContext } from './components/RulesButton';
+import { RulesModal } from './components/RulesModal';
 
 export default function App() {
   const [room, setRoom] = useState<RoomStatePayload | null>(null);
@@ -25,6 +26,9 @@ export default function App() {
   const [rulesOpen, setRulesOpen] = useState(false);
   const errorTimerRef = useRef<number | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
+
+  // A new timed stage must never start behind the rulebook.
+  useEffect(() => setRulesOpen(false), [room?.phase]);
 
   const initialRoomCode = (() => {
     const params = new URLSearchParams(window.location.search);
@@ -186,7 +190,7 @@ export default function App() {
   };
 
   return (
-    <div className="app-shell">
+    <RulesContext.Provider value={setRulesOpen}>
       {connStatus === 'reconnecting' && room && (
         <div
           className="toast-error"
@@ -348,13 +352,13 @@ export default function App() {
         />
       )}
 
-      <RulesFabAndModal
+      {!room && <RulesButton home />}
+      <RulesModal
         open={rulesOpen}
         onOpenChange={setRulesOpen}
         phase={room?.phase}
         phaseEndsAt={room?.phaseEndsAt}
-        inRoom={Boolean(room)}
       />
-    </div>
+    </RulesContext.Provider>
   );
 }

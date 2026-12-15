@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ATTR_KEYS,
   ATTRIBUTES_META,
@@ -21,34 +21,29 @@ import {
 
 type RuleTab = 'flow' | 'badges' | 'events' | 'economy';
 
-interface RulesFabAndModalProps {
-  open?: boolean;
-  onOpenChange?: (next: boolean) => void;
+interface RulesModalProps {
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
   phase?: RoomPhase;
   phaseEndsAt?: number;
-  inRoom?: boolean;
 }
 
-export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
-  open: controlledOpen,
-  onOpenChange,
+export const RulesModal: React.FC<RulesModalProps> = ({
+  open,
+  onOpenChange: setOpen,
   phase,
   phaseEndsAt,
-  inRoom = false,
 }) => {
-  const [internalOpen, setInternalOpen] = useState(false);
-  const open = controlledOpen ?? internalOpen;
-  const setOpen = (next: boolean) => {
-    setInternalOpen(next);
-    onOpenChange?.(next);
-  };
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<RuleTab>('flow');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Automatically close rules modal on phase change so timed stages are never blocked
-  useEffect(() => {
-    setOpen(false);
-  }, [phase]);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [open]);
 
   useEffect(() => {
     if (!open || !phaseEndsAt || (phase !== 'prep' && phase !== 'round_end')) return;
@@ -57,41 +52,20 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
     return () => window.clearInterval(id);
   }, [open, phase, phaseEndsAt]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open]);
-
   const secsLeft =
     phaseEndsAt && (phase === 'prep' || phase === 'round_end')
       ? Math.max(0, Math.ceil((phaseEndsAt - nowMs) / 1000))
       : null;
 
   return (
-    <>
-      <button
-        type="button"
-        className={`rules-fab ${inRoom ? 'in-room' : ''}`}
-        onClick={() => setOpen(true)}
-        title="查看完整游戏规则"
-        aria-label="查看游戏规则"
-      >
-        <span className="rules-fab-inner">
-          <BookOpen size={16} />
-          <span className="rules-fab-text">游戏规则</span>
-        </span>
-      </button>
-
+    <dialog
+      ref={dialogRef}
+      className="rules-dialog"
+      aria-label="游戏规则手册"
+      onCancel={() => setOpen(false)}
+      onClick={() => setOpen(false)}
+    >
       {open && (
-        <div className="modal-backdrop" onClick={() => setOpen(false)}>
           <div className="rules-modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="rules-modal-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -142,6 +116,7 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
               <button
                 type="button"
                 className={`rules-tab-btn ${tab === 'flow' ? 'active' : ''}`}
+                aria-pressed={tab === 'flow'}
                 onClick={() => setTab('flow')}
               >
                 <Swords size={14} /> 核心流程
@@ -149,6 +124,7 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
               <button
                 type="button"
                 className={`rules-tab-btn ${tab === 'badges' ? 'active' : ''}`}
+                aria-pressed={tab === 'badges'}
                 onClick={() => setTab('badges')}
               >
                 <Award size={14} /> 十维与 30 徽章
@@ -156,6 +132,7 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
               <button
                 type="button"
                 className={`rules-tab-btn ${tab === 'events' ? 'active' : ''}`}
+                aria-pressed={tab === 'events'}
                 onClick={() => setTab('events')}
               >
                 <Flame size={14} /> 战场事件
@@ -163,13 +140,14 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
               <button
                 type="button"
                 className={`rules-tab-btn ${tab === 'economy' ? 'active' : ''}`}
+                aria-pressed={tab === 'economy'}
                 onClick={() => setTab('economy')}
               >
                 <Layers size={14} /> 扣血与点数
               </button>
             </div>
 
-            <div className="rules-modal-body">
+            <div className="rules-modal-body" key={tab}>
               {tab === 'flow' && (
                 <div className="rules-section-stack">
                   <div className="rules-block">
@@ -351,8 +329,7 @@ export const RulesFabAndModal: React.FC<RulesFabAndModalProps> = ({
               )}
             </div>
           </div>
-        </div>
       )}
-    </>
+    </dialog>
   );
 };

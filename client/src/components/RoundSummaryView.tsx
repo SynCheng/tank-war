@@ -563,10 +563,13 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
       )}
 
       {/* Full Round Table */}
-      <div className="panel-card">
-        <div className="panel-title">本回合完整战报</div>
-        <div className="summary-table-wrap">
-          <table className="summary-table">
+      <div className="panel-card round-report">
+        <div className="panel-title">
+          本回合完整战报
+          <span className="report-scroll-hint">左右滑动查看更多 →</span>
+        </div>
+        <div className="summary-table-wrap" tabIndex={0} role="region" aria-label="完整战报，可横向滚动">
+          <table className="summary-table" aria-label="本回合完整战报">
             <thead>
               <tr>
                 <th>顺位</th>

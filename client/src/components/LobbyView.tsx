@@ -8,6 +8,7 @@ import {
   TEAM_META,
 } from '@tank-war/shared';
 import { Bot, Check, Copy, Crown, LogOut, Play, Settings, Trash2, Users } from 'lucide-react';
+import { RulesButton } from './RulesButton';
 import { MiniTankSvg } from './BlueprintIcons';
 
 const AI_DIFF_SUMMARY: Record<string, string> = {
@@ -101,7 +102,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   };
 
   const startBlockReason = tooFewActive
-    ? `至少需要 ${GAME_CONSTANTS.MIN_PLAYERS} 台在线坦克或 AI（当前可用 ${activeRoster.length}）`
+    ? `还差 ${GAME_CONSTANTS.MIN_PLAYERS - activeRoster.length} 人即可开赛，邀请好友或添加 AI`
     : teamNotReady
       ? '组队模式至少需要 2 支有在线成员的队伍'
       : undefined;
@@ -109,19 +110,20 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   return (
     <div className="lobby-container">
       <div className="lobby-topbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+        <div className="lobby-invite">
           <div className="room-code-pill">
             <span style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 700 }}>房间号</span>
             <span className="room-code-text">{room.roomCode}</span>
           </div>
-          <button className="btn btn-secondary btn-sm" onClick={copyInviteLink}>
+          <button className="btn btn-secondary btn-sm" onClick={copyInviteLink} aria-live="polite">
             {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
-            {copied ? '已复制邀请链接' : '复制好友邀请链接'}
+            {copied ? '链接已复制' : '复制邀请链接'}
           </button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button className="btn btn-danger btn-sm" onClick={onLeave}>
+        <div className="lobby-actions">
+          <RulesButton />
+          <button className="btn btn-secondary btn-sm" onClick={onLeave}>
             <LogOut size={14} /> 离开房间
           </button>
           {isHost && (
@@ -157,17 +159,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       )}
 
       {isHost && startBlockReason && (
-        <div
-          style={{
-            background: 'rgba(217, 119, 6, 0.1)',
-            border: '1px solid rgba(217, 119, 6, 0.35)',
-            color: '#92400e',
-            borderRadius: 5,
-            padding: '9px 14px',
-            fontSize: 13,
-            fontWeight: 700,
-          }}
-        >
+        <div className="lobby-start-hint" role="status">
           {startBlockReason}
         </div>
       )}
@@ -229,8 +221,8 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               const isOfflineHuman = !p.isBot && !p.connected;
               const seatLabel = String(idx + 1).padStart(2, '0');
               return (
-                <div key={p.id} className={`roster-row ${isOfflineHuman ? 'offline' : ''}`}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div key={p.id} className={`roster-row ${isOfflineHuman ? 'offline' : ''} ${p.id === room.selfId ? 'self' : ''}`}>
+                  <div className="roster-player">
                     <MiniTankSvg
                       color={p.color}
                       size={36}
@@ -250,7 +242,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div className="roster-actions">
                     {room.config.mode === 'team' && (
                       <div className="pill-group">
                         {TEAM_META.slice(0, room.config.teamCount).map((tm) => {
@@ -260,10 +252,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                             <button
                               key={tm.teamId}
                               className="btn btn-sm"
+                              aria-pressed={active}
                               disabled={!canSwitch}
                               onClick={() => onSetTeam(p.id, tm.teamId)}
                               style={{
-                                padding: '4px 9px',
                                 background: active ? tm.color : 'var(--bg-surface)',
                                 color: active ? '#fff' : 'var(--text-secondary)',
                                 border: `1px solid ${active ? tm.color : 'var(--border-strong)'}`,
@@ -280,7 +272,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                       <button
                         className="btn btn-danger btn-sm"
                         onClick={() => onRemoveBot(p.id)}
-                        title="移除该电脑 AI"
+                        title="移除该电脑 AI" aria-label={`移除 AI ${p.name}`}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -292,21 +284,12 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           </div>
 
           {isHost && room.players.length < GAME_CONSTANTS.MAX_PLAYERS && (
-            <div
-              style={{
-                borderTop: '1px solid var(--border)',
-                paddingTop: 12,
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: 8,
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                电脑 AI 以匿名编号出战，流派与加点全程保密
-              </span>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <div className="lobby-bots">
+              <span>AI 匿名出战，流派与加点保密</span>
+              <div className="lobby-bot-actions">
+                <button className="btn btn-secondary btn-sm" onClick={onAddBot}>
+                  <Bot size={16} /> +1 AI
+                </button>
                 {activeRoster.length < 4 && (
                   <button className="btn btn-secondary btn-sm" onClick={() => fillBotsTo(4)}>
                     补到 4 人
@@ -322,16 +305,13 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     补到 8 人
                   </button>
                 )}
-                <button className="btn btn-secondary btn-sm" onClick={() => onAddBot()}>
-                  <Bot size={15} /> +1 AI
-                </button>
               </div>
             </div>
           )}
         </div>
 
         {/* Room Settings Panel */}
-        <div className="panel-card">
+        <div className="panel-card lobby-settings">
           <div className="panel-title">
             <Settings size={18} color="#2563eb" /> {isHost ? '房间规则配置' : '当前房规摘要'}
           </div>
@@ -342,13 +322,13 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 <label className="field-label">对战模式</label>
                 <div className="pill-group">
                   <button
-                    className={`capsule-btn ${room.config.mode === 'ffa' ? 'active' : ''}`}
+                    className="capsule-btn" aria-pressed={room.config.mode === 'ffa'}
                     onClick={() => onUpdateConfig({ mode: 'ffa' })}
                   >
                     自由混战 (FFA)
                   </button>
                   <button
-                    className={`capsule-btn ${room.config.mode === 'team' ? 'active' : ''}`}
+                    className="capsule-btn" aria-pressed={room.config.mode === 'team'}
                     onClick={() => onUpdateConfig({ mode: 'team' })}
                   >
                     组队对抗 (Team)
@@ -363,7 +343,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     {[2, 3, 4].map((n) => (
                       <button
                         key={n}
-                        className={`capsule-btn ${room.config.teamCount === n ? 'active' : ''}`}
+                        className="capsule-btn" aria-pressed={room.config.teamCount === n}
                         onClick={() => onUpdateConfig({ teamCount: n })}
                       >
                         {n} 支队伍
@@ -379,7 +359,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   {[15, 25, 35, 45].map((sec) => (
                     <button
                       key={sec}
-                      className={`capsule-btn ${room.config.prepDurationSec === sec ? 'active' : ''}`}
+                      className="capsule-btn" aria-pressed={room.config.prepDurationSec === sec}
                       onClick={() => onUpdateConfig({ prepDurationSec: sec })}
                     >
                       {sec} 秒
@@ -397,7 +377,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     return (
                       <button
                         key={diff}
-                        className={`capsule-btn ${active ? 'active' : ''}`}
+                        className="capsule-btn" aria-pressed={active}
                         onClick={() => onUpdateConfig({ aiDifficulty: diff })}
                       >
                         {meta.name}
@@ -415,13 +395,13 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   <label className="field-label">洗点宝箱归属</label>
                   <div className="pill-group">
                     <button
-                      className={`capsule-btn ${!room.config.respecChestForTeam ? 'active' : ''}`}
+                      className="capsule-btn" aria-pressed={!room.config.respecChestForTeam}
                       onClick={() => onUpdateConfig({ respecChestForTeam: false })}
                     >
                       开启者个人获得
                     </button>
                     <button
-                      className={`capsule-btn ${room.config.respecChestForTeam ? 'active' : ''}`}
+                      className="capsule-btn" aria-pressed={room.config.respecChestForTeam}
                       onClick={() => onUpdateConfig({ respecChestForTeam: true })}
                     >
                       全队每人获得
@@ -465,7 +445,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   fontWeight: 700,
                 }}
               >
-                等待房主开始比赛…{room.config.mode === 'team' ? '（可在左侧切换自己的队伍）' : ''}
+                等待房主开始比赛…{room.config.mode === 'team' ? '（可在参赛编队中切换队伍）' : ''}
               </div>
             </>
           )}
