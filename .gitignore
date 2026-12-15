@@ -13,5 +13,6 @@ dist
 
 # Local review/optimization notes & large source artwork
 Tank War.png
+docs/reviews/
 TankWar-*.md
 tankwar-optimization-guide.md
