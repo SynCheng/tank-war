@@ -4,6 +4,16 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.1] - 2026-12-15
+
+### Added
+- **Linux VPS Deployment Kit (`deploy/`)**: Added one-click Linux deployment/update script (`deploy/deploy.sh`), `systemd` service template (`deploy/tank-war.service`), Caddy HTTPS/WebSocket reverse-proxy template (`deploy/Caddyfile`), and deployment guide (`deploy/README.md`).
+- **Inline Rules Button & Context (`RulesButton`)**: Moved the in-room rules trigger inline into the Lobby, Stage Timeline, Prep Spectator, and Match End headers while keeping the floating button on the Home screen.
+
+### Changed
+- **Home & Cross-Stage UI Polish**: Redesigned the Home screen with a custom geometric `TankWordmark` SVG header, one-click quick-mode presets (`4/6/8 FFA`, `2v2 Team`), and a pause/resume toggle for the live background battle simulation.
+- **Native `<dialog>` Rules Modal & Responsive Layouts**: Migrated `RulesModal` to a native `<dialog>` element that automatically closes on phase transitions, refined Lobby/Prep/Round Summary responsive layout & horizontal table scroll affordances, and organized local review reports under `docs/reviews/`.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added
