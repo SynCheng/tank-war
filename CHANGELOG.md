@@ -4,6 +4,17 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.0] - 2026-12-16
+
+### Added
+- **Chain Energy Canisters Arena Rule (`energy_canisters`, `#14` & `#18`)**: Added the 6th special shifting-arena mechanic—3 verified destructible plasma canisters per map that enter an irreversible `0.65s` priming telegraph on bullet hit, detonate in an `88px` radius (`24` damage, `0.55×` repeat-hit decay), and trigger up to 2-hop chain explosions (`0.28s` stagger). Includes Team mode accident attribution (`hazard` on friendly-fire blast), AI blast avoidance + opportunistic enemy-near-canister detonation, and a rebalanced 20-map pool (`3 absorber + 3 overload + 3 fragile + 2 portal + 2 boost + 2 canisters + 5 classic = strict 25% classic`).
+- **Optional 3-Second Highlight Replay (`client/src/game/arena/highlightBuffer.ts`, `HighlightReplayCard.tsx`)**: Server-side weighted highlight selector picks 1 verifiable moment per round (`low_hp_clutch`, `bastion_comeback`, `self_ricochet`, `hazard_reversal`, `triple_ricochet`, `posthumous_kill`) while the client records a zero-extra-bandwidth 15Hz ring buffer (~6s) for a collapsible mini-canvas replay (`1× / 0.5×` slow-mo) on Round Summary with graceful text-only fallback on reconnect.
+- **Leader Bounty Mutator (`bounty_hunt`)**: Opt-in party mutator (OFF in Classic/Turbo for zero competitive regression; ON in `欢乐派对` FFA) activating on Round 4+ when ≥ 4 FFA players are alive and the leader's normalized progress gap is ≥ `0.09` (auto-closes at ≤ 2 players). Adds `追悬赏` (`bounty`) to `BrainStrategy.targetPriority` (weighted within `≤ 260px`) and rewards the bounty killer with an instant one-time tactical surge (full ammo + `30` 10s temp shield + `25%` HP heal, zero permanent points).
+- **Host Party Mutators & 3 One-Click Presets (`shared/src/partyMutators.ts`)**: Added `classic`, `turbo`, and `party` presets across Home Quick Solo and Lobby Room Settings plus a collapsible 8-mutator panel (max 2 active, server/client conflict validation): `bounty_hunt`, `supply_fiesta`, `fragile_world`, `chaos_arenas`, `mirror_opening`, `rapid_poison`, `tactical_night`, and `one_life`.
+
+### Changed
+- **7-Arena Benchmark Coverage (`server/src/perfBench.ts`, `server/src/balanceBench.ts`)**: Extended 8-player tick/packet benchmarks and stance/opening matrices to cover all 7 arena rules (`energy_canisters` included; `avg 0.237ms / P95 0.686ms / P99 1.013ms`, public snapshot `avg 5,571B`, `battle:private` push rate `3.34%`).
+
 ## [1.4.0] - 2026-12-16
 
 ### Added
