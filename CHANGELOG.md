@@ -4,6 +4,22 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.0] - 2026-12-16
+
+### Added
+- **Three New Shifting Arena Mechanics & `3×5 + 5` Map Pool Rebalance (`shared/src/arenaRules.ts`, `server/src/engine/arenaEvents.ts`)**: Rebalanced all 20 deterministic mazes into 5 special rules × 3 maps each (15%) plus 5 classic pure-ricochet arenas (25%), while keeping `ArenaPreviewCard` minimaps and tactical tips in sync:
+  - **Fragile Walls (3 maps: `#07/#16/#19`)**: Central load-bearing interior walls show 2-stage crack fractures and crumble on the 3rd normal shell hit (Firepower 9 `Wall Breaker` still breaches in 1 hit), dynamically opening corridors mid-battle.
+  - **One-Way Portals (3 maps: `#09/#15/#18`)**: Public directed flank-to-opposite-quadrant tank warp pads with a `6.0s` personal cooldown, exit occupancy guard, 3-segment admissible A* portal routing, and client teleport snap guard (zero cross-wall lerp stretch).
+  - **Directional Boost Pads (3 maps: `#03/#05/#14`)**: Dual verified open-corridor lanes offering a capped forward speed floor (`195–235 px/s`, helping heavier builds contest mid-map without runaway mobility scaling), `0.85×` reverse drag, and `0.68× / 1.15×` pathfinding edge costs.
+- **One-Time Tactical Pickups (`server/src/engine/tacticalPickups.ts`, `client/src/game/arena/drawArenaPickups.ts`)**: R2+ non-final-duel battles spawn up to 1 contestable tactical supply crate (`15–19s`) with a `2.5s` public drop warning, `1.4s` capture (pauses when contested, zero permanent points), and anti-snowball fair placement that resists leader monopoly—granting **Overload Shield** (`+30` 10s temp shield), **Emergency Resupply** (full ammo + `35%` faster reload for 6s), or **Pulse Core** (auto 85px local bullet-clear on close threat).
+- **Unified Single-Slot Round Tactical Modules (`shared/src/tacticalModules.ts`)**: R2+ prep offers 2 temporary single-round runtime triggers (1 arena counterplay + 1 general tactical; zero attribute mutation) directly below the arena preview; trailing players—judged by combined Commander HP and cumulative earned points so banking cannot game the offer—receive a 3rd comeback option (`3-pick-1`). `Pro` / `All-Star` / `HoF` bots now adapt builds, stances, and module picks across all 5 special arena rules.
+- **Turbo Mode (`pace: 'classic' | 'turbo'`)**: One-click toggle on Home Quick Solo and Lobby Room Settings providing `60 HP`, `15` opening points, `+3` base points/round, `20s` R1 / `15s` subsequent prep, and `5s` round summary for ~6–8 minute matches that still reach Hall of Fame badges.
+- **8-Player Performance & Packet Benchmark (`server/src/perfBench.ts`)**: Added automated benchmark measuring 8-player tick CPU P95/P99, shared public JSON payload size, differential `battle:private` rate, and zero-stuck invariants across all 6 arena rules.
+
+### Changed
+- **30Hz Public Snapshot & Differential `battle:private` Split**: Separated private battle state (`selfIntentHint`, `selfDeathRecap`, `prophetHints`, `pickupRadarHint`, `activeModule`) into a low-frequency on-change `battle:private` channel across both Node.js and Cloudflare Durable Objects (`TankRoomDO`), enabling true `1× JSON.stringify` + `N× sendRaw` 30Hz public broadcast (cutting private pushes from `99.84%` to `~3.1%` and reducing average public snapshot size to `~5.5 KB`).
+- **Expanded Economy & Balance Harnesses**: Updated `balanceBench.ts` with a 6-arena crossover win-rate matrix and upgraded `econBench.ts` to evaluate both Classic (`100 HP`) and Turbo (`60 HP`) matches alongside comeback and pickup-monopoly metrics.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added
