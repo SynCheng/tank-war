@@ -58,7 +58,7 @@ export interface BadgeDef {
 
 export type PrimaryGoal = 'capture' | 'hunt' | 'treasure' | 'balanced';
 export type EngageStance = 'rush' | 'kite' | 'ricochet' | 'stealth';
-export type TargetPriority = 'nearest' | 'low_hp' | 'capturing';
+export type TargetPriority = 'nearest' | 'low_hp' | 'capturing' | 'bounty';
 export type LowHpReaction = 'survive' | 'berserk' | 'suicide_cap';
 export type TeamSynergy = 'group' | 'split';
 
@@ -73,6 +73,18 @@ export interface BrainStrategy {
 export type GameMode = 'ffa' | 'team';
 
 export type GamePace = 'classic' | 'turbo';
+
+export type RoomPresetId = 'classic' | 'turbo' | 'party';
+
+export type PartyMutatorId =
+  | 'bounty_hunt'
+  | 'fragile_world'
+  | 'supply_fiesta'
+  | 'mirror_opening'
+  | 'rapid_poison'
+  | 'chaos_arenas'
+  | 'one_life'
+  | 'tactical_night';
 
 export type AiDifficulty = 'rookie' | 'pro' | 'all_star' | 'hof';
 
@@ -91,6 +103,8 @@ export type AiPersonaId =
 export interface RoomConfig {
   mode: GameMode;
   pace: GamePace;
+  preset?: RoomPresetId;
+  mutators?: PartyMutatorId[];
   prepDurationSec: number;
   respecChestForTeam: boolean;
   teamCount: number; // 2, 3, or 4
@@ -280,6 +294,35 @@ export interface ObservedPublicClue {
   tag: string;
 }
 
+export interface BountyInfo {
+  targetId: string;
+  targetName: string;
+  targetColor: string;
+  reason: string;
+}
+
+export type RoundHighlightKind =
+  | 'low_hp_clutch'
+  | 'bastion_comeback'
+  | 'self_ricochet'
+  | 'hazard_reversal'
+  | 'triple_ricochet'
+  | 'posthumous_kill';
+
+export interface RoundHighlightMeta {
+  kind: RoundHighlightKind;
+  weight: number;
+  title: string;
+  subtitle: string;
+  timestampSec: number;
+  actorId: string;
+  actorName: string;
+  actorColor: string;
+  victimName?: string;
+  bounces?: number;
+  tracePoints?: Array<{ x: number; y: number }>;
+}
+
 export interface RoomStatePayload {
   roomCode: string;
   phase: RoomPhase;
@@ -295,6 +338,8 @@ export interface RoomStatePayload {
   pendingDraftStrategy?: BrainStrategy;
   currentMazeId?: number;
   nextArena?: ArenaPreview;
+  activeBounty?: BountyInfo;
+  mirrorOpeningLocked?: boolean;
   lastRoundSummary?: RoundSummary;
   champion?: {
     isTeam: boolean;
@@ -339,7 +384,27 @@ export type ArenaRuleId =
   | 'overload_zones'
   | 'fragile_walls'
   | 'one_way_portals'
-  | 'boost_pads';
+  | 'boost_pads'
+  | 'energy_canisters';
+
+export interface EnergyCanisterAnchor {
+  id: string;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface EnergyCanisterSnap {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+  state: 'intact' | 'primed';
+  progress: number; // 0..1 while primed
+  chainDepth: number;
+}
 
 export interface OverloadZoneAnchor {
   id: string;
@@ -390,6 +455,7 @@ export interface ArenaPreview {
   fragileWallIds?: string[];
   portals?: PortalPairAnchor[];
   boostPads?: BoostPadAnchor[];
+  energyCanisters?: EnergyCanisterAnchor[];
   announcedForRound: number;
 }
 
@@ -590,7 +656,10 @@ export type VfxType =
   | 'portal_warp'
   | 'pickup_collect'
   | 'pulse_clear'
-  | 'commander_order';
+  | 'commander_order'
+  | 'canister_prime'
+  | 'canister_blast'
+  | 'bounty_claim';
 
 export interface VfxEvent {
   id: number;
@@ -623,13 +692,14 @@ export type KillCause =
   | 'mine'
   | 'turret'
   | 'sniper'
-  | 'hazard';
+  | 'hazard'
+  | 'canister';
 
 export interface KillFeedItem {
   id: number;
   text: string;
   color: string;
-  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard' | 'pickup' | 'order';
+  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard' | 'pickup' | 'order' | 'bounty';
   actorId?: string;
   targetId?: string;
   cause?: KillCause;
@@ -683,6 +753,8 @@ export interface BattleSnapshot {
   arenaRuleId?: ArenaRuleId;
   overloadZones?: OverloadZoneSnap[];
   fragileWallHits?: Record<string, number>;
+  canisters?: EnergyCanisterSnap[];
+  bountyTargetId?: string;
   scheduleTier?: BattleScheduleTier;
   width: number;
   height: number;
@@ -785,6 +857,7 @@ export interface RoundSummary {
   winnerColor: string;
   mvp?: RoundAwardInfo;
   svp?: RoundAwardInfo;
+  highlight?: RoundHighlightMeta;
   placements: RoundPlacementEntry[];
 }
 

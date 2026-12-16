@@ -6,6 +6,7 @@ import {
   type BadgeId,
   type BattleEventSchedule,
   type BattleSnapshot,
+  BOUNTY_CONSTANTS,
   type BrainStrategy,
   type BulletSnap,
   type BulletSubEvent,
@@ -19,6 +20,7 @@ import {
   type CommanderOrderRuntimeSnap,
   type ComputedTankStats,
   computeTankStats,
+  ENERGY_CANISTER_CONSTANTS,
   type FinalKillTrace,
   GAME_CONSTANTS,
   type GameMode,
@@ -33,7 +35,9 @@ import {
   OVERLOAD_ZONE_CONSTANTS,
   type OverloadZonePhase,
   type OverloadZoneSnap,
+  type PartyMutatorId,
   type ProphetHint,
+  type RoundHighlightMeta,
   type SelfBadgeImpact,
   type SelfDeathDamageEntry,
   type SelfDeathRecap,
@@ -364,6 +368,7 @@ export interface BattleResult {
   publicClues: ObservedPublicClue[];
   tacticalPickupCollectorId?: string;
   tacticalPickupKind?: TacticalPickupKind;
+  highlight?: RoundHighlightMeta;
 }
 
 const WALL_HALF = GAME_CONSTANTS.WALL_THICKNESS / 2;
@@ -382,6 +387,11 @@ export class BattleSimulation {
   private readonly destroyedWalls = new Set<string>();
   private readonly absorberWalls = new Set<string>();
   private readonly overloadZones: OverloadZoneEntity[] = [];
+  private readonly mutators = new Set<PartyMutatorId>();
+  private readonly bountyTargetId: string | null;
+  private bountyClaimed = false;
+  private readonly canisterChainHits = new Map<string, number>();
+  private bestHighlight: RoundHighlightMeta | null = null;
 
   private readonly tanks: TankEntity[] = [];
   private readonly tankById = new Map<string, TankEntity>();
@@ -433,25 +443,46 @@ export class BattleSimulation {
     mode: GameMode,
     maze: MazeDef,
     participants: SimParticipant[],
-    options?: { isGuaranteedFinalDuel?: boolean },
+    options?: {
+      isGuaranteedFinalDuel?: boolean;
+      mutators?: readonly PartyMutatorId[];
+      bountyTargetId?: string | null;
+    },
   ) {
     this.round = round;
     this.mode = mode;
     this.maze = maze;
     this.isGuaranteedFinalDuel = Boolean(options?.isGuaranteedFinalDuel);
+    if (options?.mutators) {
+      for (const m of options.mutators) this.mutators.add(m);
+    }
+    this.bountyTargetId = options?.bountyTargetId ?? null;
     this.schedule = getBattleEventSchedule(
       round,
       mode,
       participants.length,
       this.isGuaranteedFinalDuel,
     );
-    this.effectivePoisonStartSec = this.schedule.poisonStartSec;
+    this.effectivePoisonStartSec = this.mutators.has('rapid_poison')
+      ? Math.max(8, Math.round(this.schedule.poisonStartSec * 0.6))
+      : this.schedule.poisonStartSec;
     this.nextNormalCpTime = this.schedule.firstNormalSec;
     this.pathfinder = new MazePathfinder(maze);
 
     const arenaCfg = getArenaRuleConfig(maze.id);
     this.arenaRuleId = arenaCfg.ruleId;
     this.arenaEvents = new ArenaEventsController(maze, arenaCfg);
+    for (const wid of arenaCfg.absorberWallIds) {
+      this.absorberWalls.add(wid);
+    }
+    if (this.mutators.has('fragile_world')) {
+      const extraFragile = maze.walls
+        .filter((w) => w.destructible && !this.absorberWalls.has(w.id) && !this.arenaEvents.isFragileWall(w.id))
+        .filter((_, idx) => (idx + round) % 4 === 0)
+        .slice(0, 8)
+        .map((w) => w.id);
+      this.arenaEvents.addExtraFragileWalls(extraFragile);
+    }
     this.pathfinder.setBoostPads(arenaCfg.boostPads);
     this.pathfinder.setPortals(arenaCfg.portals);
     this.tacticalPickups = new TacticalPickupController(
@@ -461,10 +492,8 @@ export class BattleSimulation {
       maze,
       arenaCfg,
       this.pathfinder,
+      { supplyFiesta: this.mutators.has('supply_fiesta') },
     );
-    for (const wid of arenaCfg.absorberWallIds) {
-      this.absorberWalls.add(wid);
-    }
     for (const oz of arenaCfg.overloadZones) {
       this.overloadZones.push({
         id: oz.id,
@@ -878,8 +907,9 @@ export class BattleSimulation {
     // Soft tank-to-tank separation
     this.resolveTankPairCollisions();
 
-    // 2b. Update Overload Floor zones (dwell -> irreversible warning -> blast -> cooldown)
+    // 2b. Update Overload Floor zones & Chain Energy Canisters
     this.updateOverloadZones(dt);
+    this.updateEnergyCanisters(dt);
 
     // 3. Update bullets (continuous wall sweep, ricochet, magnetic curve, wall break, tank/turret hits)
     this.updateBullets(dt);
@@ -1105,7 +1135,8 @@ export class BattleSimulation {
       }
       const pElapsed = this.elapsedSec - this.effectivePoisonStartSec;
       const lullBoost = this.elapsedSec - this.lastCombatOrCapSec >= 6.5 ? 1.25 : 1.0;
-      const shrinkProgress = clamp((pElapsed * lullBoost) / 30, 0, 1);
+      const rapidBoost = this.mutators.has('rapid_poison') ? 1.3 : 1.0;
+      const shrinkProgress = clamp((pElapsed * lullBoost * rapidBoost) / 30, 0, 1);
       this.poisonCurrentRadius = this.poisonMaxRadius * (1 - shrinkProgress);
       if (pElapsed < 10) this.poisonDps = 8;
       else if (pElapsed < 20) this.poisonDps = 15;
@@ -1655,9 +1686,25 @@ export class BattleSimulation {
         score += (1 - e.hp / e.maxHp) * 420;
       } else if (prio === 'capturing') {
         if (isCapping) score += 520;
+      } else if (prio === 'bounty') {
+        if (this.bountyTargetId && !this.bountyClaimed && e.id === this.bountyTargetId && d <= 260) {
+          score += 380;
+        } else {
+          score += (1 - e.hp / e.maxHp) * 180 - d * 0.35;
+        }
       } else {
         // nearest
         score -= d * 0.5;
+      }
+      // Mild general incentive to challenge visible leader bounty within reasonable distance
+      if (
+        prio !== 'bounty' &&
+        this.bountyTargetId &&
+        !this.bountyClaimed &&
+        e.id === this.bountyTargetId &&
+        d <= 220
+      ) {
+        score += 65;
       }
       // High-tier AI actively prioritizes interrupting enemies capturing checkpoints
       if (isCapping) {
@@ -1935,6 +1982,18 @@ export class BattleSimulation {
                   : 460;
               options.push({ pos: escapePos, score: evadeScore, intent: '撤离过载区' });
             }
+          }
+        }
+      }
+
+      // Primed Energy Canister evacuation (reuses unified tactical retreat, zero separate state machine)
+      const primedCanisters = this.arenaEvents.getPrimedCanisters();
+      if (primedCanisters.length > 0) {
+        for (const pc of primedCanisters) {
+          const dCan = dist(tank.x, tank.y, pc.x, pc.y);
+          if (dCan <= ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS + tank.effectiveRadius * 0.6) {
+            const escPos = this.pickTacticalRetreatPos(tank, pc, false, 145);
+            options.push({ pos: escPos, score: 1020, intent: '撤离能量罐' });
           }
         }
       }
@@ -2613,6 +2672,36 @@ export class BattleSimulation {
         if (trPrio > bestShotPriority) {
           bestShotPriority = trPrio;
           chosenAngle = Math.atan2(tr.y - tank.y, tr.x - tank.x);
+        }
+      }
+    }
+
+    // E) Opportunistic Energy Canister detonation when an enemy is right next to an intact canister
+    const intactCanisters = this.arenaEvents.getIntactCanisters();
+    if (intactCanisters.length > 0 && visibleEnemies.length > 0 && tank.ammo > 0) {
+      for (const can of intactCanisters) {
+        const dSelf = dist(tank.x, tank.y, can.x, can.y);
+        if (dSelf <= ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS + 14 || dSelf > 260) continue;
+        const enemyNearCan = visibleEnemies.some(
+          (e) => dist(e.x, e.y, can.x, can.y) <= ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS - 6,
+        );
+        if (!enemyNearCan) continue;
+        if (
+          hasLineOfSight(
+            tank.x,
+            tank.y,
+            can.x,
+            can.y,
+            this.maze.walls,
+            this.destroyedWalls,
+            WALL_HALF,
+          )
+        ) {
+          const canPrio = 185 - dSelf * 0.2;
+          if (canPrio > bestShotPriority) {
+            bestShotPriority = canPrio;
+            chosenAngle = Math.atan2(can.y - tank.y, can.x - tank.x);
+          }
         }
       }
     }
@@ -3403,6 +3492,30 @@ export class BattleSimulation {
           break;
         }
 
+        // Check intact neutral Energy Canisters along segment
+        if (alive && !b.removed && this.arenaEvents.hasCanisters) {
+          const primeEv = this.arenaEvents.hitCanisterByBullet(
+            b.x,
+            b.y,
+            endX,
+            endY,
+            b.radius,
+            b.ownerId,
+          );
+          if (primeEv) {
+            this.lastCombatOrCapSec = this.elapsedSec;
+            this.emitVfx('canister_prime', primeEv.x, primeEv.y, {
+              radius: ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS,
+              color: '#F43F5E',
+              text: '罐体引燃!',
+              actorId: b.ownerId,
+            });
+            alive = false;
+            b.removed = true;
+            break;
+          }
+        }
+
         // Check enemy mini-turret collisions along segment
         if (alive && !b.removed && this.turrets.length > 0) {
           for (let ti = this.turrets.length - 1; ti >= 0; ti--) {
@@ -3944,27 +4057,41 @@ export class BattleSimulation {
     }
   }
 
+  private considerHighlight(candidate: RoundHighlightMeta): void {
+    if (
+      !this.bestHighlight ||
+      candidate.weight > this.bestHighlight.weight ||
+      (candidate.weight === this.bestHighlight.weight &&
+        candidate.timestampSec >= this.bestHighlight.timestampSec)
+    ) {
+      this.bestHighlight = candidate;
+    }
+  }
+
   private applyDamage(
     target: TankEntity,
     amount: number,
     attackerId: string | null,
     source: {
-      kind: 'direct' | 'splash' | 'poison' | 'mine' | 'turret' | 'sniper' | 'hazard';
+      kind: 'direct' | 'splash' | 'poison' | 'mine' | 'turret' | 'sniper' | 'hazard' | 'canister';
       bounces?: number;
       ignoreOverhealShield?: boolean;
       isCrit?: boolean;
       tracePoints?: Array<{ x: number; y: number }>;
+      isTeamAccident?: boolean;
+      accidentTriggerName?: string;
     },
   ): void {
     const isPoison = source.kind === 'poison';
     const isHazard = source.kind === 'hazard';
+    const isCanister = source.kind === 'canister';
     if (!target.alive) return;
     if (!isPoison && target.invulnTimer > 0) return;
 
     let dmg = Math.max(0, amount);
     if (isPoison && target.stats.poisonResistPct > 0) {
       dmg *= 1 - target.stats.poisonResistPct;
-    } else if (!isPoison && !isHazard) {
+    } else if (!isPoison && !isHazard && !isCanister) {
       // Engineering composite armor DR (+0.8%/pt, ignores piercing sniper half)
       if (target.stats.engineeringDamageResistPct > 0) {
         const dr = source.kind === 'sniper'
@@ -4007,32 +4134,52 @@ export class BattleSimulation {
         ? 'poison'
         : isHazard
           ? 'hazard'
-          : attacker && attacker.id === target.id
-            ? source.kind === 'splash'
-              ? 'self_splash'
-              : 'self_ricochet'
-            : source.kind === 'mine'
-              ? 'mine'
-              : source.kind === 'turret'
-                ? 'turret'
-                : source.kind === 'sniper'
-                  ? 'sniper'
-                  : source.kind === 'splash'
-                    ? 'splash'
-                    : (source.bounces ?? 0) >= 1
-                      ? 'ricochet'
-                      : 'direct';
+          : isCanister
+            ? 'canister'
+            : attacker && attacker.id === target.id
+              ? source.kind === 'splash'
+                ? 'self_splash'
+                : 'self_ricochet'
+              : source.kind === 'mine'
+                ? 'mine'
+                : source.kind === 'turret'
+                  ? 'turret'
+                  : source.kind === 'sniper'
+                    ? 'sniper'
+                    : source.kind === 'splash'
+                      ? 'splash'
+                      : (source.bounces ?? 0) >= 1
+                        ? 'ricochet'
+                        : 'direct';
       target.damageLog.push({
         time: this.elapsedSec,
-        sourceId: isPoison ? 'poison' : isHazard ? 'hazard' : (attacker?.id ?? 'unknown'),
+        sourceId: isPoison
+          ? 'poison'
+          : isHazard
+            ? 'hazard'
+            : isCanister && !attacker
+              ? 'canister'
+              : (attacker?.id ?? 'unknown'),
         sourceName: isPoison
           ? '迷宫毒圈'
           : isHazard
             ? '过载地板'
-            : attacker?.id === target.id
-              ? '自身反弹/溅射'
-              : (attacker?.name ?? '未知'),
-        color: isPoison ? '#16A34A' : isHazard ? '#EA580C' : (attacker?.color ?? '#64748b'),
+            : isCanister
+              ? source.isTeamAccident
+                ? `能量罐环境事故(${source.accidentTriggerName ?? '友方'})`
+                : attacker
+                  ? `${attacker.name} 引爆能量罐`
+                  : '连锁能量罐'
+              : attacker?.id === target.id
+                ? '自身反弹/溅射'
+                : (attacker?.name ?? '未知'),
+        color: isPoison
+          ? '#16A34A'
+          : isHazard
+            ? '#EA580C'
+            : isCanister
+              ? '#E11D48'
+              : (attacker?.color ?? '#64748b'),
         amount: totalShownDmg,
         cause: logCause,
       });
@@ -4171,6 +4318,38 @@ export class BattleSimulation {
           targetId: target.id,
           cause: 'hazard',
         });
+        this.considerHighlight({
+          kind: 'hazard_reversal',
+          weight: 90,
+          title: '过载区致命逆转',
+          subtitle: `${target.name} 误入过载地板被当场引爆`,
+          timestampSec: Math.round(this.elapsedSec * 10) / 10,
+          actorId: target.id,
+          actorName: target.name,
+          actorColor: '#EA580C',
+          victimName: target.name,
+        });
+      } else if (isCanister && (!attacker || attacker.id === target.id || source.isTeamAccident)) {
+        target.deathCause = 'canister';
+        const accidentText = source.isTeamAccident
+          ? `${target.name} 卷入能量罐环境事故（${source.accidentTriggerName ?? '友方'}误引）`
+          : `${target.name} 被连锁能量罐炸毁！`;
+        this.addFeed(accidentText, '#E11D48', {
+          kind: 'hazard',
+          targetId: target.id,
+          cause: 'canister',
+        });
+        this.considerHighlight({
+          kind: 'hazard_reversal',
+          weight: 90,
+          title: source.isTeamAccident ? '能量罐意外事故' : '连锁能量罐爆破',
+          subtitle: accidentText,
+          timestampSec: Math.round(this.elapsedSec * 10) / 10,
+          actorId: target.id,
+          actorName: target.name,
+          actorColor: '#E11D48',
+          victimName: target.name,
+        });
       } else if (attacker && attacker.id === target.id) {
         target.selfKilled = true;
         const selfCause: KillCause = source.kind === 'splash' ? 'self_splash' : 'self_ricochet';
@@ -4188,6 +4367,19 @@ export class BattleSimulation {
             bounces,
           },
         );
+        this.considerHighlight({
+          kind: 'self_ricochet',
+          weight: 90,
+          title: selfCause === 'self_splash' ? '高爆乌龙名场面' : '我杀我自己 · 反弹乌龙',
+          subtitle: `${target.name} 发射的炮弹${bounces > 0 ? `经 ${bounces} 次反弹` : ''}精准送走自己`,
+          timestampSec: Math.round(this.elapsedSec * 10) / 10,
+          actorId: target.id,
+          actorName: target.name,
+          actorColor: target.color,
+          victimName: target.name,
+          bounces,
+          tracePoints: source.tracePoints ? [...source.tracePoints] : undefined,
+        });
       } else if (attacker) {
         attacker.killsThisRound++;
         if (bounces >= 2) {
@@ -4203,30 +4395,34 @@ export class BattleSimulation {
           attacker.badgeMetrics.bastionPostKills++;
         }
         const cause: KillCause =
-          source.kind === 'mine'
-            ? 'mine'
-            : source.kind === 'turret'
-              ? 'turret'
-              : source.kind === 'sniper'
-                ? 'sniper'
-                : source.kind === 'splash'
-                  ? 'splash'
-                  : bounces >= 1
-                    ? 'ricochet'
-                    : 'direct';
+          source.kind === 'canister'
+            ? 'canister'
+            : source.kind === 'mine'
+              ? 'mine'
+              : source.kind === 'turret'
+                ? 'turret'
+                : source.kind === 'sniper'
+                  ? 'sniper'
+                  : source.kind === 'splash'
+                    ? 'splash'
+                    : bounces >= 1
+                      ? 'ricochet'
+                      : 'direct';
         target.deathCause = cause;
         const killText =
-          cause === 'mine'
-            ? `${attacker.name} 感应地雷炸毁 ${target.name} (+1点)`
-            : cause === 'turret'
-              ? `${attacker.name} 哨戒炮击毁 ${target.name} (+1点)`
-              : cause === 'sniper'
-                ? `${attacker.name} 狙击光束贯杀 ${target.name} (+1点)`
-                : cause === 'ricochet'
-                  ? `${attacker.name} ${bounces}跳折射击毁 ${target.name} (+1点)`
-                  : cause === 'splash'
-                    ? `${attacker.name} 高爆溅射击毁 ${target.name} (+1点)`
-                    : `${attacker.name} 击毁了 ${target.name} (+1点)`;
+          cause === 'canister'
+            ? `${attacker.name} 引爆能量罐炸毁 ${target.name} (+1点)`
+            : cause === 'mine'
+              ? `${attacker.name} 感应地雷炸毁 ${target.name} (+1点)`
+              : cause === 'turret'
+                ? `${attacker.name} 哨戒炮击毁 ${target.name} (+1点)`
+                : cause === 'sniper'
+                  ? `${attacker.name} 狙击光束贯杀 ${target.name} (+1点)`
+                  : cause === 'ricochet'
+                    ? `${attacker.name} ${bounces}跳折射击毁 ${target.name} (+1点)`
+                    : cause === 'splash'
+                      ? `${attacker.name} 高爆溅射击毁 ${target.name} (+1点)`
+                      : `${attacker.name} 击毁了 ${target.name} (+1点)`;
         this.addFeed(killText, attacker.color, {
           kind: 'kill',
           actorId: attacker.id,
@@ -4234,6 +4430,118 @@ export class BattleSimulation {
           cause,
           bounces,
         });
+
+        // 3s Highlight Candidate Selection (strictly highest-weight single moment per round)
+        const aliveOwnersNow = new Set<string>();
+        for (const tk of this.tanks) {
+          if (tk.alive) aliveOwnersNow.add(this.ownerKeyOf(tk));
+        }
+        const isFinalDecisiveKill = aliveOwnersNow.size <= 1;
+        const attackerHpRatio = attacker.alive ? attacker.hp / Math.max(1, attacker.maxHp) : 0;
+        const tsSnap = Math.round(this.elapsedSec * 10) / 10;
+        if (attacker.alive && attackerHpRatio <= 0.1 && isFinalDecisiveKill) {
+          this.considerHighlight({
+            kind: 'low_hp_clutch',
+            weight: 100,
+            title: '残血丝血终极反杀',
+            subtitle: `${attacker.name} 仅剩 ${Math.ceil(attacker.hp)} HP 绝境反杀 ${target.name}`,
+            timestampSec: tsSnap,
+            actorId: attacker.id,
+            actorName: attacker.name,
+            actorColor: attacker.color,
+            victimName: target.name,
+            bounces,
+            tracePoints: source.tracePoints ? [...source.tracePoints] : undefined,
+          });
+        } else if (attacker.alive && attacker.bastionTriggered) {
+          this.considerHighlight({
+            kind: 'bastion_comeback',
+            weight: 95,
+            title: '不屈锁血极限反杀',
+            subtitle: `${attacker.name} 触发不屈壁垒后反杀 ${target.name}`,
+            timestampSec: tsSnap,
+            actorId: attacker.id,
+            actorName: attacker.name,
+            actorColor: attacker.color,
+            victimName: target.name,
+            bounces,
+            tracePoints: source.tracePoints ? [...source.tracePoints] : undefined,
+          });
+        } else if (cause === 'canister') {
+          this.considerHighlight({
+            kind: 'hazard_reversal',
+            weight: 90,
+            title: '连锁能量罐绝杀',
+            subtitle: `${attacker.name} 引爆连锁能量罐轰飞 ${target.name}`,
+            timestampSec: tsSnap,
+            actorId: attacker.id,
+            actorName: attacker.name,
+            actorColor: attacker.color,
+            victimName: target.name,
+          });
+        } else if (bounces >= 3) {
+          this.considerHighlight({
+            kind: 'triple_ricochet',
+            weight: 80,
+            title: `${bounces} 跳几何神仙球`,
+            subtitle: `${attacker.name} 用 ${bounces} 次折射精准击毁 ${target.name}`,
+            timestampSec: tsSnap,
+            actorId: attacker.id,
+            actorName: attacker.name,
+            actorColor: attacker.color,
+            victimName: target.name,
+            bounces,
+            tracePoints: source.tracePoints ? [...source.tracePoints] : undefined,
+          });
+        } else if (!attacker.alive) {
+          this.considerHighlight({
+            kind: 'posthumous_kill',
+            weight: 75,
+            title: '临死遗愿同归反杀',
+            subtitle: `${attacker.name} 阵亡后残留攻击带走 ${target.name}`,
+            timestampSec: tsSnap,
+            actorId: attacker.id,
+            actorName: attacker.name,
+            actorColor: attacker.color,
+            victimName: target.name,
+            bounces,
+            tracePoints: source.tracePoints ? [...source.tracePoints] : undefined,
+          });
+        }
+
+        // Leader Bounty Claim: one-time tactical combat surge (NO permanent snowball points)
+        if (
+          this.bountyTargetId &&
+          !this.bountyClaimed &&
+          target.id === this.bountyTargetId &&
+          attacker.alive &&
+          !this.areAllies(attacker, target)
+        ) {
+          this.bountyClaimed = true;
+          attacker.ammo = attacker.maxAmmo;
+          attacker.reloadTimer = 0;
+          attacker.tempShield = Math.max(attacker.tempShield, BOUNTY_CONSTANTS.REWARD_SHIELD);
+          attacker.tempShieldTimer = Math.max(
+            attacker.tempShieldTimer,
+            BOUNTY_CONSTANTS.REWARD_SHIELD_SEC,
+          );
+          const healRes = this.healTank(
+            attacker,
+            attacker.maxHp * BOUNTY_CONSTANTS.REWARD_HEAL_RATIO,
+            false,
+          );
+          this.emitVfx('bounty_claim', attacker.x, attacker.y, {
+            radius: 46,
+            color: '#F59E0B',
+            text: `终结悬赏 · 满弹+30盾+${Math.round(healRes.hpGained)}HP!`,
+            actorId: attacker.id,
+          });
+          this.addFeed(
+            `🎯 ${attacker.name} 终结悬赏领跑者 ${target.name}！获得满弹 + 30 临时盾 + 25% 回血`,
+            '#F59E0B',
+            { kind: 'bounty', actorId: attacker.id, targetId: target.id },
+          );
+        }
 
         // Sustain 3: blood_harvest (+20% max HP on enemy kill; report actual HP & shield gain)
         if (attacker.alive && attacker.stats.badges.has('blood_harvest')) {
@@ -4685,6 +4993,77 @@ export class BattleSimulation {
     }
   }
 
+  private updateEnergyCanisters(dt: number): void {
+    if (!this.arenaEvents.hasCanisters) return;
+    // Clear hazard costs if this map doesn't also run overload zones
+    if (this.overloadZones.length === 0) {
+      this.pathfinder.clearHazardCosts();
+    }
+
+    const { blasts, chainPrimes } = this.arenaEvents.stepCanisters(dt);
+    for (const cp of chainPrimes) {
+      this.emitVfx('canister_prime', cp.x, cp.y, {
+        radius: ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS,
+        color: '#F43F5E',
+        text: `连锁×${cp.chainDepth + 1}!`,
+        actorId: cp.triggererId ?? undefined,
+      });
+    }
+
+    for (const blast of blasts) {
+      this.lastCombatOrCapSec = this.elapsedSec;
+      this.emitVfx('canister_blast', blast.x, blast.y, {
+        radius: blast.radius,
+        color: '#E11D48',
+        text: blast.chainDepth > 0 ? `连锁爆破×${blast.chainDepth + 1}` : '能量罐爆破!',
+        actorId: blast.triggererId ?? undefined,
+      });
+      const triggerer = blast.triggererId ? this.tankById.get(blast.triggererId) : null;
+
+      for (const tank of this.tanks) {
+        if (!tank.alive) continue;
+        const d = dist(tank.x, tank.y, blast.x, blast.y);
+        if (d > blast.radius + tank.effectiveRadius * 0.45) continue;
+        if (
+          !hasLineOfSight(
+            blast.x,
+            blast.y,
+            tank.x,
+            tank.y,
+            this.maze.walls,
+            this.destroyedWalls,
+            WALL_HALF,
+          )
+        ) {
+          continue;
+        }
+        const hitKey = `${blast.chainId}:${tank.id}`;
+        const prevHits = this.canisterChainHits.get(hitKey) ?? 0;
+        this.canisterChainHits.set(hitKey, prevHits + 1);
+        const decayMult =
+          prevHits > 0 ? Math.pow(ENERGY_CANISTER_CONSTANTS.REPEAT_HIT_MULT, prevHits) : 1.0;
+        const dmg = Math.round(blast.damage * decayMult);
+
+        const isTeamAccident = Boolean(
+          this.mode === 'team' && triggerer && triggerer.id !== tank.id && this.areAllies(triggerer, tank),
+        );
+        if (triggerer && triggerer.id !== tank.id && !isTeamAccident) {
+          triggerer.hazardImpactThisRound++;
+        }
+        this.applyDamage(tank, dmg, isTeamAccident ? null : (triggerer?.id ?? null), {
+          kind: 'canister',
+          isTeamAccident,
+          accidentTriggerName: triggerer?.name,
+        });
+      }
+    }
+
+    // Feed remaining primed canisters into unified pathfinder hazard cost map
+    for (const pc of this.arenaEvents.getPrimedCanisters()) {
+      this.pathfinder.addCellHazardCost(pc.row, pc.col, 6.5);
+    }
+  }
+
   private updatePoison(dt: number): void {
     if (!this.poisonActive) return;
     for (const tank of this.tanks) {
@@ -4773,6 +5152,7 @@ export class BattleSimulation {
         publicClues,
         tacticalPickupCollectorId: this.tacticalPickupCollectorId,
         tacticalPickupKind: this.tacticalPickupKind,
+        highlight: this.bestHighlight ?? undefined,
       };
     }
   }
@@ -4928,6 +5308,9 @@ export class BattleSimulation {
         : undefined;
 
     const fragileWallHits = this.arenaEvents.getFragileWallHitsSnap();
+    const canisters = this.arenaEvents.getCanistersSnap();
+    const activeBountyTargetId =
+      this.bountyTargetId && !this.bountyClaimed ? this.bountyTargetId : undefined;
 
     const tacticalPickup = this.tacticalPickups.getSnapshot();
     const tacticalPickupWarning = this.tacticalPickups.getPublicWarning(this.elapsedSec);
@@ -4943,6 +5326,8 @@ export class BattleSimulation {
       arenaRuleId: this.arenaRuleId,
       overloadZones: overloadZonesSnap,
       ...(fragileWallHits ? { fragileWallHits } : {}),
+      ...(canisters ? { canisters } : {}),
+      ...(activeBountyTargetId ? { bountyTargetId: activeBountyTargetId } : {}),
       scheduleTier: this.schedule.tier,
       width: this.maze.width,
       height: this.maze.height,

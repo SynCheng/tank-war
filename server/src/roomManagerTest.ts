@@ -928,6 +928,86 @@ export function runRoomManagerTests(): void {
       rm.detachSocket('v14_g', true);
     }
 
+    // ------------------------------------------------------------------
+    // 11. v1.5.0 Party Presets, Mutators Validation, One-Life, Mirror Opening, Chaos Arenas & Bounty
+    // ------------------------------------------------------------------
+    {
+      const { rm, latestState } = createHarness();
+      const created = rm.createRoom('v15_h', 'Host15');
+      assert(created);
+      rm.addBot('v15_h');
+      rm.addBot('v15_h');
+      rm.addBot('v15_h');
+
+      // 11a. Preset switching & mutator conflict + max-2 sanitization
+      rm.updateConfig('v15_h', { preset: 'party' });
+      const partyLobby = latestState.get('v15_h')!;
+      assert.equal(partyLobby.config.preset, 'party');
+      assert.equal(partyLobby.config.pace, 'turbo');
+      assert.deepEqual(partyLobby.config.mutators, ['bounty_hunt', 'supply_fiesta']);
+
+      // Conflicting pair (one_life + bounty_hunt + mirror_opening) must sanitize to <=2 non-conflicting
+      rm.updateConfig('v15_h', { mutators: ['one_life', 'bounty_hunt', 'mirror_opening', 'rapid_poison'] });
+      const sanitizedLobby = latestState.get('v15_h')!;
+      assert.deepEqual(
+        sanitizedLobby.config.mutators,
+        ['one_life', 'rapid_poison'],
+        'Conflicting mutators must be stripped and capped at 2',
+      );
+      assert.equal(sanitizedLobby.players[0].commanderHp, 1, 'one_life must set starting HP to 1');
+      assert.equal(sanitizedLobby.players[0].totalPointsEarned, 24, 'one_life must grant 24 opening points');
+
+      // 11b. Mirror Opening + Tactical Night + Chaos Arenas check
+      rm.updateConfig('v15_h', { mutators: ['mirror_opening', 'tactical_night'] });
+      rm.startMatch('v15_h');
+      const r1Mirror = latestState.get('v15_h')!;
+      assert.equal(r1Mirror.mirrorOpeningLocked, true, 'mirror_opening R1 must lock attributes');
+      assert.equal(r1Mirror.selfPrivate?.offeredModules?.length, 3, 'tactical_night must offer 3 modules in R1');
+
+      // 11c. Leader Bounty only triggers at R4+ with >=4 alive FFA players when bounty_hunt is ON
+      const internal = rm as unknown as {
+        rooms: Map<
+          string,
+          {
+            round: number;
+            config: { mutators?: string[] };
+            players: Array<{ id: string; commanderHp: number; totalPointsEarned: number; winStreak: number; aliveInMatch: boolean }>;
+          }
+        >;
+        enterPrepPhase: (r: unknown) => void;
+      };
+      const r15 = internal.rooms.get(created.roomCode)!;
+      r15.config.mutators = ['bounty_hunt'];
+      r15.round = 3; // next enterPrepPhase becomes R4
+      r15.players[0].commanderHp = 60;
+      r15.players[0].totalPointsEarned = 36;
+      r15.players[0].winStreak = 3;
+      r15.players[1].commanderHp = 34;
+      r15.players[1].totalPointsEarned = 20;
+      r15.players[2].commanderHp = 32;
+      r15.players[2].totalPointsEarned = 18;
+      r15.players[3].commanderHp = 30;
+      r15.players[3].totalPointsEarned = 18;
+      internal.enterPrepPhase(r15);
+      assert.equal(
+        latestState.get('v15_h')?.activeBounty?.targetId,
+        r15.players[0].id,
+        'R4 with 4 alive FFA players and clear lead must assign activeBounty',
+      );
+
+      // Final 2 duel -> bounty MUST turn off automatically
+      r15.players[2].aliveInMatch = false;
+      r15.players[3].aliveInMatch = false;
+      internal.enterPrepPhase(r15);
+      assert.equal(
+        latestState.get('v15_h')?.activeBounty,
+        undefined,
+        'Leader bounty must turn off once <=2 factions remain',
+      );
+
+      rm.detachSocket('v15_h', true);
+    }
+
     console.log('All RoomManager P0, security & v2 economy regression tests passed!');
   } finally {
     clock.restore();

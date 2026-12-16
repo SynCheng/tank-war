@@ -15,11 +15,13 @@ import { sfx } from '../sfx';
 import {
   drawAbsorberWallsOverlay,
   drawBoostPadsLayer,
+  drawEnergyCanistersLayer,
   drawFragileWallsOverlay,
   drawOverloadZonesLayer,
   drawPortalsLayer,
 } from '../game/arena/drawArenaRules';
 import { drawTacticalPickupLayer } from '../game/arena/drawArenaPickups';
+import { highlightBuffer } from '../game/arena/highlightBuffer';
 
 export interface BattlePerfStats {
   fps: number;
@@ -256,6 +258,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       } else if (incomingSeq <= lastIngestedSeqRef.current) {
         return;
       }
+
+      highlightBuffer.ingest(snapshot);
 
       if (lastWsAtRef.current > 0) {
         const gap = Math.max(0, receivedAt - lastWsAtRef.current);
@@ -638,6 +642,58 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           color: ev.color || '#0284C7',
           life: 0.42,
           maxLife: 0.42,
+        });
+        break;
+      }
+      case 'canister_prime': {
+        sfx.playCanisterPrime(isPriority);
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: 34,
+          color: '#F43F5E',
+          life: 0.34,
+          maxLife: 0.34,
+        });
+        break;
+      }
+      case 'canister_blast': {
+        sfx.playCanisterBlast(true);
+        triggerShake(5.0, 0.22);
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.radius || 88,
+          color: '#E11D48',
+          life: 0.42,
+          maxLife: 0.42,
+        });
+        for (let i = 0; i < 16; i++) {
+          const a = (i / 16) * Math.PI * 2 + Math.random() * 0.2;
+          const sp = 70 + Math.random() * 110;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.8,
+            color: i % 2 === 0 ? '#FB7185' : '#FEF08A',
+            life: 0.36,
+            maxLife: 0.36,
+          });
+        }
+        break;
+      }
+      case 'bounty_claim': {
+        sfx.playBountyClaim();
+        triggerShake(3.2, 0.16);
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.radius || 52,
+          color: '#F59E0B',
+          life: 0.48,
+          maxLife: 0.48,
         });
         break;
       }
@@ -1275,6 +1331,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       drawBoostPadsLayer(ctx, maze, now);
       drawPortalsLayer(ctx, maze, now);
       drawOverloadZonesLayer(ctx, maze, snap.overloadZones, now);
+      drawEnergyCanistersLayer(ctx, snap.canisters, now);
 
       // 2c. One-Time Tactical Pickup (warning, private radar beacon, active crate)
       const activeRadarHint =
@@ -1881,6 +1938,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           snap.elapsedSec,
           now,
           nextTrail,
+          snap.bountyTargetId === t.id,
         );
       }
 
@@ -2109,6 +2167,7 @@ function drawTank(
   elapsedSec: number,
   now: number,
   hpTrailRatio?: number,
+  isBounty = false,
 ): void {
   const x = pt ? lerp(pt.x, t.x, alpha) : t.x;
   const y = pt ? lerp(pt.y, t.y, alpha) : t.y;
@@ -2174,6 +2233,29 @@ function drawTank(
     ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'center';
     ctx.fillText(badgeTxt, x, y - t.radius - 21);
+    ctx.restore();
+  }
+  if (isBounty) {
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.014);
+    ctx.save();
+    ctx.strokeStyle = '#F59E0B';
+    ctx.lineWidth = 2.0;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(x, y, t.radius + 12 + pulse * 2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const topY = t.activeOrder ? y - t.radius - 46 : y - t.radius - 31;
+    const tag = '🎯 通缉';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    const bw = ctx.measureText(tag).width + 8;
+    ctx.fillStyle = '#DC2626';
+    ctx.beginPath();
+    ctx.roundRect(x - bw / 2, topY, bw, 14, 3);
+    ctx.fill();
+    ctx.fillStyle = '#FEF08A';
+    ctx.textAlign = 'center';
+    ctx.fillText(tag, x, topY + 10.5);
     ctx.restore();
   }
 

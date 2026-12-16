@@ -31,6 +31,7 @@ function runPerfBench() {
     MAZES[6], // #07 fragile_walls
     MAZES[8], // #09 one_way_portals
     MAZES[2], // #03 boost_pads
+    MAZES[13], // #14 energy_canisters
   ];
 
   const tickMs: number[] = [];

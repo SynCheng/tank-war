@@ -8,7 +8,9 @@ import type {
   CommanderOrderId,
   GameMode,
   GamePace,
+  PartyMutatorId,
   RoomConfig,
+  RoomPresetId,
   RoomStatePayload,
   TacticalModuleId,
 } from './types.js';
@@ -38,7 +40,15 @@ export function isValidRoomCode(raw: string): boolean {
 
 export type ClientMessage =
   | { type: 'room:create'; name: string }
-  | { type: 'room:quickSolo'; name: string; botCount?: number; mode?: GameMode; pace?: GamePace }
+  | {
+      type: 'room:quickSolo';
+      name: string;
+      botCount?: number;
+      mode?: GameMode;
+      pace?: GamePace;
+      preset?: RoomPresetId;
+      mutators?: PartyMutatorId[];
+    }
   | {
       type: 'room:join';
       roomCode: string;

@@ -2,11 +2,48 @@ import {
   type ArenaRuleConfig,
   BOOST_PAD_CONSTANTS,
   type BoostPadDir,
+  ENERGY_CANISTER_CONSTANTS,
+  type EnergyCanisterSnap,
   FRAGILE_WALL_CONSTANTS,
   type MazeDef,
   PORTAL_CONSTANTS,
   type PortalPairAnchor,
 } from '@tank-war/shared';
+import { dist, intersectSegmentCircle } from './geometry.js';
+
+export interface CanisterPrimeEvent {
+  id: string;
+  x: number;
+  y: number;
+  chainDepth: number;
+  triggererId: string | null;
+}
+
+export interface CanisterBlastEvent {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+  damage: number;
+  chainId: number;
+  chainDepth: number;
+  triggererId: string | null;
+}
+
+interface EnergyCanisterEntity {
+  id: string;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  radius: number;
+  state: 'intact' | 'primed';
+  timerSec: number;
+  maxTimerSec: number;
+  chainId: number;
+  chainDepth: number;
+  triggererId: string | null;
+}
 
 export interface FragileWallHitOutcome {
   isFragile: boolean;
@@ -51,6 +88,8 @@ export class ArenaEventsController {
   private readonly boostLingerTimers = new Map<string, number>();
   private readonly boostLingerTargetSpeed = new Map<string, number>();
   private readonly boostCellMap: Map<number, BoostPadDir>;
+  private readonly canisters: EnergyCanisterEntity[] = [];
+  private nextChainId = 1;
   private readonly cols: number;
   private readonly rows: number;
   private readonly cellSize: number;
@@ -69,6 +108,143 @@ export class ArenaEventsController {
         }
       }
     }
+    for (const can of cfg.energyCanisters.slice(0, ENERGY_CANISTER_CONSTANTS.MAX_PER_MAP)) {
+      this.canisters.push({
+        id: can.id,
+        col: can.col,
+        row: can.row,
+        x: can.x,
+        y: can.y,
+        radius: can.radius,
+        state: 'intact',
+        timerSec: 0,
+        maxTimerSec: ENERGY_CANISTER_CONSTANTS.PRIMED_SEC,
+        chainId: 0,
+        chainDepth: 0,
+        triggererId: null,
+      });
+    }
+  }
+
+  addExtraFragileWalls(wallIds: readonly string[]): void {
+    for (const wid of wallIds) {
+      this.fragileWallSet.add(wid);
+    }
+  }
+
+  get hasCanisters(): boolean {
+    return this.canisters.length > 0;
+  }
+
+  getIntactCanisters(): ReadonlyArray<{ id: string; x: number; y: number; radius: number }> {
+    return this.canisters.filter((c) => c.state === 'intact');
+  }
+
+  getPrimedCanisters(): ReadonlyArray<{ id: string; col: number; row: number; x: number; y: number; timerSec: number }> {
+    return this.canisters.filter((c) => c.state === 'primed');
+  }
+
+  hitCanisterByBullet(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    bulletRadius: number,
+    shooterId: string,
+  ): CanisterPrimeEvent | null {
+    if (this.canisters.length === 0) return null;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    let best: EnergyCanisterEntity | null = null;
+    let bestT = Infinity;
+    for (const c of this.canisters) {
+      if (c.state !== 'intact') continue;
+      const t = intersectSegmentCircle(x1, y1, dx, dy, c.x, c.y, c.radius + bulletRadius);
+      if (t !== null && t < bestT) {
+        bestT = t;
+        best = c;
+      }
+    }
+    if (!best) return null;
+    best.state = 'primed';
+    best.timerSec = ENERGY_CANISTER_CONSTANTS.PRIMED_SEC;
+    best.maxTimerSec = ENERGY_CANISTER_CONSTANTS.PRIMED_SEC;
+    best.chainId = this.nextChainId++;
+    best.chainDepth = 0;
+    best.triggererId = shooterId;
+    return {
+      id: best.id,
+      x: best.x,
+      y: best.y,
+      chainDepth: 0,
+      triggererId: shooterId,
+    };
+  }
+
+  stepCanisters(dt: number): { blasts: CanisterBlastEvent[]; chainPrimes: CanisterPrimeEvent[] } {
+    if (this.canisters.length === 0) return { blasts: [], chainPrimes: [] };
+    const blasts: CanisterBlastEvent[] = [];
+    const chainPrimes: CanisterPrimeEvent[] = [];
+
+    for (let i = this.canisters.length - 1; i >= 0; i--) {
+      const c = this.canisters[i];
+      if (c.state !== 'primed') continue;
+      c.timerSec -= dt;
+      if (c.timerSec <= 0) {
+        this.canisters.splice(i, 1);
+        blasts.push({
+          id: c.id,
+          x: c.x,
+          y: c.y,
+          radius: ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS,
+          damage: ENERGY_CANISTER_CONSTANTS.BASE_DAMAGE,
+          chainId: c.chainId,
+          chainDepth: c.chainDepth,
+          triggererId: c.triggererId,
+        });
+      }
+    }
+
+    // Chain-prime nearby intact canisters up to MAX_CHAIN_DEPTH (2 hops max)
+    for (const blast of blasts) {
+      if (blast.chainDepth >= ENERGY_CANISTER_CONSTANTS.MAX_CHAIN_DEPTH) continue;
+      for (const other of this.canisters) {
+        if (other.state !== 'intact') continue;
+        if (dist(blast.x, blast.y, other.x, other.y) <= ENERGY_CANISTER_CONSTANTS.CHAIN_TRIGGER_RADIUS) {
+          other.state = 'primed';
+          other.timerSec = ENERGY_CANISTER_CONSTANTS.CHAIN_DELAY_SEC;
+          other.maxTimerSec = ENERGY_CANISTER_CONSTANTS.CHAIN_DELAY_SEC;
+          other.chainId = blast.chainId;
+          other.chainDepth = blast.chainDepth + 1;
+          other.triggererId = blast.triggererId;
+          chainPrimes.push({
+            id: other.id,
+            x: other.x,
+            y: other.y,
+            chainDepth: other.chainDepth,
+            triggererId: other.triggererId,
+          });
+        }
+      }
+    }
+
+    return { blasts, chainPrimes };
+  }
+
+  getCanistersSnap(): EnergyCanisterSnap[] | undefined {
+    if (this.canisters.length === 0) return undefined;
+    return this.canisters.map((c) => ({
+      id: c.id,
+      x: Math.round(c.x * 10) / 10,
+      y: Math.round(c.y * 10) / 10,
+      radius: c.radius,
+      state: c.state,
+      progress:
+        c.state === 'primed'
+          ? Math.round(Math.max(0, Math.min(1, 1 - c.timerSec / Math.max(0.05, c.maxTimerSec))) * 100) / 100
+          : 0,
+      chainDepth: c.chainDepth,
+    }));
   }
 
   get hasFragileWalls(): boolean {

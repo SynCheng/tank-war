@@ -5,6 +5,7 @@ import type {
   CommanderOrderId,
   GamePace,
   RoomConfig,
+  RoomPresetId,
   RoomStatePayload,
   TacticalModuleId,
 } from '@tank-war/shared';
@@ -179,8 +180,9 @@ export default function App() {
     botCount: number,
     mode: 'ffa' | 'team',
     pace: GamePace = 'classic',
+    preset?: RoomPresetId,
   ) => {
-    void client.quickSolo(name, botCount, mode, pace);
+    void client.quickSolo(name, botCount, mode, pace, preset);
   };
 
   const handleJoinRoom = (roomCode: string, name: string) => {

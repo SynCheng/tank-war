@@ -1,4 +1,6 @@
 import {
+  type EnergyCanisterSnap,
+  ENERGY_CANISTER_CONSTANTS,
   GAME_CONSTANTS,
   getArenaRuleConfig,
   type MazeDef,
@@ -386,6 +388,73 @@ export function drawBoostPadsLayer(
       ctx.lineTo(x - 6, 10);
       ctx.stroke();
     }
+    ctx.restore();
+  }
+}
+
+/**
+ * Draws Chain Energy Canisters (intact metallic crimson cylinders + primed blast telegraph rings).
+ */
+export function drawEnergyCanistersLayer(
+  ctx: CanvasRenderingContext2D,
+  canisters: EnergyCanisterSnap[] | undefined,
+  nowMs: number,
+): void {
+  if (!canisters || canisters.length === 0) return;
+
+  for (const c of canisters) {
+    ctx.save();
+    ctx.translate(c.x, c.y);
+
+    if (c.state === 'primed') {
+      const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.032);
+      const blastR = ENERGY_CANISTER_CONSTANTS.BLAST_RADIUS;
+      // Clear blast danger boundary (low-opacity fill, crisp dashed ring)
+      ctx.fillStyle = `rgba(225, 29, 72, ${(0.08 + 0.09 * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, blastR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#E11D48';
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.arc(0, 0, blastR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Contracting detonation ring
+      const innerR = Math.max(c.radius, blastR * (1 - c.progress));
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.9)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, innerR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Canister body (octagonal/round hazard barrel)
+    ctx.fillStyle = c.state === 'primed' ? '#BE123C' : '#1E293B';
+    ctx.strokeStyle = c.state === 'primed' ? '#FDA4AF' : '#F43F5E';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, c.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Inner glowing energy core
+    ctx.fillStyle = c.state === 'primed' ? '#FEF08A' : '#FB7185';
+    ctx.beginPath();
+    ctx.arc(0, 0, c.radius * 0.44, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Terse countdown tag when primed
+    if (c.state === 'primed') {
+      ctx.fillStyle = '#BE123C';
+      ctx.font = '800 9.5px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(c.chainDepth > 0 ? `连锁×${c.chainDepth + 1}!` : '即将引爆!', 0, -c.radius - 5);
+    }
+
     ctx.restore();
   }
 }

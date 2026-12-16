@@ -60,6 +60,9 @@ export class TacticalPickupController {
   private scheduledKind: TacticalPickupKind | null = null;
   private scheduledPos: Vec2 | null = null;
   private spawned = false;
+  private spawnsDone = 0;
+  private readonly maxSpawns: number;
+  private readonly supplyFiesta: boolean;
   private active: ActiveTacticalPickup | null = null;
   private nextId = 1;
   private publicWarnEmitted = false;
@@ -71,12 +74,20 @@ export class TacticalPickupController {
     private readonly maze: MazeDef,
     private readonly arenaCfg: ArenaRuleConfig,
     private readonly pathfinder: MazePathfinder,
+    options?: { supplyFiesta?: boolean },
   ) {
-    if (round >= TACTICAL_PICKUP_CONSTANTS.MIN_ROUND && !isGuaranteedFinalDuel) {
-      const span =
-        TACTICAL_PICKUP_CONSTANTS.SPAWN_MAX_SEC - TACTICAL_PICKUP_CONSTANTS.SPAWN_MIN_SEC;
-      this.scheduledSpawnAt =
-        TACTICAL_PICKUP_CONSTANTS.SPAWN_MIN_SEC + Math.random() * span;
+    this.supplyFiesta = Boolean(options?.supplyFiesta);
+    this.maxSpawns = this.supplyFiesta ? 2 : 1;
+    const minRound = this.supplyFiesta ? 1 : TACTICAL_PICKUP_CONSTANTS.MIN_ROUND;
+    if (round >= minRound && !isGuaranteedFinalDuel) {
+      if (this.supplyFiesta) {
+        this.scheduledSpawnAt = 9.0 + Math.random() * 3.0;
+      } else {
+        const span =
+          TACTICAL_PICKUP_CONSTANTS.SPAWN_MAX_SEC - TACTICAL_PICKUP_CONSTANTS.SPAWN_MIN_SEC;
+        this.scheduledSpawnAt =
+          TACTICAL_PICKUP_CONSTANTS.SPAWN_MIN_SEC + Math.random() * span;
+      }
       this.scheduledKind = PICKUP_KINDS[Math.floor(Math.random() * PICKUP_KINDS.length)];
     }
   }
@@ -335,6 +346,14 @@ export class TacticalPickupController {
               y: this.active.y,
             };
             this.active = null;
+            this.spawnsDone++;
+            if (this.supplyFiesta && this.spawnsDone < this.maxSpawns) {
+              this.spawned = false;
+              this.publicWarnEmitted = false;
+              this.scheduledPos = null;
+              this.scheduledSpawnAt = elapsedSec + 9.0 + Math.random() * 2.5;
+              this.scheduledKind = PICKUP_KINDS[Math.floor(Math.random() * PICKUP_KINDS.length)];
+            }
             return { justWarned, justSpawned, collected };
           }
         }

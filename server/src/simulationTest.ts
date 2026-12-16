@@ -669,6 +669,7 @@ export function runSimulationTests(): void {
     let fragileCount = 0;
     let portalCount = 0;
     let boostCount = 0;
+    let canisterCount = 0;
     for (const m of MAZES) {
       const cfg = getArenaRuleConfig(m.id);
       const wallById = new Map(m.walls.map((w) => [w.id, w]));
@@ -734,13 +735,39 @@ export function runSimulationTests(): void {
               : `h_${Math.max(c1.row, c2.row)}_${c1.col}`;
           assert(!wallById.has(sepWallId), `Maze #${m.id} boost pad ${bp.id} is blocked by wall ${sepWallId}`);
         }
+      } else if (cfg.ruleId === 'energy_canisters') {
+        canisterCount++;
+        assert(
+          cfg.energyCanisters.length >= 2 && cfg.energyCanisters.length <= 3,
+          `Maze #${m.id} canister count out of range: ${cfg.energyCanisters.length}`,
+        );
+        for (const can of cfg.energyCanisters) {
+          for (const sp of m.spawns) {
+            assert(
+              Math.hypot(can.x - sp.x, can.y - sp.y) >= 100,
+              `Maze #${m.id} canister ${can.id} too close to spawn`,
+            );
+          }
+        }
+        let hasChainPair = false;
+        for (let i = 0; i < cfg.energyCanisters.length; i++) {
+          for (let j = i + 1; j < cfg.energyCanisters.length; j++) {
+            const d = Math.hypot(
+              cfg.energyCanisters[i].x - cfg.energyCanisters[j].x,
+              cfg.energyCanisters[i].y - cfg.energyCanisters[j].y,
+            );
+            if (d <= 112) hasChainPair = true;
+          }
+        }
+        assert(hasChainPair, `Maze #${m.id} energy canisters must have at least 1 chainable pair`);
       }
     }
     assert.equal(absorberCount, 3, 'Must have exactly 3 absorber wall maps');
     assert.equal(overloadCount, 3, 'Must have exactly 3 overload zone maps');
     assert.equal(fragileCount, 3, 'Must have exactly 3 fragile wall maps');
-    assert.equal(portalCount, 3, 'Must have exactly 3 one-way portal maps');
-    assert.equal(boostCount, 3, 'Must have exactly 3 boost pad maps');
+    assert.equal(portalCount, 2, 'Must have exactly 2 one-way portal maps');
+    assert.equal(boostCount, 2, 'Must have exactly 2 boost pad maps');
+    assert.equal(canisterCount, 2, 'Must have exactly 2 energy canister maps');
     assert.equal(classicCount, 5, 'Must have exactly 5 classic maps (25%)');
 
     // 12b. Absorber wall physics: swallows normal & HE bullets cleanly (no bounce, no splash); Wall Breaker still destroys it
@@ -1227,6 +1254,106 @@ export function runSimulationTests(): void {
       st.updateMinesAndTurrets(1 / 30);
     }
     assert.equal(st.turrets.length, 0, 'Mini turret must despawn cleanly when battery lifetime reaches 0');
+  }
+
+  // ------------------------------------------------------------------
+  // 15. v1.5.0 Chain Energy Canisters, Leader Bounty, 3s Highlight Selector & Mutators
+  // ------------------------------------------------------------------
+  {
+    // 15a. Energy Canisters: bullet prime -> 0.65s blast -> 2-hop chain + repeat-hit 0.55x decay
+    const canMaze = MAZE_BY_ID[18]; // #18 双环中枢 (energy_canisters)
+    const canCfg = getArenaRuleConfig(canMaze.id);
+    const c0 = canCfg.energyCanisters[0];
+    const c1 = canCfg.energyCanisters[1];
+    const simCan = new BattleSimulation(3, 'ffa', canMaze, [
+      makeParticipant('shooter', { armor: 6 }),
+      makeParticipant('victim', { armor: 6 }),
+    ]);
+    const sc = simCan as unknown as AnySim & {
+      updateBullets: (dt: number) => void;
+      updateEnergyCanisters: (dt: number) => void;
+    };
+    const shooter = sc.tanks.find((t) => t.id === 'shooter')!;
+    const victim = sc.tanks.find((t) => t.id === 'victim')!;
+    shooter.x = 32;
+    shooter.y = 32;
+    // Place victim between c0 and c1 so both blasts hit it and verify repeat-hit 0.55x decay
+    victim.x = (c0.x + c1.x) / 2;
+    victim.y = c0.y;
+    const startHp = victim.hp;
+
+    sc.bullets = [makeBullet(991, 'shooter', c0.x - 18, c0.y, 900, 0, 22)];
+    sc.updateBullets(1 / 30);
+    const snapPrimed = simCan.buildSnapshot();
+    assert.equal(
+      snapPrimed.canisters?.find((c) => c.id === c0.id)?.state,
+      'primed',
+      'Bullet hit must prime intact energy canister',
+    );
+
+    // Advance 0.7s -> c0 detonates and chain-primes c1; advance another 0.35s -> c1 detonates with 0.55x decay
+    for (let i = 0; i < 22; i++) sc.updateEnergyCanisters(1 / 30);
+    const hpAfterFirst = victim.hp;
+    assert.equal(startHp - hpAfterFirst, 34, 'First canister blast must deal 34 base damage');
+    for (let i = 0; i < 12; i++) sc.updateEnergyCanisters(1 / 30);
+    const secondDmg = hpAfterFirst - victim.hp;
+    assert.equal(secondDmg, Math.round(34 * 0.55), 'Chained repeat hit on same tank must decay to 0.55x');
+
+    // 15b. Leader Bounty claim reward (ammo refill + 30 temp shield + 25% heal, once per round)
+    const simBounty = new BattleSimulation(
+      4,
+      'ffa',
+      MAZE_BY_ID[1],
+      [makeParticipant('hunter', { armor: 3 }), makeParticipant('leader', { armor: 0 })],
+      { bountyTargetId: 'leader', mutators: ['bounty_hunt'] },
+    );
+    const sb = simBounty as unknown as AnySim & {
+      applyDamage: (t: unknown, amt: number, attId: string | null, src: { kind: string; bounces?: number }) => void;
+    };
+    const bHunter = sb.tanks.find((t) => t.id === 'hunter')! as unknown as {
+      id: string;
+      hp: number;
+      maxHp: number;
+      ammo: number;
+      maxAmmo: number;
+      tempShield: number;
+    };
+    const bLeader = sb.tanks.find((t) => t.id === 'leader')!;
+    bHunter.hp = 60;
+    bHunter.ammo = 0;
+    assert.equal(simBounty.buildSnapshot().bountyTargetId, 'leader');
+    sb.applyDamage(bLeader, 500, 'hunter', { kind: 'direct', bounces: 3 });
+    assert.equal(bHunter.ammo, bHunter.maxAmmo, 'Claiming bounty must refill full ammo');
+    assert.equal(bHunter.tempShield, 30, 'Claiming bounty must grant 30 temp shield');
+    assert(bHunter.hp > 60, 'Claiming bounty must heal 25% max HP');
+    assert.equal(simBounty.buildSnapshot().bountyTargetId, undefined, 'Claimed bounty clears bountyTargetId');
+    // Also verify 3+ bounce kill produced a round highlight!
+    simBounty.step(1 / 30);
+    assert.equal(simBounty.result?.highlight?.kind, 'triple_ricochet', '3-bounce kill must produce triple_ricochet highlight');
+
+    // 15c. Mutators: rapid_poison accelerates poison start, supply_fiesta enables R1 pickup
+    const simMut = new BattleSimulation(
+      1,
+      'ffa',
+      MAZE_BY_ID[1],
+      [makeParticipant('m1', {}), makeParticipant('m2', {})],
+      { mutators: ['rapid_poison', 'supply_fiesta', 'fragile_world'] },
+    );
+    const snapMut0 = simMut.buildSnapshot();
+    assert(
+      snapMut0.poison.warningSec < GAME_CONSTANTS.POISON_START_SEC,
+      'rapid_poison must pull poison start time earlier',
+    );
+    let sawR1Pickup = false;
+    for (let i = 0; i < 30 * 14; i++) {
+      simMut.step(1 / 30);
+      if (simMut.buildSnapshot().tacticalPickup) {
+        sawR1Pickup = true;
+        break;
+      }
+      if (simMut.finished) break;
+    }
+    assert.equal(sawR1Pickup, true, 'supply_fiesta must enable tactical pickup spawning in R1');
   }
 
   console.log('All BattleSimulation engine, 10-attr & corner-spawn regression tests passed!');

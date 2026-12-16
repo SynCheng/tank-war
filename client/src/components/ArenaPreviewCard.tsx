@@ -4,7 +4,7 @@ import {
   type ArenaPreview,
   MAZE_BY_ID,
 } from '@tank-war/shared';
-import { FastForward, Hammer, Map as MapIcon, Orbit, ShieldOff, Zap } from 'lucide-react';
+import { FastForward, Flame, Hammer, Map as MapIcon, Orbit, ShieldOff, Zap } from 'lucide-react';
 
 interface ArenaPreviewCardProps {
   arena: ArenaPreview;
@@ -38,7 +38,9 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               ? 'rgba(8, 145, 178, 0.14)'
               : arena.ruleId === 'boost_pads'
                 ? 'rgba(5, 150, 105, 0.14)'
-                : 'rgba(100, 116, 139, 0.12)';
+                : arena.ruleId === 'energy_canisters'
+                  ? 'rgba(225, 29, 72, 0.14)'
+                  : 'rgba(100, 116, 139, 0.12)';
     const badgeBorder =
       arena.ruleId === 'absorber_walls'
         ? 'rgba(99, 102, 241, 0.45)'
@@ -50,7 +52,9 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               ? 'rgba(8, 145, 178, 0.45)'
               : arena.ruleId === 'boost_pads'
                 ? 'rgba(5, 150, 105, 0.45)'
-                : 'rgba(100, 116, 139, 0.28)';
+                : arena.ruleId === 'energy_canisters'
+                  ? 'rgba(225, 29, 72, 0.48)'
+                  : 'rgba(100, 116, 139, 0.28)';
 
     const svgWidth = compact ? 132 : 176;
     const svgHeight = Math.round((svgWidth * maze.height) / maze.width);
@@ -161,6 +165,23 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               </g>
             ))}
 
+            {/* Energy Canisters */}
+            {(arena.energyCanisters ?? []).map((can) => (
+              <g key={can.id}>
+                <circle
+                  cx={can.x}
+                  cy={can.y}
+                  r={38}
+                  fill="rgba(225, 29, 72, 0.12)"
+                  stroke="#E11D48"
+                  strokeWidth={4}
+                  strokeDasharray="10 8"
+                />
+                <circle cx={can.x} cy={can.y} r={16} fill="#1E293B" stroke="#F43F5E" strokeWidth={5} />
+                <circle cx={can.x} cy={can.y} r={6} fill="#FB7185" />
+              </g>
+            ))}
+
             {/* Classic walls */}
             <g stroke="#475569" strokeWidth={10} strokeLinecap="square">
               {maze.walls.map((w) =>
@@ -238,6 +259,7 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               {arena.ruleId === 'fragile_walls' && <Hammer size={12} />}
               {arena.ruleId === 'one_way_portals' && <Orbit size={12} />}
               {arena.ruleId === 'boost_pads' && <FastForward size={12} />}
+              {arena.ruleId === 'energy_canisters' && <Flame size={12} />}
               {arena.ruleName}
             </span>
           </div>

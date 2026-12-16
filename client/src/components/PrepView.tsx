@@ -774,6 +774,57 @@ export const PrepView: React.FC<PrepViewProps> = ({
         />
       )}
 
+      {/* Leader Bounty / Mirror Opening Party Notices */}
+      {room.activeBounty && (
+        <div
+          className="tactical-module-strip"
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '8px 14px',
+            borderRadius: 10,
+            background: 'rgba(220, 38, 38, 0.08)',
+            border: '1.5px solid rgba(220, 38, 38, 0.35)',
+            fontSize: 12.5,
+          }}
+        >
+          <strong style={{ color: '#DC2626' }}>🎯 本轮全场通缉</strong>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 800, color: room.activeBounty.targetColor }}>
+            <span className="color-dot" style={{ background: room.activeBounty.targetColor, width: 9, height: 9 }} />
+            {room.activeBounty.targetName}
+          </span>
+          <span style={{ color: 'var(--text-secondary)' }}>
+            （{room.activeBounty.reason}）· 终结领跑者立刻获得满弹 + 30 临时护盾 + 25% 回血（可在大脑选敌切「追悬赏」）
+          </span>
+        </div>
+      )}
+
+      {room.mirrorOpeningLocked && (
+        <div
+          className="tactical-module-strip"
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '8px 14px',
+            borderRadius: 10,
+            background: 'rgba(8, 145, 178, 0.08)',
+            border: '1.5px solid rgba(8, 145, 178, 0.35)',
+            fontSize: 12.5,
+          }}
+        >
+          <strong style={{ color: '#0891B2' }}>🪞 镜像开局 R1</strong>
+          <span style={{ color: 'var(--text-secondary)' }}>
+            全员已统一锁定同款 12 点对称构筑，本轮纯比拼五维大脑与指挥官底牌（R2 起恢复自由加点）
+          </span>
+        </div>
+      )}
+
       {/* R1+ Commander Order Strip (1x per round tactical command; manual + optional smart auto-trigger) */}
       {alive && (() => {
         const orderCfg = cloneCommanderOrderConfig(selfPriv.commanderOrder);

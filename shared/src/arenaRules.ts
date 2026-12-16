@@ -4,6 +4,7 @@ import type {
   ArenaRuleId,
   BoostPadAnchor,
   BoostPadDir,
+  EnergyCanisterAnchor,
   OverloadZoneAnchor,
   PortalPairAnchor,
 } from './types.js';
@@ -66,6 +67,14 @@ export const ARENA_RULE_META: Record<ArenaRuleId, ArenaRuleMeta> = {
     tacticalTip: '利于重甲与常规构筑快速转点抢占中路资源，也可在加速带出口提前架枪拦截',
     accentColor: '#059669',
   },
+  energy_canisters: {
+    id: 'energy_canisters',
+    name: '连锁能量罐',
+    shortTag: '能量罐',
+    summary: '中路布置 3 枚中立能量罐：受击进入 0.65s 清晰预警后爆炸，最多传播 2 级连锁（同链重复命中伤害衰减）',
+    tacticalTip: '别贴罐蹲点；发现对手靠近能量罐时果断引爆制造连锁翻盘，预警亮起立即撤离',
+    accentColor: '#E11D48',
+  },
 };
 
 export const OVERLOAD_ZONE_CONSTANTS = {
@@ -98,6 +107,18 @@ export const BOOST_PAD_CONSTANTS = {
   REVERSE_EDGE_MULT: 1.15,
 } as const;
 
+export const ENERGY_CANISTER_CONSTANTS = {
+  MAX_PER_MAP: 3,
+  RADIUS: 13,
+  BLAST_RADIUS: 88,
+  CHAIN_TRIGGER_RADIUS: 112,
+  PRIMED_SEC: 0.65,
+  CHAIN_DELAY_SEC: 0.28,
+  MAX_CHAIN_DEPTH: 2,
+  BASE_DAMAGE: 34,
+  REPEAT_HIT_MULT: 0.55,
+} as const;
+
 export interface ArenaRuleConfig {
   mazeId: number;
   ruleId: ArenaRuleId;
@@ -106,6 +127,7 @@ export interface ArenaRuleConfig {
   fragileWallIds: readonly string[];
   portals: readonly PortalPairAnchor[];
   boostPads: readonly BoostPadAnchor[];
+  energyCanisters: readonly EnergyCanisterAnchor[];
 }
 
 interface RawArenaBinding {
@@ -122,16 +144,18 @@ interface RawArenaBinding {
     cells: Array<{ col: number; row: number }>;
     dir: BoostPadDir;
   }>;
+  canisterCells?: Array<{ col: number; row: number; radius?: number }>;
 }
 
 /**
- * Rebalanced 3 x 5 + 5 arena rule binding across the 20 deterministic mazes:
- * - 3 Absorber Walls maps:  #04, #11, #17 (balanced, ricochet, corridor)
- * - 3 Overload Zones maps:  #02, #08, #13 (corridor, balanced, hub)
- * - 3 Fragile Walls maps:   #07, #16, #19 (hub, hub, balanced)
- * - 3 One-Way Portals maps: #09, #15, #18 (hub, hub, hub)
- * - 3 Boost Pads maps:      #03, #05, #14 (corridor, corridor, corridor)
- * - 5 Classic maps (25%):   #01, #06, #10, #12, #20 (hub, hub, balanced, ricochet, hub)
+ * Rebalanced 15 special + 5 classic (25%) arena rule binding across the 20 deterministic mazes:
+ * - 3 Absorber Walls maps:   #04, #11, #17 (balanced, ricochet, corridor)
+ * - 3 Overload Zones maps:   #02, #08, #13 (corridor, balanced, hub)
+ * - 3 Fragile Walls maps:    #07, #16, #19 (hub, hub, balanced)
+ * - 2 One-Way Portals maps:  #09, #15 (hub, hub)
+ * - 2 Boost Pads maps:       #03, #05 (corridor, corridor)
+ * - 2 Energy Canisters maps: #14, #18 (corridor, hub)
+ * - 5 Classic maps (25%):    #01, #06, #10, #12, #20 (hub, hub, balanced, ricochet, hub)
  */
 const RAW_ARENA_BINDINGS: Record<number, RawArenaBinding> = {
   // Absorber Walls (3)
@@ -185,7 +209,7 @@ const RAW_ARENA_BINDINGS: Record<number, RawArenaBinding> = {
     fragileWallIds: ['h_5_7', 'h_4_6', 'h_4_8', 'h_5_6'],
   },
 
-  // One-Way Portals (3) - 1 directed flank-to-opposite-quadrant pair each (all non-spawn interior cells)
+  // One-Way Portals (2) - 1 directed flank-to-opposite-quadrant pair each (all non-spawn interior cells)
   9: {
     ruleId: 'one_way_portals',
     portals: [{ entry: { col: 2, row: 5 }, exit: { col: 11, row: 2 } }],
@@ -194,12 +218,8 @@ const RAW_ARENA_BINDINGS: Record<number, RawArenaBinding> = {
     ruleId: 'one_way_portals',
     portals: [{ entry: { col: 2, row: 2 }, exit: { col: 12, row: 6 } }],
   },
-  18: {
-    ruleId: 'one_way_portals',
-    portals: [{ entry: { col: 2, row: 6 }, exit: { col: 10, row: 2 } }],
-  },
 
-  // Boost Pads (3) - 2 verified open 2-cell opposite-direction corridors each
+  // Boost Pads (2) - 2 verified open 2-cell opposite-direction corridors each
   3: {
     ruleId: 'boost_pads',
     boostPads: [
@@ -214,11 +234,22 @@ const RAW_ARENA_BINDINGS: Record<number, RawArenaBinding> = {
       { cells: [{ col: 5, row: 6 }, { col: 6, row: 6 }], dir: 'left' },
     ],
   },
+
+  // Chain Energy Canisters (2) - 3 verified central interior canisters each (>=180px from spawns, 2-hop chainable)
   14: {
-    ruleId: 'boost_pads',
-    boostPads: [
-      { cells: [{ col: 3, row: 1 }, { col: 4, row: 1 }], dir: 'right' },
-      { cells: [{ col: 4, row: 6 }, { col: 5, row: 6 }], dir: 'left' },
+    ruleId: 'energy_canisters',
+    canisterCells: [
+      { col: 3, row: 2 },
+      { col: 4, row: 2 },
+      { col: 5, row: 3 },
+    ],
+  },
+  18: {
+    ruleId: 'energy_canisters',
+    canisterCells: [
+      { col: 4, row: 3 },
+      { col: 5, row: 3 },
+      { col: 6, row: 3 },
     ],
   },
 };
@@ -237,6 +268,7 @@ export const ARENA_RULE_BY_MAZE_ID: Record<number, ArenaRuleConfig> = Object.fro
           fragileWallIds: [],
           portals: [],
           boostPads: [],
+          energyCanisters: [],
         },
       ];
     }
@@ -281,6 +313,14 @@ export const ARENA_RULE_BY_MAZE_ID: Record<number, ArenaRuleConfig> = Object.fro
         height: (maxR - minR + 1) * cs - pad * 2,
       };
     });
+    const energyCanisters: EnergyCanisterAnchor[] = (raw.canisterCells ?? []).map((cell, idx) => ({
+      id: `can_${maze.id}_${idx + 1}`,
+      col: cell.col,
+      row: cell.row,
+      x: (cell.col + 0.5) * cs,
+      y: (cell.row + 0.5) * cs,
+      radius: cell.radius ?? ENERGY_CANISTER_CONSTANTS.RADIUS,
+    }));
     return [
       maze.id,
       {
@@ -291,6 +331,7 @@ export const ARENA_RULE_BY_MAZE_ID: Record<number, ArenaRuleConfig> = Object.fro
         fragileWallIds: raw.fragileWallIds ?? [],
         portals,
         boostPads,
+        energyCanisters,
       },
     ];
   }),
@@ -306,6 +347,7 @@ export function getArenaRuleConfig(mazeId: number): ArenaRuleConfig {
       fragileWallIds: [],
       portals: [],
       boostPads: [],
+      energyCanisters: [],
     }
   );
 }
@@ -341,6 +383,11 @@ export function buildArenaPreview(mazeId: number, announcedForRound: number): Ar
             ...bp,
             cells: bp.cells.map((c) => ({ ...c })),
           })),
+        }
+      : {}),
+    ...(cfg.energyCanisters.length > 0
+      ? {
+          energyCanisters: cfg.energyCanisters.map((c) => ({ ...c })),
         }
       : {}),
     announcedForRound,

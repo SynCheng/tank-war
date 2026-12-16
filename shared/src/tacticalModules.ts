@@ -207,8 +207,9 @@ export function generateModuleOffers(
   playerId: string,
   isUnderdog: boolean,
   roomSeed = '',
+  allowRoundOne = false,
 ): TacticalModuleId[] {
-  if (round < 2) return [];
+  if (round < 2 && !allowRoundOne) return [];
   const h1 = hashSeed(`${roomSeed}|r${round}|${playerId}|s1`);
   const h2 = hashSeed(`${roomSeed}|r${round}|${playerId}|s2`);
   const h3 = hashSeed(`${roomSeed}|r${round}|${playerId}|s3`);

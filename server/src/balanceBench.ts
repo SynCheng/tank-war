@@ -194,6 +194,7 @@ function runBatch(
     fragile_walls: { games: 0, wins: {} },
     one_way_portals: { games: 0, wins: {} },
     boost_pads: { games: 0, wins: {} },
+    energy_canisters: { games: 0, wins: {} },
   };
   for (const b of builds) {
     wins[b.id] = 0;
@@ -207,6 +208,7 @@ function runBatch(
     byRule.fragile_walls.wins[b.id] = 0;
     byRule.one_way_portals.wins[b.id] = 0;
     byRule.boost_pads.wins[b.id] = 0;
+    byRule.energy_canisters.wins[b.id] = 0;
   }
 
   let totalDuration = 0;
@@ -313,7 +315,8 @@ function printArenaMatrix(label: string, builds: BuildPreset[], summary: BatchSu
       `过载区(${summary.byRule.overload_zones.games})`.padStart(11) +
       `脆性墙(${summary.byRule.fragile_walls.games})`.padStart(11) +
       `传送门(${summary.byRule.one_way_portals.games})`.padStart(11) +
-      `加速带(${summary.byRule.boost_pads.games})`.padStart(11),
+      `加速带(${summary.byRule.boost_pads.games})`.padStart(11) +
+      `能量罐(${summary.byRule.energy_canisters.games})`.padStart(11),
   );
   for (const b of builds) {
     const fmt = (rule: ArenaRuleId) => {
@@ -328,7 +331,8 @@ function printArenaMatrix(label: string, builds: BuildPreset[], summary: BatchSu
         fmt('overload_zones').padStart(11) +
         fmt('fragile_walls').padStart(11) +
         fmt('one_way_portals').padStart(11) +
-        fmt('boost_pads').padStart(11),
+        fmt('boost_pads').padStart(11) +
+        fmt('energy_canisters').padStart(11),
     );
   }
 }

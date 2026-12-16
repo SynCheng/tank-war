@@ -563,6 +563,46 @@ class SoundEngine {
       releaseVoice(440);
     }
   }
+
+  playCanisterPrime(priority = false): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('canister_prime', 120, priority)) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(620, t);
+    osc.frequency.exponentialRampToValueAtTime(1180, t + 0.16);
+    g.gain.setValueAtTime(priority ? 0.11 : 0.065, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    osc.connect(g).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.19);
+  }
+
+  playCanisterBlast(priority = true): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('canister_blast', 90, priority)) return;
+    this.duckUntilMs = Math.max(this.duckUntilMs, performance.now() + 220);
+    this.playNoiseBurst(ctx, 0.28, priority ? 0.24 : 0.16, 175);
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(155, t);
+    osc.frequency.exponentialRampToValueAtTime(38, t + 0.26);
+    g.gain.setValueAtTime(priority ? 0.16 : 0.11, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    osc.connect(g).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.29);
+  }
+
+  playBountyClaim(): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    this.playChime(ctx, [587.33, 739.99, 880, 1174.66], 0.055, 0.13);
+  }
 }
 
 export const sfx = new SoundEngine();

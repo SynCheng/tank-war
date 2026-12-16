@@ -90,6 +90,11 @@ export function handleRawWsMessage(
         typeof msg.botCount === 'number' && Number.isInteger(msg.botCount) ? msg.botCount : 3;
       const mode = msg.mode === 'team' ? 'team' : 'ffa';
       const pace = msg.pace === 'turbo' ? 'turbo' : 'classic';
+      const preset =
+        msg.preset === 'classic' || msg.preset === 'turbo' || msg.preset === 'party'
+          ? msg.preset
+          : undefined;
+      const mutators = Array.isArray(msg.mutators) ? msg.mutators : undefined;
       const created = roomManager.createQuickSoloRoom(
         socketId,
         name,
@@ -97,6 +102,8 @@ export function handleRawWsMessage(
         mode,
         routeRoomCode,
         pace,
+        preset,
+        mutators,
       );
       if (!created) {
         transport.close(socketId, WS_CLOSE_CODES.NORMAL, 'Create failed');

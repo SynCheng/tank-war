@@ -608,6 +608,7 @@ export const STRATEGY_META = {
       { value: 'nearest', label: '打近的', tip: '优先攻击距离最近的敌人' },
       { value: 'low_hp', label: '补残血', tip: '优先收割血量最低的残血目标' },
       { value: 'capturing', label: '截打卡', tip: '优先打击正在占领打卡点的敌人' },
+      { value: 'bounty', label: '追悬赏', tip: '全场通缉生效时优先挑战可见范围内的悬赏领跑者' },
     ],
   },
   lowHpReaction: {

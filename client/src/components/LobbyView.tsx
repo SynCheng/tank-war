@@ -2,8 +2,16 @@ import React, { useState } from 'react';
 import {
   AI_DIFFICULTY_META,
   AI_DIFFICULTY_ORDER,
+  detectRoomPreset,
   GAME_CONSTANTS,
+  getMutatorConflictReason,
+  MAX_ACTIVE_MUTATORS,
   PACE_PRESETS,
+  PARTY_MUTATOR_META,
+  PARTY_MUTATOR_ORDER,
+  type PartyMutatorId,
+  ROOM_PRESET_META,
+  ROOM_PRESET_ORDER,
   type RoomConfig,
   type RoomStatePayload,
   TEAM_META,
@@ -40,6 +48,21 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const [copyFallbackUrl, setCopyFallbackUrl] = useState<string | null>(null);
+  const [showMutators, setShowMutators] = useState(false);
+
+  const activeMutators: PartyMutatorId[] = room.config.mutators ?? [];
+  const activePreset = room.config.preset ?? detectRoomPreset(room.config.pace ?? 'classic', activeMutators);
+
+  const toggleMutator = (mid: PartyMutatorId) => {
+    if (!isHost) return;
+    if (activeMutators.includes(mid)) {
+      onUpdateConfig({ mutators: activeMutators.filter((m) => m !== mid) });
+    } else {
+      const reason = getMutatorConflictReason(mid, activeMutators, room.config.mode);
+      if (reason) return;
+      onUpdateConfig({ mutators: [...activeMutators, mid] });
+    }
+  };
 
   const self = room.players.find((p) => p.id === room.selfId);
   const isHost = Boolean(self?.isHost);
@@ -355,6 +378,110 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               )}
 
               <div>
+                <label className="field-label">玩法预设</label>
+                <div className="pill-group">
+                  {ROOM_PRESET_ORDER.map((pid) => {
+                    const meta = ROOM_PRESET_META[pid];
+                    const active = activePreset === pid;
+                    return (
+                      <button
+                        key={pid}
+                        className="capsule-btn"
+                        aria-pressed={active}
+                        onClick={() => onUpdateConfig({ preset: pid })}
+                        style={{ borderColor: active ? meta.accentColor : undefined }}
+                      >
+                        {pid === 'turbo' ? '⚡ ' : pid === 'party' ? '🎉 ' : ''}
+                        {meta.name}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                  {ROOM_PRESET_META[activePreset].summary}
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    派对规则 Mutators（已选 {activeMutators.length}/{MAX_ACTIVE_MUTATORS}）
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setShowMutators((s) => !s)}
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                  >
+                    {showMutators ? '收起高级规则' : '自定义派对规则'}
+                  </button>
+                </div>
+                {activeMutators.length > 0 && !showMutators && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {activeMutators.map((mid) => (
+                      <span
+                        key={mid}
+                        className="highlight-tag"
+                        style={{
+                          borderColor: PARTY_MUTATOR_META[mid].accentColor,
+                          color: PARTY_MUTATOR_META[mid].accentColor,
+                          fontWeight: 800,
+                        }}
+                      >
+                        {PARTY_MUTATOR_META[mid].name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {showMutators && (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))',
+                      gap: 6,
+                      marginTop: 6,
+                    }}
+                  >
+                    {PARTY_MUTATOR_ORDER.map((mid) => {
+                      const meta = PARTY_MUTATOR_META[mid];
+                      const selected = activeMutators.includes(mid);
+                      const conflict = selected
+                        ? null
+                        : getMutatorConflictReason(mid, activeMutators, room.config.mode);
+                      return (
+                        <button
+                          key={mid}
+                          type="button"
+                          disabled={Boolean(conflict)}
+                          onClick={() => toggleMutator(mid)}
+                          title={conflict ? `${conflict}｜${meta.desc}` : meta.desc}
+                          style={{
+                            textAlign: 'left',
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            border: selected
+                              ? `2px solid ${meta.accentColor}`
+                              : '1px solid var(--border)',
+                            background: selected ? `${meta.accentColor}16` : 'var(--bg-deep)',
+                            opacity: conflict ? 0.45 : 1,
+                            cursor: conflict ? 'not-allowed' : 'pointer',
+                          }}
+                        >
+                          <div style={{ fontSize: 12, fontWeight: 800, color: selected ? meta.accentColor : 'var(--text-main)' }}>
+                            {selected ? '✓ ' : ''}
+                            {meta.name}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2, lineHeight: 1.3 }}>
+                            {conflict ?? meta.shortTag}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div>
                 <label className="field-label">对局节奏</label>
                 <div className="pill-group">
                   {(['classic', 'turbo'] as const).map((p) => {
@@ -465,6 +592,18 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 <div className="readonly-rule-cell">
                   <span>对战模式</span>
                   <strong>{room.config.mode === 'ffa' ? '自由混战 (FFA)' : `组队对抗 (${room.config.teamCount} 队)`}</strong>
+                </div>
+                <div className="readonly-rule-cell">
+                  <span>玩法预设</span>
+                  <strong>{ROOM_PRESET_META[activePreset].name}</strong>
+                </div>
+                <div className="readonly-rule-cell">
+                  <span>派对规则</span>
+                  <strong>
+                    {activeMutators.length > 0
+                      ? activeMutators.map((m) => PARTY_MUTATOR_META[m].name).join(' · ')
+                      : '关闭（纯净竞技）'}
+                  </strong>
                 </div>
                 <div className="readonly-rule-cell">
                   <span>对局节奏</span>

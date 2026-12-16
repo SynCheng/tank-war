@@ -8,6 +8,7 @@ import {
   type GamePace,
   isValidRoomCode,
   normalizeRoomCode,
+  type RoomPresetId,
   type RoomStatePayload,
   type ServerMessage,
   WS_CLOSE_CODES,
@@ -204,6 +205,7 @@ export class TankClient {
     botCount: number,
     mode: GameMode,
     pace: GamePace = 'classic',
+    preset?: RoomPresetId,
   ): Promise<void> {
     const action = ++this.actionToken;
     this.manualClose = false;
@@ -216,7 +218,7 @@ export class TankClient {
       return;
     }
     this.session = { roomCode, name };
-    this.openSocket(roomCode, { type: 'room:quickSolo', name, botCount, mode, pace });
+    this.openSocket(roomCode, { type: 'room:quickSolo', name, botCount, mode, pace, preset });
   }
 
   joinRoom(

@@ -8,6 +8,7 @@ import {
   type BrainStrategy,
   COMMANDER_ORDER_META,
   type KillCause,
+  PARTY_MUTATOR_META,
   type RoomStatePayload,
   STRATEGY_META,
   TACTICAL_MODULE_META,
@@ -58,6 +59,7 @@ const BATTLE_CAUSE_LABELS: Record<KillCause, string> = {
   turret: '迷你哨戒炮',
   sniper: '穿透狙击光束',
   hazard: '过载地板',
+  canister: '连锁能量罐',
 };
 
 const BattlePerfOverlay: React.FC<{
@@ -811,6 +813,33 @@ export const BattleView: React.FC<BattleViewProps> = ({
               }}
             >
               {ARENA_RULE_META[hudSnap.arenaRuleId].name}
+            </span>
+          )}
+          {room.config.mutators && room.config.mutators.length > 0 && room.config.mutators.map((mid) => (
+            <span
+              key={mid}
+              className="highlight-tag"
+              title={PARTY_MUTATOR_META[mid].desc}
+              style={{
+                borderColor: PARTY_MUTATOR_META[mid].accentColor,
+                color: PARTY_MUTATOR_META[mid].accentColor,
+                fontWeight: 800,
+              }}
+            >
+              {PARTY_MUTATOR_META[mid].name}
+            </span>
+          ))}
+          {room.activeBounty && hudSnap?.bountyTargetId === room.activeBounty.targetId && (
+            <span
+              className="highlight-tag"
+              title="终结悬赏领跑者可获满弹 + 30 临时盾 + 25% 回血"
+              style={{
+                borderColor: '#DC2626',
+                color: '#DC2626',
+                fontWeight: 800,
+              }}
+            >
+              🎯 通缉：{room.activeBounty.targetName}
             </span>
           )}
           {hudSnap?.scheduleTier === 'late_duel' && (
