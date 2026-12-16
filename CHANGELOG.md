@@ -4,6 +4,19 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.0] - 2026-12-16
+
+### Added
+- **One-Shot Commander Orders (`shared/src/commanderOrders.ts`, `prep:setCommanderOrder`, `battle:triggerOrder`)**: Available from Round 1 (defaulting to `Emergency Retreat` + smart auto-trigger), each player selects one 3-second tactical macro override per round (`Emergency Retreat`, `All-Out Contest`, or `Focus Fire`) with dual-mode manual (`Q` / single battle button) + smart crisis auto-trigger execution. Hosts can toggle `allowManualCommanderOrder` in Lobby settings to enforce auto-only competitive rooms. Triggers take effect cleanly on the next AI macro decision window (never twitch-based direct control), display a public 3s pulsing halo/badge and feed alert, and are symmetrically equipped by `Pro` / `All-Star` / `HoF` bots.
+- **Tank Horn (`battle:honk`, `battle:horn`)**: Lightweight zero-snapshot-bloat party horn (`H` key or battle button) with 4 synthesized WebAudio variants (`normal`, rapid double-tap `double`, dead/spectator `glitch`, and post-battle linger `victory`), canvas ripple rings, 180ms hull jiggle, comic bubbles, server-side rate limiting (`1.5s` participants / `4.0s` eliminated spectators), max 2 concurrent audio voices, alert ducking, and an independent horn mute toggle.
+- **End-of-Match Fun Awards & Room Session Series Tracker (`MatchEndView.tsx`, `room:resetSeries`)**: Awards up to 3 verifiable non-economic honor titles per match (`医学奇迹`, `我杀我自己`, `几何学博士`, `真正的幕后黑手`, `拆迁办主任`, `全自动打卡机`, `就差一点`, `迷宫房东`) prioritizing distinct players, alongside a room-lifetime session series leaderboard that auto-expands after ≥ 2 matches across rematches and lobby returns (with host-only reset).
+- **`fastForwardBots()` Stress Benchmark (`server/src/perfBench.ts`)**: Added synchronous full-match bot fast-forward timing verification alongside the 8-player 6-arena tick and packet suite (`avg 647.7ms`, `max 1.33s` across 5-bot full matches).
+
+### Changed
+- **Engineering (`turret_engineer`) Balance Calibration & AI Turret Clearing**:
+  - Linearized Engineering scaling (`gadgetCdMult` step `0.06 → 0.035` floor `0.65`, `gadgetPowerMult` step `0.10 → 0.06`), lowered `Mini Sentry Turret` base HP (`60 → 40`), added a `16s` battery lifetime with a subtle canvas lifespan arc, lengthened turret rebuild cooldown (`12s → 14s`), and raised `Orbit Shield` base cooldown (`8s → 11s`).
+  - Added opportunistic enemy turret clearing to `BattleSimulation` AI aiming (strictly when no valid enemy tank shot is available, preventing turrets from acting as ammo-draining taunt decoys).
+
 ## [1.3.0] - 2026-12-16
 
 ### Added
