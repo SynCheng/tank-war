@@ -152,6 +152,10 @@ export function handleRawWsMessage(
       roomManager.returnToLobby(socketId);
       return;
     }
+    case 'room:voteRematch': {
+      roomManager.voteRematch(socketId, Boolean(msg.ready));
+      return;
+    }
     case 'prep:updateBuild': {
       const round = typeof msg.round === 'number' && Number.isInteger(msg.round) ? msg.round : undefined;
       const opId = typeof msg.opId === 'string' && msg.opId.length <= 64 ? msg.opId : undefined;

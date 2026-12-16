@@ -253,6 +253,35 @@ class SoundEngine {
         this.playChime(ctx, [494, 659], 0.04, 0.07);
         break;
       }
+      case 'wall_absorb': {
+        if (!this.throttle('wall_absorb', 70, prio)) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(240, t);
+        osc.frequency.exponentialRampToValueAtTime(95, t + 0.09);
+        gain.gain.setValueAtTime(0.08 * volScale, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.11);
+        break;
+      }
+      case 'overload_blast': {
+        if (!this.throttle('overload_blast', 120, prio)) return;
+        this.playNoiseBurst(ctx, 0.24, 0.18 * Math.max(0.7, volScale), 260);
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(320, t);
+        osc.frequency.exponentialRampToValueAtTime(72, t + 0.22);
+        gain.gain.setValueAtTime(0.11 * Math.max(0.7, volScale), t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.25);
+        break;
+      }
     }
   }
 

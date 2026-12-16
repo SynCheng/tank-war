@@ -1,6 +1,7 @@
 import {
   AI_DIFFICULTY_META,
   type AiDifficulty,
+  type ArenaRuleId,
   type Attributes,
   type BadgeId,
   type BattleEventSchedule,
@@ -15,6 +16,7 @@ import {
   type FinalKillTrace,
   GAME_CONSTANTS,
   type GameMode,
+  getArenaRuleConfig,
   getBattleEventSchedule,
   type GoldenWarningSnap,
   type KillCause,
@@ -22,6 +24,9 @@ import {
   type MazeDef,
   type MineSnap,
   type ObservedPublicClue,
+  OVERLOAD_ZONE_CONSTANTS,
+  type OverloadZonePhase,
+  type OverloadZoneSnap,
   type ProphetHint,
   type SelfBadgeImpact,
   type SelfDeathDamageEntry,
@@ -272,6 +277,18 @@ interface ScheduledSpawn {
   spawnAt: number;
 }
 
+interface OverloadZoneEntity {
+  id: string;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  radius: number;
+  phase: OverloadZonePhase;
+  dwellSec: number;
+  timerSec: number;
+}
+
 export interface BattleResult {
   durationSec: number;
   winnerOwnerKey: string; // playerId in FFA, or `team_${teamId}` in Team
@@ -304,9 +321,12 @@ export class BattleSimulation {
   readonly round: number;
   readonly mode: GameMode;
   readonly maze: MazeDef;
+  readonly arenaRuleId: ArenaRuleId;
   readonly schedule: BattleEventSchedule;
   private readonly pathfinder: MazePathfinder;
   private readonly destroyedWalls = new Set<string>();
+  private readonly absorberWalls = new Set<string>();
+  private readonly overloadZones: OverloadZoneEntity[] = [];
 
   private readonly tanks: TankEntity[] = [];
   private readonly tankById = new Map<string, TankEntity>();
@@ -373,6 +393,25 @@ export class BattleSimulation {
     this.effectivePoisonStartSec = this.schedule.poisonStartSec;
     this.nextNormalCpTime = this.schedule.firstNormalSec;
     this.pathfinder = new MazePathfinder(maze);
+
+    const arenaCfg = getArenaRuleConfig(maze.id);
+    this.arenaRuleId = arenaCfg.ruleId;
+    for (const wid of arenaCfg.absorberWallIds) {
+      this.absorberWalls.add(wid);
+    }
+    for (const oz of arenaCfg.overloadZones) {
+      this.overloadZones.push({
+        id: oz.id,
+        col: oz.col,
+        row: oz.row,
+        x: oz.x,
+        y: oz.y,
+        radius: oz.radius,
+        phase: 'idle',
+        dwellSec: 0,
+        timerSec: 0,
+      });
+    }
 
     this.poisonCenterX = maze.width / 2;
     this.poisonCenterY = maze.height / 2;
@@ -739,6 +778,9 @@ export class BattleSimulation {
 
     // Soft tank-to-tank separation
     this.resolveTankPairCollisions();
+
+    // 2b. Update Overload Floor zones (dwell -> irreversible warning -> blast -> cooldown)
+    this.updateOverloadZones(dt);
 
     // 3. Update bullets (continuous wall sweep, ricochet, magnetic curve, wall break, tank/turret hits)
     this.updateBullets(dt);
@@ -1262,6 +1304,14 @@ export class BattleSimulation {
         score -= Math.abs(dThreat - idealDist) * 1.1;
       }
 
+      // Mild preference for multi-exit cells to avoid dead ends without pulling kiting tanks onto center hubs
+      score += this.pathfinder.getCellExitCount(j.x, j.y) * 8;
+      // Avoid retreating into active charging/warning overload zones
+      const hazardCost = this.pathfinder.getCellHazardCost(j.x, j.y);
+      if (hazardCost > 0) {
+        score -= hazardCost * 70;
+      }
+
       score -= dSelf * 0.35;
 
       if (score > bestScore) {
@@ -1270,6 +1320,30 @@ export class BattleSimulation {
       }
     }
 
+    return bestPos;
+  }
+
+  private pickOverloadEscapePos(tank: TankEntity, zone: OverloadZoneEntity): Vec2 {
+    const safeLimit = Math.max(65, this.poisonCurrentRadius - 35);
+    let bestPos: Vec2 = { x: this.poisonCenterX, y: this.poisonCenterY };
+    let bestScore = -Infinity;
+    for (const j of this.maze.junctions) {
+      const dZone = dist(j.x, j.y, zone.x, zone.y);
+      if (dZone <= zone.radius + GAME_CONSTANTS.TANK_RADIUS + 18) continue;
+      const dSelf = dist(tank.x, tank.y, j.x, j.y);
+      if (dSelf > 220) continue;
+      let score = 200 - dSelf * 0.9 + this.pathfinder.getCellExitCount(j.x, j.y) * 20;
+      const dSafe = dist(j.x, j.y, this.poisonCenterX, this.poisonCenterY);
+      if (this.poisonActive && dSafe > safeLimit) {
+        score -= 700 + (dSafe - safeLimit) * 3;
+      }
+      const otherHazard = this.pathfinder.getCellHazardCost(j.x, j.y);
+      if (otherHazard > 0) score -= otherHazard * 80;
+      if (score > bestScore) {
+        bestScore = score;
+        bestPos = { x: j.x, y: j.y };
+      }
+    }
     return bestPos;
   }
 
@@ -1284,10 +1358,34 @@ export class BattleSimulation {
         if (this.poisonActive && dist(j.x, j.y, this.poisonCenterX, this.poisonCenterY) > safeLimit) {
           return false;
         }
+        if (this.pathfinder.getCellHazardCost(j.x, j.y) >= 2.0) {
+          return false;
+        }
         return !hasLineOfSight(j.x, j.y, enemy.x, enemy.y, this.maze.walls, this.destroyedWalls, WALL_HALF);
       })
       .sort((a, b) => distSq(tank.x, tank.y, a.x, a.y) - distSq(tank.x, tank.y, b.x, b.y))
-      .slice(0, 3);
+      .slice(0, 5);
+
+    const immuneToSelf = tank.stats.badges.has('blast_liner');
+    const maxBounces = Math.min(tank.stats.maxBounces, 2);
+    const verifyTargets: RicochetTarget[] = [
+      {
+        id: enemy.id,
+        x: enemy.x,
+        y: enemy.y,
+        radius: enemy.effectiveRadius + 2,
+        isEnemy: true,
+        isSelf: false,
+      },
+      {
+        id: tank.id,
+        x: tank.x,
+        y: tank.y,
+        radius: tank.effectiveRadius + 2,
+        isEnemy: false,
+        isSelf: true,
+      },
+    ];
 
     for (const j of candidates) {
       const bankAngles = findAnalyticalRicochetAngles(
@@ -1299,9 +1397,26 @@ export class BattleSimulation {
         this.maze.walls,
         this.destroyedWalls,
         false,
+        this.absorberWalls,
       );
-      if (bankAngles.length > 0) {
-        return { x: j.x, y: j.y };
+      for (let i = 0; i < bankAngles.length && i < 6; i++) {
+        const res = traceRicochetShot(
+          j.x,
+          j.y,
+          bankAngles[i],
+          maxBounces,
+          380,
+          GAME_CONSTANTS.BULLET_RADIUS,
+          WALL_HALF,
+          this.maze.walls,
+          this.destroyedWalls,
+          verifyTargets,
+          immuneToSelf,
+          this.absorberWalls,
+        );
+        if (res.hitsEnemyId === enemy.id && !res.hitsSelf && res.bouncesUsed >= 1) {
+          return { x: j.x, y: j.y };
+        }
       }
     }
     return null;
@@ -1413,6 +1528,51 @@ export class BattleSimulation {
         intent?: string;
       }
       const options: MacroOption[] = [];
+      const riskWeight =
+        isLowHp && lowReaction === 'survive'
+          ? 1.8
+          : isLowHp && (lowReaction === 'berserk' || lowReaction === 'suicide_cap')
+            ? 0.25
+            : stance === 'stealth'
+              ? 1.4
+              : stance === 'rush'
+                ? 0.7
+                : 1.0;
+
+      // Overload Floor evacuation (triggers before blast unless committing to lethal berserk/cap finish)
+      if (this.overloadZones.length > 0) {
+        for (const oz of this.overloadZones) {
+          if (oz.phase !== 'warning' && !(oz.phase === 'charging' && oz.dwellSec >= OVERLOAD_ZONE_CONSTANTS.DWELL_SEC * 0.7)) {
+            continue;
+          }
+          const dZone = dist(tank.x, tank.y, oz.x, oz.y);
+          if (dZone <= oz.radius + tank.effectiveRadius * 0.65) {
+            const activeCpHere = this.checkpoints.find(
+              (cp) => dist(tank.x, tank.y, cp.x, cp.y) <= cp.radius + 4,
+            );
+            const capFinishSec = activeCpHere
+              ? (1 - activeCpHere.progress) * (GAME_CONSTANTS.BASE_CAPTURE_TIME / tank.stats.captureSpeedMult)
+              : Infinity;
+            const timeToBlast =
+              oz.phase === 'warning'
+                ? oz.timerSec
+                : OVERLOAD_ZONE_CONSTANTS.DWELL_SEC - oz.dwellSec + OVERLOAD_ZONE_CONSTANTS.WARNING_SEC;
+            const safeToFinishCap = activeCpHere && capFinishSec + 0.22 < timeToBlast;
+            if (!safeToFinishCap) {
+              const escapePos = this.pickOverloadEscapePos(tank, oz);
+              const isCritical = oz.phase === 'warning';
+              const evadeScore = isCritical
+                ? isLowHp && lowReaction === 'berserk' && tank.hp > OVERLOAD_ZONE_CONSTANTS.DAMAGE + 12
+                  ? 440
+                  : 1050
+                : isLowHp && lowReaction === 'survive'
+                  ? 680
+                  : 460;
+              options.push({ pos: escapePos, score: evadeScore, intent: '撤离过载区' });
+            }
+          }
+        }
+      }
 
       // Poison pull (highest priority when outside or near edge of safe zone)
       const distToSafeCenter = dist(tank.x, tank.y, this.poisonCenterX, this.poisonCenterY);
@@ -1432,7 +1592,8 @@ export class BattleSimulation {
       // Active Checkpoints (maze path-distance & ETA-aware evaluation)
       const poisonShrinkRate = this.poisonMaxRadius / 30;
       for (const cp of this.checkpoints) {
-        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, cp.x, cp.y);
+        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, cp.x, cp.y, riskWeight);
+        if (!Number.isFinite(d)) continue;
         let weight = cp.kind === 'golden' ? 430 : 285;
         if (goal === 'capture') weight *= 1.55;
         else if (goal === 'treasure' && cp.kind === 'golden') weight *= 1.65;
@@ -1504,7 +1665,8 @@ export class BattleSimulation {
       // Prophet Bounty (Tactics 9): pre-rotate to guaranteed spawns appearing within 3s!
       if (tank.stats.badges.has('prophet_bounty')) {
         for (const s of this.getGuaranteedUpcomingSpawns()) {
-          const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, s.x, s.y);
+          const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, s.x, s.y, riskWeight);
+          if (!Number.isFinite(d)) continue;
           let bonus = s.kind === 'chest' ? 480 : s.kind === 'golden' ? 520 : 380;
           if (this.poisonActive) {
             const sDist = dist(s.x, s.y, this.poisonCenterX, this.poisonCenterY);
@@ -1518,7 +1680,8 @@ export class BattleSimulation {
 
       // Active Respec Chests
       for (const ch of this.chests) {
-        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, ch.x, ch.y);
+        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, ch.x, ch.y, riskWeight);
+        if (!Number.isFinite(d)) continue;
         let weight = 360;
         if (goal === 'treasure') weight = 620;
         else if (goal === 'balanced') weight = 380;
@@ -1548,11 +1711,23 @@ export class BattleSimulation {
 
       // Enemy Engagement / Avoidance (strictly using visible enemies or recent memory)
       if (primaryEnemy) {
-        const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y);
+        const d = this.pathfinder.estimatePathDistance(
+          tank.x,
+          tank.y,
+          primaryEnemy.x,
+          primaryEnemy.y,
+          riskWeight,
+        );
         const directDist = dist(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y);
         let huntWeight = 230;
         if (goal === 'hunt') huntWeight = 420;
         else if (goal === 'capture') huntWeight = 130;
+
+        // Count how many visible enemies currently have direct LOS on us (crossfire check)
+        let losThreatCount = 0;
+        for (const e of visibleEnemies) {
+          if (losCache.get(e.id)) losThreatCount++;
+        }
 
         if (isLowHp && lowReaction === 'survive') {
           const fleePos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 260);
@@ -1560,53 +1735,87 @@ export class BattleSimulation {
         } else if (isLowHp && lowReaction === 'berserk') {
           options.push({ pos: { x: primaryEnemy.x, y: primaryEnemy.y }, score: 580 - d * 0.2, intent: '残血拼命反打' });
         } else if (stance === 'stealth') {
-          if (directDist < 210) {
-            const coverPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 240);
-            options.push({ pos: coverPos, score: 400, intent: '绕掩体避视野' });
+          if (directDist < 220) {
+            const coverPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 250);
+            options.push({ pos: coverPos, score: 420, intent: '绕掩体避视野' });
           }
         } else if (stance === 'rush') {
-          if (directDist < 68) {
-            const strafePos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 95);
-            options.push({ pos: strafePos, score: huntWeight + 100, intent: '近距拉扯压制' });
+          // Opportunistic rush: avoid feeding into multi-way crossfire or pushing with empty mag
+          const crossfireDanger = losThreatCount >= 2 && tank.hp / tank.maxHp < 0.85;
+          const reloadingNearEnemy = tank.ammo === 0 && directDist < 180;
+          if (crossfireDanger || reloadingNearEnemy) {
+            const resetPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 165);
+            options.push({
+              pos: resetPos,
+              score: huntWeight + 150,
+              intent: reloadingNearEnemy ? '换弹绕掩体再突' : '避交叉火力找单挑',
+            });
+          } else if (directDist < 92) {
+            // Close-quarters perpendicular flank instead of turning away and fleeing
+            const toAng = Math.atan2(primaryEnemy.y - tank.y, primaryEnemy.x - tank.x);
+            const sideSign = ((tank.id.charCodeAt(0) + Math.floor(this.elapsedSec / 2.5)) % 2 === 0) ? 1 : -1;
+            const flankAng = toAng + sideSign * (Math.PI * 0.52);
+            const flankX = clamp(tank.x + Math.cos(flankAng) * 76, 36, this.maze.width - 36);
+            const flankY = clamp(tank.y + Math.sin(flankAng) * 76, 36, this.maze.height - 36);
+            options.push({
+              pos: { x: flankX, y: flankY },
+              score: huntWeight + 135,
+              intent: '近距侧翼绕切',
+            });
           } else {
+            // Push decisively when loaded & target is isolated / reloading / HP-disadvantaged
+            const enemyWeak =
+              primaryEnemy.ammo === 0 ||
+              primaryEnemy.hp / primaryEnemy.maxHp < tank.hp / tank.maxHp - 0.1 ||
+              losThreatCount <= 1;
+            const commitBonus = enemyWeak ? 140 : 75;
             options.push({
               pos: { x: primaryEnemy.x, y: primaryEnemy.y },
-              score: huntWeight + 120 - d * 0.25,
-              intent: '贴脸突进交火',
+              score: huntWeight + commitBonus - d * 0.2,
+              intent: '抓窗贴脸突进',
             });
           }
         } else if (stance === 'kite') {
-          if (primaryEnemy.invulnTimer > 0 && directDist < 215) {
-            const coverPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 235);
-            options.push({ pos: coverPos, score: huntWeight + 150, intent: '避开对手无敌' });
-          } else if (directDist < 145) {
-            const kitePos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 195);
-            options.push({ pos: kitePos, score: huntWeight + 95, intent: '风筝拉扯距离' });
+          if (primaryEnemy.invulnTimer > 0 && directDist < 200) {
+            const coverPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 210);
+            options.push({ pos: coverPos, score: huntWeight + 125, intent: '避开对手无敌' });
+          } else if (directDist < 118) {
+            const kitePos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 162);
+            options.push({ pos: kitePos, score: huntWeight + 70, intent: '风筝拉扯距离' });
+          } else if (directDist <= 185) {
+            const strafePos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 158);
+            options.push({ pos: strafePos, score: huntWeight + 15, intent: '中距稳步拉扯' });
           } else {
             options.push({
               pos: { x: primaryEnemy.x, y: primaryEnemy.y },
-              score: huntWeight - d * 0.35,
-              intent: '中距拉扯消耗',
+              score: huntWeight - 10 - d * 0.34,
+              intent: '逼近中距消耗',
             });
           }
         } else if (stance === 'ricochet') {
           const bankCorner = this.pickRicochetCornerPos(tank, primaryEnemy);
           if (bankCorner) {
-            options.push({ pos: bankCorner, score: huntWeight + 135, intent: '绕墙找折射角' });
-          } else if (directDist < 125) {
-            const bankPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 200);
-            options.push({ pos: bankPos, score: huntWeight + 75, intent: '后撤架折射墙' });
+            options.push({ pos: bankCorner, score: huntWeight + 110, intent: '绕墙找折射角' });
+          } else if (directDist < 115) {
+            const bankPos = this.pickTacticalRetreatPos(tank, primaryEnemy, false, 170);
+            options.push({ pos: bankPos, score: huntWeight + 50, intent: '拉开寻折射位' });
           } else {
             options.push({
               pos: { x: primaryEnemy.x, y: primaryEnemy.y },
-              score: huntWeight + 30 - d * 0.3,
+              score: huntWeight + 20 - d * 0.3,
               intent: '逼近寻折射位',
             });
           }
         }
       } else if (recentMemPos && stance !== 'stealth' && !(isLowHp && lowReaction === 'survive')) {
-        const dMem = this.pathfinder.estimatePathDistance(tank.x, tank.y, recentMemPos.x, recentMemPos.y);
-        if (dMem > 42) {
+        const dMem = this.pathfinder.estimatePathDistance(
+          tank.x,
+          tank.y,
+          recentMemPos.x,
+          recentMemPos.y,
+          riskWeight,
+        );
+        if (Number.isFinite(dMem) && dMem > 42) {
           const memWeight = goal === 'hunt' ? 280 : 170;
           options.push({ pos: recentMemPos, score: memWeight - dMem * 0.3, intent: '追索残影坐标' });
         }
@@ -1652,10 +1861,26 @@ export class BattleSimulation {
       }
 
       options.sort((a, b) => b.score - a.score);
-      const chosenOpt = options[0];
+      // Pick highest-scoring reachable option so unreachable targets cleanly fall back
+      let chosenOpt = options[0];
+      let chosenPath: Vec2[] = [];
+      for (const opt of options) {
+        const search = this.pathfinder.findPathResult(
+          tank.x,
+          tank.y,
+          opt.pos.x,
+          opt.pos.y,
+          riskWeight,
+        );
+        if (search.reachable) {
+          chosenOpt = opt;
+          chosenPath = search.path;
+          break;
+        }
+      }
       tank.goalPos = chosenOpt.pos;
       tank.intentHint = chosenOpt.intent;
-      tank.path = this.pathfinder.findPath(tank.x, tank.y, chosenOpt.pos.x, chosenOpt.pos.y);
+      tank.path = chosenPath;
     }
 
     // 2. Micro Aiming & Shooting Layer
@@ -1682,14 +1907,20 @@ export class BattleSimulation {
     const diffCfg = AI_DIFFICULTY_META[tank.aiDifficulty];
     const immuneToSelf = tank.stats.badges.has('blast_liner');
     const canGeo = tank.stats.badges.has('geometry_master');
-    const maxScanBounces = canGeo
-      ? Math.min(tank.stats.maxBounces, tank.aiDifficulty === 'rookie' ? 1 : 3)
-      : tank.strategy.engageStance === 'ricochet'
-        ? Math.min(
-            tank.stats.maxBounces,
-            tank.aiDifficulty === 'rookie' ? 0 : Math.max(diffCfg.maxRicochetScan, 2),
-          )
-        : Math.min(tank.stats.maxBounces, diffCfg.maxRicochetScan);
+    const stance = tank.strategy.engageStance;
+    const maxScanBounces =
+      stance === 'stealth'
+        ? canGeo
+          ? 1
+          : 0
+        : canGeo
+          ? Math.min(tank.stats.maxBounces, tank.aiDifficulty === 'rookie' ? 1 : 3)
+          : stance === 'ricochet'
+            ? Math.min(
+                tank.stats.maxBounces,
+                tank.aiDifficulty === 'rookie' ? 0 : Math.max(diffCfg.maxRicochetScan, 2),
+              )
+            : Math.min(tank.stats.maxBounces, Math.min(diffCfg.maxRicochetScan, 1));
 
     // Build target list for raycasting (only visible enemies + self so we never snipe cloaked/out-of-sight tanks)
     const visibleSet = new Set(visibleEnemies.map((e) => e.id));
@@ -1729,6 +1960,7 @@ export class BattleSimulation {
         this.destroyedWalls,
         rayTargets,
         immuneToSelf,
+        this.absorberWalls,
       );
 
       if (res.hitsEnemyId && !res.hitsSelf) {
@@ -1823,6 +2055,7 @@ export class BattleSimulation {
           this.maze.walls,
           this.destroyedWalls,
           canGeo,
+          this.absorberWalls,
         );
         for (let i = 0; i < candAngles.length; i++) {
           const testAngle = candAngles[i];
@@ -1838,6 +2071,7 @@ export class BattleSimulation {
             this.destroyedWalls,
             rayTargets,
             immuneToSelf,
+            this.absorberWalls,
           );
           if (res.hitsEnemyId && !res.hitsSelf && res.bouncesUsed >= 1) {
             let prio = 135 - res.bouncesUsed * 10 - res.totalDist * 0.09;
@@ -1869,6 +2103,7 @@ export class BattleSimulation {
             this.destroyedWalls,
             rayTargets,
             immuneToSelf,
+            this.absorberWalls,
           );
           if (res.hitsEnemyId && !res.hitsSelf) {
             let prio = 115 - res.bouncesUsed * 12 - res.totalDist * 0.1;
@@ -1891,7 +2126,9 @@ export class BattleSimulation {
           ? Math.atan2(primaryEnemy.y - tank.y, primaryEnemy.x - tank.x)
           : tank.angle;
 
-    const turretTurnRate = tank.stats.turnSpeed * 2.1;
+    const primaryDist = primaryEnemy ? dist(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y) : Infinity;
+    const rushCqcTrack = stance === 'rush' && primaryDist < 185 ? 2.65 : 2.1;
+    const turretTurnRate = tank.stats.turnSpeed * rushCqcTrack;
     const diff = angleDiff(tank.turretAngle, desiredTurret);
     tank.turretAngle = normalizeAngle(
       tank.turretAngle + clamp(diff, -turretTurnRate * dt, turretTurnRate * dt),
@@ -1903,26 +2140,42 @@ export class BattleSimulation {
     }
 
     // Fire if aligned, loaded, and off cooldown!
-    const stealthHold =
-      tank.strategy.engageStance === 'stealth' &&
-      tank.cloaked &&
-      primaryEnemy &&
-      dist(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y) > 135;
+    // Stealth stance trades proactive poke firepower for safety even without optical_camo:
+    // fires freely in close self-defense, to finish low-HP foes, or to interrupt cappers,
+    // while holding long-range or multi-enemy exposed shots.
+    let stealthHold = false;
+    if (stance === 'stealth' && primaryEnemy) {
+      const targetCapping = this.checkpoints.some(
+        (cp) => dist(primaryEnemy.x, primaryEnemy.y, cp.x, cp.y) <= cp.radius + 8,
+      );
+      const targetLowHp = primaryEnemy.hp / primaryEnemy.maxHp <= 0.45;
+      const inCloseSelfDefense = primaryDist <= 145;
+      const lateForceFight = this.poisonActive && this.poisonCurrentRadius < 180;
+      if (tank.cloaked && primaryDist > 135) {
+        stealthHold = true;
+      } else if (!inCloseSelfDefense && !targetLowHp && !targetCapping && !lateForceFight) {
+        if (primaryDist > 170 || visibleEnemies.length >= 2) {
+          stealthHold = true;
+        }
+      }
+    }
 
+    const alignTol = stance === 'rush' && primaryDist < 160 ? 0.19 : 0.16;
     if (
       chosenAngle !== null &&
       !stealthHold &&
       tank.silenceTimer <= 0 &&
-      Math.abs(angleDiff(tank.turretAngle, chosenAngle)) < 0.16 &&
+      Math.abs(angleDiff(tank.turretAngle, chosenAngle)) < alignTol &&
       tank.ammo > 0 &&
       tank.fireCooldown <= 0
     ) {
       // Combine AI difficulty aim error + movement spread (Precision reduces spread; Steady Aim removes movement penalty)
       const baseErrRad = ((diffCfg.aimErrorDeg * Math.PI) / 180) * tank.stats.aimSpreadMult;
       const movingFast = Math.hypot(tank.vx, tank.vy) > 30;
+      const cqcStability = stance === 'rush' && primaryDist < 165 ? 0.35 : 1.0;
       const moveSpreadRad =
         movingFast && !tank.stats.badges.has('steady_aim')
-          ? ((2.6 * Math.PI) / 180) * tank.stats.aimSpreadMult
+          ? ((2.6 * Math.PI) / 180) * tank.stats.aimSpreadMult * cqcStability
           : 0;
       const totalSpread = baseErrRad + moveSpreadRad;
       const fireAngle =
@@ -2047,11 +2300,17 @@ export class BattleSimulation {
     const diffCfg = AI_DIFFICULTY_META[tank.aiDifficulty];
     const isBerserk = tank.hp / tank.maxHp < 0.3 && tank.strategy.lowHpReaction === 'berserk';
     const hasNimble = tank.stats.badges.has('nimble_evade');
+    const mob = tank.attributes.mobility;
     const awarenessMult =
       tank.aiDifficulty === 'rookie' ? 0.62 : tank.aiDifficulty === 'hof' ? 1.18 : 1.0;
-    const lookahead = (hasNimble ? 0.72 : 0.36) * awarenessMult;
-    const senseRange = (hasNimble ? 190 : 105) * awarenessMult;
-    const baseStrength = (hasNimble ? 2.4 : 0.9 + tank.attributes.mobility * 0.12) * diffCfg.dodgeScale;
+    // Smoothed Mobility 3 dodge milestone: avoids the abrupt 0.36s -> 0.72s cliff while continuing to reward Mob 4..10
+    const lookahead =
+      (hasNimble ? 0.62 + Math.max(0, mob - 3) * 0.02 : 0.36 + mob * 0.03) * awarenessMult;
+    const senseRange =
+      (hasNimble ? 166 + Math.max(0, mob - 3) * 6 : 105 + mob * 12) * awarenessMult;
+    const baseStrength =
+      (hasNimble ? 1.92 + Math.max(0, mob - 3) * 0.1 : 0.9 + mob * 0.14) * diffCfg.dodgeScale;
+    const dodgePad = hasNimble ? 14.5 + Math.max(0, mob - 3) * 0.7 : 9 + mob * 0.8;
     // Berserk commits aggressively only when loaded AND able to trade direct fire;
     // preserves dodge while reloading or moving through blind corridors so it doesn't eat free hits.
     let berserkHasDirectTrade = false;
@@ -2123,10 +2382,14 @@ export class BattleSimulation {
           tank.x - (b.x + b.vx * directT),
           tank.y - (b.y + b.vy * directT),
         );
-        const dangerCheckR = tank.effectiveRadius + b.radius + (hasNimble ? 18 : 9);
+        const dangerCheckR = tank.effectiveRadius + b.radius + dodgePad;
         if (directMiss < dangerCheckR && directT > 0) {
           segDur = hitTime;
-        } else if (b.bounces < b.maxBounces && hitTime < lookahead) {
+        } else if (
+          !this.absorberWalls.has(wallAhead.wall.id) &&
+          b.bounces < b.maxBounces &&
+          hitTime < lookahead
+        ) {
           const dot = b.vx * wallAhead.nx + b.vy * wallAhead.ny;
           segOriginX = wallAhead.x + wallAhead.nx * 0.4;
           segOriginY = wallAhead.y + wallAhead.ny * 0.4;
@@ -2148,7 +2411,7 @@ export class BattleSimulation {
       const missX = tank.x - closestX;
       const missY = tank.y - closestY;
       const missDist = Math.hypot(missX, missY);
-      const dangerR = tank.effectiveRadius + b.radius + (hasNimble ? 18 : 9);
+      const dangerR = tank.effectiveRadius + b.radius + dodgePad;
 
       if (missDist < dangerR) {
         if (tClosest < 0.28) urgentThreat = true;
@@ -2635,6 +2898,26 @@ export class BattleSimulation {
             break;
           }
 
+          // Arena Rule: Absorber Wall swallows normal/homing/sniper/HE shells cleanly (no bounce, no HE splash)
+          if (this.absorberWalls.has(wallHit.wall.id)) {
+            this.pendingBulletEvents.push({
+              bulletId: b.id,
+              subT: Math.round(wallSubT * 1000) / 1000,
+              x: Math.round(b.x * 10) / 10,
+              y: Math.round(b.y * 10) / 10,
+              kind: 'absorb',
+              ownerId: b.ownerId,
+              bounces: b.bounces,
+            });
+            this.emitVfx('wall_absorb', b.x, b.y, {
+              color: '#6366F1',
+              actorId: b.ownerId,
+            });
+            alive = false;
+            b.removed = true;
+            break;
+          }
+
           b.bounces++;
           if (b.bounces > b.maxBounces) {
             if (b.isExplosive) {
@@ -3016,7 +3299,7 @@ export class BattleSimulation {
     amount: number,
     attackerId: string | null,
     source: {
-      kind: 'direct' | 'splash' | 'poison' | 'mine' | 'turret' | 'sniper';
+      kind: 'direct' | 'splash' | 'poison' | 'mine' | 'turret' | 'sniper' | 'hazard';
       bounces?: number;
       ignoreOverhealShield?: boolean;
       isCrit?: boolean;
@@ -3024,14 +3307,15 @@ export class BattleSimulation {
     },
   ): void {
     const isPoison = source.kind === 'poison';
+    const isHazard = source.kind === 'hazard';
     if (!target.alive) return;
     if (!isPoison && target.invulnTimer > 0) return;
 
     let dmg = Math.max(0, amount);
     if (isPoison && target.stats.poisonResistPct > 0) {
       dmg *= 1 - target.stats.poisonResistPct;
-    } else if (!isPoison) {
-      // Engineering composite armor DR (+1.5%/pt, ignores piercing sniper half)
+    } else if (!isPoison && !isHazard) {
+      // Engineering composite armor DR (+0.8%/pt, ignores piercing sniper half)
       if (target.stats.engineeringDamageResistPct > 0) {
         const dr = source.kind === 'sniper'
           ? target.stats.engineeringDamageResistPct * 0.5
@@ -3060,26 +3344,34 @@ export class BattleSimulation {
     if (totalShownDmg >= 0.5) {
       const logCause: KillCause = isPoison
         ? 'poison'
-        : attacker && attacker.id === target.id
-          ? source.kind === 'splash'
-            ? 'self_splash'
-            : 'self_ricochet'
-          : source.kind === 'mine'
-            ? 'mine'
-            : source.kind === 'turret'
-              ? 'turret'
-              : source.kind === 'sniper'
-                ? 'sniper'
-                : source.kind === 'splash'
-                  ? 'splash'
-                  : (source.bounces ?? 0) >= 1
-                    ? 'ricochet'
-                    : 'direct';
+        : isHazard
+          ? 'hazard'
+          : attacker && attacker.id === target.id
+            ? source.kind === 'splash'
+              ? 'self_splash'
+              : 'self_ricochet'
+            : source.kind === 'mine'
+              ? 'mine'
+              : source.kind === 'turret'
+                ? 'turret'
+                : source.kind === 'sniper'
+                  ? 'sniper'
+                  : source.kind === 'splash'
+                    ? 'splash'
+                    : (source.bounces ?? 0) >= 1
+                      ? 'ricochet'
+                      : 'direct';
       target.damageLog.push({
         time: this.elapsedSec,
-        sourceId: isPoison ? 'poison' : (attacker?.id ?? 'unknown'),
-        sourceName: isPoison ? '迷宫毒圈' : (attacker?.id === target.id ? '自身反弹/溅射' : (attacker?.name ?? '未知')),
-        color: isPoison ? '#16A34A' : (attacker?.color ?? '#64748b'),
+        sourceId: isPoison ? 'poison' : isHazard ? 'hazard' : (attacker?.id ?? 'unknown'),
+        sourceName: isPoison
+          ? '迷宫毒圈'
+          : isHazard
+            ? '过载地板'
+            : attacker?.id === target.id
+              ? '自身反弹/溅射'
+              : (attacker?.name ?? '未知'),
+        color: isPoison ? '#16A34A' : isHazard ? '#EA580C' : (attacker?.color ?? '#64748b'),
         amount: totalShownDmg,
         cause: logCause,
       });
@@ -3207,6 +3499,13 @@ export class BattleSimulation {
           targetId: target.id,
           cause: 'poison',
         });
+      } else if (isHazard) {
+        target.deathCause = 'hazard';
+        this.addFeed(`${target.name} 被过载地板击毁！`, '#EA580C', {
+          kind: 'hazard',
+          targetId: target.id,
+          cause: 'hazard',
+        });
       } else if (attacker && attacker.id === target.id) {
         target.selfKilled = true;
         const selfCause: KillCause = source.kind === 'splash' ? 'self_splash' : 'self_ricochet';
@@ -3324,16 +3623,23 @@ export class BattleSimulation {
         .sort((a, b) => b.amount - a.amount)
         .slice(0, 4);
 
-      const finalCause: KillCause = target.deathCause ?? (isPoison ? 'poison' : 'direct');
+      const finalCause: KillCause =
+        target.deathCause ?? (isPoison ? 'poison' : isHazard ? 'hazard' : 'direct');
       const finalTracePts =
         source.tracePoints && source.tracePoints.length >= 2
           ? [...source.tracePoints]
           : undefined;
       target.deathRecap = {
         eliminatedAtSec: Math.round(this.elapsedSec * 10) / 10,
-        killerId: isPoison ? null : (attacker?.id ?? null),
-        killerName: isPoison ? '迷宫毒圈' : (attacker?.id === target.id ? `${target.name}（自伤）` : (attacker?.name ?? '未知')),
-        killerColor: isPoison ? '#16A34A' : (attacker?.color ?? target.color),
+        killerId: isPoison || isHazard ? null : (attacker?.id ?? null),
+        killerName: isPoison
+          ? '迷宫毒圈'
+          : isHazard
+            ? '过载地板'
+            : attacker?.id === target.id
+              ? `${target.name}（自伤）`
+              : (attacker?.name ?? '未知'),
+        killerColor: isPoison ? '#16A34A' : isHazard ? '#EA580C' : (attacker?.color ?? target.color),
         cause: finalCause,
         bounces,
         last5sDamage,
@@ -3495,6 +3801,80 @@ export class BattleSimulation {
           actorId: opener.id,
         });
         this.chests.splice(i, 1);
+      }
+    }
+  }
+
+  private updateOverloadZones(dt: number): void {
+    if (this.overloadZones.length === 0) return;
+
+    this.pathfinder.clearHazardCosts();
+
+    for (const zone of this.overloadZones) {
+      let occupied = false;
+      for (const tank of this.tanks) {
+        if (!tank.alive) continue;
+        if (dist(tank.x, tank.y, zone.x, zone.y) <= zone.radius) {
+          occupied = true;
+          break;
+        }
+      }
+
+      if (zone.phase === 'idle') {
+        if (occupied) {
+          zone.phase = 'charging';
+          zone.dwellSec = dt;
+        }
+      } else if (zone.phase === 'charging') {
+        if (occupied) {
+          zone.dwellSec += dt;
+          if (zone.dwellSec >= OVERLOAD_ZONE_CONSTANTS.DWELL_SEC) {
+            zone.dwellSec = OVERLOAD_ZONE_CONSTANTS.DWELL_SEC;
+            zone.phase = 'warning';
+            zone.timerSec = OVERLOAD_ZONE_CONSTANTS.WARNING_SEC;
+          }
+        } else {
+          zone.dwellSec = Math.max(0, zone.dwellSec - dt * OVERLOAD_ZONE_CONSTANTS.DECAY_RATE);
+          if (zone.dwellSec <= 0) {
+            zone.phase = 'idle';
+          }
+        }
+      } else if (zone.phase === 'warning') {
+        // Irreversible once triggered: finishes blast even if trigger tank leaves
+        zone.timerSec -= dt;
+        if (zone.timerSec <= 0) {
+          this.lastCombatOrCapSec = this.elapsedSec;
+          this.emitVfx('overload_blast', zone.x, zone.y, {
+            radius: zone.radius + 10,
+            color: '#EA580C',
+            text: `过载 -${OVERLOAD_ZONE_CONSTANTS.DAMAGE}`,
+          });
+          for (const tank of this.tanks) {
+            if (!tank.alive) continue;
+            if (dist(tank.x, tank.y, zone.x, zone.y) <= zone.radius + tank.effectiveRadius * 0.45) {
+              this.applyDamage(tank, OVERLOAD_ZONE_CONSTANTS.DAMAGE, null, { kind: 'hazard' });
+            }
+          }
+          zone.phase = 'cooldown';
+          zone.timerSec = OVERLOAD_ZONE_CONSTANTS.COOLDOWN_SEC;
+          zone.dwellSec = 0;
+        }
+      } else if (zone.phase === 'cooldown') {
+        zone.timerSec -= dt;
+        if (zone.timerSec <= 0) {
+          zone.phase = 'idle';
+          zone.timerSec = 0;
+        }
+      }
+
+      // Update unified pathfinder hazard cost map for AI routing
+      if (zone.phase === 'warning') {
+        this.pathfinder.addCellHazardCost(zone.row, zone.col, 6.0);
+      } else if (
+        zone.phase === 'charging' &&
+        zone.dwellSec >= OVERLOAD_ZONE_CONSTANTS.DWELL_SEC * 0.45
+      ) {
+        this.pathfinder.addCellHazardCost(zone.row, zone.col, 2.5);
       }
     }
   }
@@ -3706,6 +4086,26 @@ export class BattleSimulation {
         ? this.lastKillTrace
         : undefined;
 
+    const overloadZonesSnap: OverloadZoneSnap[] | undefined =
+      this.overloadZones.length > 0
+        ? this.overloadZones.map((z) => ({
+            id: z.id,
+            phase: z.phase,
+            progress:
+              z.phase === 'charging'
+                ? Math.round(clamp(z.dwellSec / OVERLOAD_ZONE_CONSTANTS.DWELL_SEC, 0, 1) * 100) / 100
+                : z.phase === 'warning'
+                  ? Math.round(
+                      clamp(1 - z.timerSec / OVERLOAD_ZONE_CONSTANTS.WARNING_SEC, 0, 1) * 100,
+                    ) / 100
+                  : z.phase === 'cooldown'
+                    ? Math.round(
+                        clamp(1 - z.timerSec / OVERLOAD_ZONE_CONSTANTS.COOLDOWN_SEC, 0, 1) * 100,
+                      ) / 100
+                    : 0,
+          }))
+        : undefined;
+
     return {
       seq: this.tickSeq,
       tickRate,
@@ -3714,6 +4114,8 @@ export class BattleSimulation {
       mazeId: this.maze.id,
       mazeName: this.maze.name,
       mazeTerrainLabel: this.maze.terrainLabel,
+      arenaRuleId: this.arenaRuleId,
+      overloadZones: overloadZonesSnap,
       scheduleTier: this.schedule.tier,
       width: this.maze.width,
       height: this.maze.height,

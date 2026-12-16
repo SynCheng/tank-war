@@ -47,6 +47,7 @@ import { GoldPointsMedallion } from './GoldPointsMedallion';
 import { RadarChart10 } from './RadarChart10';
 import { StageTimelineBar } from './StageTimelineBar';
 import { RulesButton } from './RulesButton';
+import { ArenaPreviewCard } from './ArenaPreviewCard';
 
 export interface OpponentWatchNote {
   targetId: string;
@@ -754,6 +755,14 @@ export const PrepView: React.FC<PrepViewProps> = ({
         mode={room.config.mode}
         aliveUnits={room.players.filter((p) => p.aliveInMatch).length}
       />
+
+      {/* Public Next-Arena Preview (walls + special rule anchors; spawns/checkpoints stay hidden) */}
+      {room.nextArena && (
+        <ArenaPreviewCard
+          arena={room.nextArena}
+          labelPrefix={`R${room.round} 即将开战`}
+        />
+      )}
 
       {/* Local Respec Draft Banner (atomic commit — zero accidental empty-tank round) */}
       {respecDraftMode && (

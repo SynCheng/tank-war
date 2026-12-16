@@ -8,6 +8,10 @@ import {
 } from '@tank-war/shared';
 import { getTankClient } from '../socket';
 import { sfx } from '../sfx';
+import {
+  drawAbsorberWallsOverlay,
+  drawOverloadZonesLayer,
+} from '../game/arena/drawArenaRules';
 
 export interface BattlePerfStats {
   fps: number;
@@ -381,6 +385,57 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
             vy: Math.sin(a) * sp,
             size: 3 + Math.random() * 2.5,
             color: i % 2 === 0 ? '#f97316' : '#facc15',
+            life: 0.35,
+            maxLife: 0.35,
+          });
+        }
+        break;
+      }
+      case 'wall_absorb': {
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: 15,
+          color: '#6366F1',
+          life: 0.2,
+          maxLife: 0.2,
+        });
+        for (let i = 0; i < 6; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = 20 + Math.random() * 45;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.2,
+            color: i % 2 === 0 ? '#6366F1' : '#A5B4FC',
+            life: 0.22,
+            maxLife: 0.22,
+          });
+        }
+        break;
+      }
+      case 'overload_blast': {
+        triggerShake(3.2, 0.18);
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.radius || 46,
+          color: '#EA580C',
+          life: 0.36,
+          maxLife: 0.36,
+        });
+        for (let i = 0; i < 14; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = 45 + Math.random() * 110;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.8 + Math.random() * 2,
+            color: i % 2 === 0 ? '#EA580C' : '#FACC15',
             life: 0.35,
             maxLife: 0.35,
           });
@@ -1013,6 +1068,9 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         ctx.restore();
       }
 
+      // 2b. Arena Rule: Overload Floor Zones (below checkpoints & tanks)
+      drawOverloadZonesLayer(ctx, maze, snap.overloadZones, now);
+
       // 3. Checkpoints (Upgraded Multi-Ring Golden Checkpoint + Normal Checkpoint)
       for (const cp of snap.checkpoints) {
         const isGolden = cp.kind === 'golden';
@@ -1285,21 +1343,23 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       }
 
       // 5. Intact Maze Walls (drawn above checkpoints/chests using cached Path2D)
+      const destroyedWallSet = new Set(snap.destroyedWallIds);
       ctx.lineCap = 'square';
       ctx.strokeStyle = '#3A3D42';
       ctx.lineWidth = GAME_CONSTANTS.WALL_THICKNESS;
       if (mazeCacheRef.current?.wallsPath) {
         ctx.stroke(mazeCacheRef.current.wallsPath);
       } else {
-        const destroyedSet = new Set(snap.destroyedWallIds);
         ctx.beginPath();
         for (const w of maze.walls) {
-          if (destroyedSet.has(w.id)) continue;
+          if (destroyedWallSet.has(w.id)) continue;
           ctx.moveTo(w.x1, w.y1);
           ctx.lineTo(w.x2, w.y2);
         }
         ctx.stroke();
       }
+      // 5a. Arena Rule: High-contrast Absorber Wall segments overlay
+      drawAbsorberWallsOverlay(ctx, maze, destroyedWallSet);
 
       // 5b. Track newly destroyed walls and draw crisp breach highlights (0.8s)
       if (snap.destroyedWallIds.length > seenDestroyedWallsRef.current.size) {

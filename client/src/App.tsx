@@ -347,6 +347,7 @@ export default function App() {
       {room?.phase === 'match_end' && (
         <MatchEndView
           room={room}
+          onVoteRematch={(ready: boolean) => client.send({ type: 'room:voteRematch', ready })}
           onReturnLobby={() => client.send({ type: 'room:returnLobby' })}
           onLeave={handleLeave}
         />

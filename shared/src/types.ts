@@ -116,6 +116,7 @@ export interface PlayerPublicState {
   aliveInMatch: boolean;
   ready: boolean;
   skipSummaryReady?: boolean;
+  rematchReady?: boolean;
   respecCoupons: number;
   totalPointsEarned: number;
   killsTotal: number;
@@ -204,6 +205,7 @@ export interface RoomStatePayload {
   publicClues?: ObservedPublicClue[];
   pendingDraftStrategy?: BrainStrategy;
   currentMazeId?: number;
+  nextArena?: ArenaPreview;
   lastRoundSummary?: RoundSummary;
   champion?: {
     isTeam: boolean;
@@ -239,6 +241,39 @@ export interface GridPoint {
 }
 
 export type MazeTerrainTag = 'corridor' | 'ricochet' | 'hub' | 'balanced';
+
+export type ArenaRuleId = 'classic' | 'absorber_walls' | 'overload_zones';
+
+export interface OverloadZoneAnchor {
+  id: string;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface ArenaPreview {
+  mazeId: number;
+  mazeName: string;
+  terrainTag?: MazeTerrainTag;
+  terrainLabel?: string;
+  ruleId: ArenaRuleId;
+  ruleName: string;
+  ruleSummary: string;
+  tacticalTip: string;
+  absorberWallIds: string[];
+  overloadZones: OverloadZoneAnchor[];
+  announcedForRound: number;
+}
+
+export type OverloadZonePhase = 'idle' | 'charging' | 'warning' | 'cooldown';
+
+export interface OverloadZoneSnap {
+  id: string;
+  phase: OverloadZonePhase;
+  progress: number; // 0..1
+}
 
 export interface MazeDef {
   id: number;
@@ -307,7 +342,7 @@ export interface BulletSubEvent {
   subT: number; // 0..1 within current tick
   x: number;
   y: number;
-  kind: 'bounce' | 'hit' | 'wall_break';
+  kind: 'bounce' | 'hit' | 'wall_break' | 'absorb';
   ownerId: string;
   targetId?: string;
   bounces?: number;
@@ -396,7 +431,9 @@ export type VfxType =
   | 'mine_boom'
   | 'shield_block'
   | 'turret_deploy'
-  | 'lifesteal';
+  | 'lifesteal'
+  | 'wall_absorb'
+  | 'overload_blast';
 
 export interface VfxEvent {
   id: number;
@@ -428,13 +465,14 @@ export type KillCause =
   | 'poison'
   | 'mine'
   | 'turret'
-  | 'sniper';
+  | 'sniper'
+  | 'hazard';
 
 export interface KillFeedItem {
   id: number;
   text: string;
   color: string;
-  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn';
+  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard';
   actorId?: string;
   targetId?: string;
   cause?: KillCause;
@@ -474,6 +512,8 @@ export interface BattleSnapshot {
   mazeId: number;
   mazeName: string;
   mazeTerrainLabel?: string;
+  arenaRuleId?: ArenaRuleId;
+  overloadZones?: OverloadZoneSnap[];
   scheduleTier?: BattleScheduleTier;
   width: number;
   height: number;

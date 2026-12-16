@@ -1,319 +1,233 @@
 import {
   AI_PERSONA_LIST,
-  ATTR_KEYS,
-  type Attributes,
-  computeRoundHpLoss,
-  computeRoundScore,
-  computeStreakBonus,
-  DEFAULT_ATTRIBUTES,
-  GAME_CONSTANTS,
-  getUnlockedBadges,
-  MAZES,
-  sumAttributes,
-  TANK_COLORS,
+  type AiDifficulty,
+  computeBuildPointCost,
+  type RoomStatePayload,
 } from '@tank-war/shared';
-import { BattleSimulation, type SimParticipant } from './engine/simulation.js';
+import { RoomManager } from './roomManager.js';
 
-interface EconVariant {
-  name: string;
-  interestUnit: number;
-  interestMax: number;
-  maxHofLines: number | null; // null = unlimited
-  tieredCost: boolean;
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-function calcCost(attrs: Attributes, tiered: boolean): number {
-  if (!tiered) return sumAttributes(attrs);
-  let total = 0;
-  for (const k of ATTR_KEYS) {
-    const v = attrs[k];
-    for (let lvl = 1; lvl <= v; lvl++) {
-      total += lvl <= 3 ? 1 : lvl <= 6 ? 2 : 3;
-    }
-  }
-  return total;
-}
-
-function costToStep(cur: number, target: number, tiered: boolean): number {
-  if (!tiered) return Math.max(0, target - cur);
-  let c = 0;
-  for (let lvl = cur + 1; lvl <= target; lvl++) {
-    c += lvl <= 3 ? 1 : lvl <= 6 ? 2 : 3;
-  }
-  return c;
-}
-
-function countHofLines(attrs: Attributes): number {
-  let n = 0;
-  for (const k of ATTR_KEYS) if (attrs[k] >= 9) n++;
-  return n;
-}
-
-function allocateWithRules(
-  base: Attributes,
-  totalPoints: number,
-  weights: Record<(typeof ATTR_KEYS)[number], number>,
-  reservePoints: number,
-  variant: EconVariant,
-  isOpening: boolean,
-): Attributes {
-  const attrs: Attributes = { ...base };
-  let available = Math.max(0, totalPoints - calcCost(attrs, variant.tieredCost) - reservePoints);
-
-  let bought = true;
-  while (bought && available > 0) {
-    bought = false;
-    let bestKey: (typeof ATTR_KEYS)[number] | null = null;
-    let bestTarget = 0;
-    let bestCost = 0;
-    let bestScore = -Infinity;
-
-    for (const k of ATTR_KEYS) {
-      const cur = attrs[k];
-      if (cur >= 9) continue;
-      const nextTh = cur < 3 ? 3 : cur < 6 ? 6 : 9;
-      if (isOpening && nextTh >= 9) continue;
-      if (
-        nextTh >= 9 &&
-        variant.maxHofLines !== null &&
-        cur < 9 &&
-        countHofLines(attrs) >= variant.maxHofLines
-      ) {
-        continue;
-      }
-      const c = costToStep(cur, nextTh, variant.tieredCost);
-      if (c > available) continue;
-      const w = weights[k] || 1;
-      let score = w * 14 - c * 1.3 + Math.random() * 2.5;
-      if (nextTh === 9 && w >= 4) score += 20;
-      else if (nextTh === 6 && w >= 3) score += 11;
-      else if (nextTh === 3 && w >= 2) score += 7;
-      if (score > bestScore) {
-        bestScore = score;
-        bestKey = k;
-        bestTarget = nextTh;
-        bestCost = c;
-      }
-    }
-
-    if (bestKey && bestCost > 0) {
-      attrs[bestKey] = bestTarget;
-      available -= bestCost;
-      bought = true;
-    }
-  }
-
-  // Spend leftover points smoothly on eligible lines
-  while (available > 0) {
-    let bestKey: (typeof ATTR_KEYS)[number] | null = null;
-    let bestCost = 0;
-    let bestScore = -Infinity;
-    for (const k of ATTR_KEYS) {
-      const cur = attrs[k];
-      if (cur >= 10) continue;
-      const next = cur + 1;
-      if (
-        next >= 9 &&
-        cur < 9 &&
-        variant.maxHofLines !== null &&
-        countHofLines(attrs) >= variant.maxHofLines
-      ) {
-        continue;
-      }
-      const c = costToStep(cur, next, variant.tieredCost);
-      if (c > available) continue;
-      const score = (weights[k] || 0.5) * 8 + (next % 3 === 0 ? 10 : 0) + Math.random() * 2;
-      if (score > bestScore) {
-        bestScore = score;
-        bestKey = k;
-        bestCost = c;
-      }
-    }
-    if (!bestKey) break;
-    attrs[bestKey]++;
-    available -= bestCost;
-  }
-
-  return attrs;
-}
-
-function runEconExperiment(variant: EconVariant, matches = 24) {
-  let spendNowWins = 0;
-  let saverWins = 0;
+/**
+ * Full-match Economy & Comeback Benchmark powered by the REAL RoomManager
+ * (real arena draw + anti-repeat + tiered cost + 6/+1 cap 3 interest + max-2 HoF + All-Star micro).
+ */
+function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, baseSeed: number) {
   let totalRounds = 0;
-  let totalChampBadges = 0;
-  let totalChampPoints = 0;
-  let saverDeadFracSum = 0;
-  let saverRoundCount = 0;
-  let spenderDeadFracSum = 0;
-  let spenderRoundCount = 0;
-  const champBadgeSets: Array<Set<string>> = [];
+  let totalBattleSec = 0;
+  let finishedMatches = 0;
 
-  for (let m = 0; m < matches; m++) {
-    // 6-player FFA: seats 0,2,4 spend immediately; seats 1,3,5 execute short-bank interest R2-R5
-    const seats = Array.from({ length: 6 }, (_, i) => {
-      const persona = AI_PERSONA_LIST[(m * 3 + i) % AI_PERSONA_LIST.length];
-      return {
-        id: `p${i}`,
-        name: `P${i}`,
-        color: TANK_COLORS[i],
-        persona,
-        isSaver: i % 2 === 1,
-        hp: GAME_CONSTANTS.COMMANDER_START_HP as number,
-        alive: true,
-        points: GAME_CONSTANTS.OPENING_POINTS as number,
-        attrs: DEFAULT_ATTRIBUTES(),
-        winStreak: 0,
-        lossStreak: 0,
-      };
-    });
+  let r6Valid = 0;
+  let r6SpreadSum = 0;
+  let r6LeaderChampion = 0;
+  let r6Bottom2Champion = 0;
+  let r6UnderdogAttempts = 0;
+  let r6UnderdogRoundWins = 0;
 
-    let round = 0;
-    let champion = seats[0];
-    while (round < 22) {
-      const aliveSeats = seats.filter((s) => s.alive);
-      if (aliveSeats.length <= 1) {
-        champion = aliveSeats[0] ?? champion;
-        break;
-      }
-      round++;
+  const personaWins: Record<string, number> = {};
+  const personaApps: Record<string, number> = {};
 
-      const lockedInterest = new Map<string, number>();
-      for (const s of aliveSeats) {
-        const unspentNow = Math.max(0, s.points - calcCost(s.attrs, variant.tieredCost));
-        let reserve = 0;
-        if (s.isSaver && round >= 2 && round <= 5 && s.hp >= 48) {
-          const maxBank = variant.interestUnit * variant.interestMax;
-          const targetBank = Math.min(maxBank, variant.interestUnit * Math.min(variant.interestMax, round - 1));
-          reserve = Math.min(targetBank, Math.floor(unspentNow / variant.interestUnit) * variant.interestUnit);
-        }
-        s.attrs = allocateWithRules(s.attrs, s.points, s.persona.weights, reserve, variant, round === 1);
-        const unspentAfter = Math.max(0, s.points - calcCost(s.attrs, variant.tieredCost));
-        const intPts = Math.min(variant.interestMax, Math.floor(unspentAfter / variant.interestUnit));
-        lockedInterest.set(s.id, intPts);
-      }
+  const origRand = Math.random;
+  try {
+    for (let m = 0; m < matches; m++) {
+      Math.random = mulberry32(baseSeed + m * 7919);
 
-      const maze = MAZES[(m * 7 + round) % MAZES.length];
-      const participants: SimParticipant[] = aliveSeats.map((s) => ({
-        id: s.id,
-        name: s.name,
-        color: s.color,
-        teamId: null,
-        attributes: s.attrs,
-        strategy: s.persona.strategy,
-        aiDifficulty: 'pro',
-      }));
-
-      const sim = new BattleSimulation(round, 'ffa', maze, participants);
-      const dt = 1 / 30;
-      let ticks = 0;
-      while (!sim.finished && ticks < 30 * 80) {
-        sim.step(dt);
-        sim.flushVfx();
-        ticks++;
-      }
-      const res = sim.result!;
-      const dur = Math.max(1, res.durationSec);
-
-      const ranked = Array.from(new Set([res.winnerOwnerKey, ...[...res.eliminationOrder].reverse()]));
-      const winCutoff = Math.max(1, Math.floor(ranked.length / 2));
-
-      // MVP / SVP
-      const cands = aliveSeats.map((s) => {
-        const st = res.perPlayerStats[s.id];
-        const rank = ranked.indexOf(s.id) + 1;
-        return {
-          s,
-          rank,
-          score: computeRoundScore(st.kills, st.assists, st.capturePoints),
-          dmg: st.damageDealt,
-        };
+      const rm = new RoomManager({
+        sendRoomState: () => {},
+        sendBattleSnapshot: () => {},
+        sendError: () => {},
       });
-      const mvp = cands.filter((c) => c.rank === 1).sort((a, b) => b.score - a.score || b.dmg - a.dmg)[0];
-      const svp = cands.filter((c) => c.rank > 1).sort((a, b) => b.score - a.score || b.dmg - a.dmg)[0];
 
-      for (const s of aliveSeats) {
-        const st = res.perPlayerStats[s.id];
-        const rank = ranked.indexOf(s.id) + 1;
-        const deadWait = st.aliveAtEnd ? 0 : Math.max(0, 1 - (sim.getDeathRecapFor(s.id)?.eliminatedAtSec ?? dur) / dur);
-        if (s.isSaver) {
-          saverDeadFracSum += deadWait;
-          saverRoundCount++;
-        } else {
-          spenderDeadFracSum += deadWait;
-          spenderRoundCount++;
-        }
+      const created = rm.createRoom('bench_host', 'BotHost');
+      if (!created) continue;
+      rm.updateConfig('bench_host', { aiDifficulty, mode: 'ffa' });
 
-        const hpLost = computeRoundHpLoss(round, rank);
-        s.hp = Math.max(0, s.hp - hpLost);
-        if (s.hp <= 0) s.alive = false;
-
-        if (rank <= winCutoff) {
-          s.winStreak++;
-          s.lossStreak = 0;
-        } else {
-          s.lossStreak++;
-          s.winStreak = 0;
-        }
-        const streakBonus = computeStreakBonus(rank <= winCutoff ? s.winStreak : s.lossStreak);
-        const awardPts = mvp?.s.id === s.id ? 2 : svp?.s.id === s.id ? 1 : 0;
-        s.points +=
-          GAME_CONSTANTS.BASE_ROUND_POINTS +
-          (lockedInterest.get(s.id) ?? 0) +
-          streakBonus +
-          st.capturePoints +
-          st.kills +
-          awardPts;
+      // Add 5 bots + convert bench_host into 6th bot persona right before startMatch
+      const hostPersona = AI_PERSONA_LIST[m % AI_PERSONA_LIST.length];
+      for (let i = 1; i < 6; i++) {
+        const persona = AI_PERSONA_LIST[(m + i) % AI_PERSONA_LIST.length];
+        rm.addBot('bench_host', persona.id);
       }
 
-      const remaining = seats.filter((s) => s.alive);
-      if (remaining.length <= 1) {
-        champion = remaining[0] ?? seats.find((x) => x.id === ranked[0])!;
-        break;
+      const internal = rm as unknown as {
+        rooms: Map<
+          string,
+          {
+            phase: string;
+            round: number;
+            pendingMatchOver: boolean;
+            champion?: RoomStatePayload['champion'];
+            sim: {
+              finished: boolean;
+              step: (dt: number) => void;
+              flushVfx: () => void;
+              result: { durationSec: number; winnerOwnerKey: string } | null;
+            } | null;
+            phaseTimer: ReturnType<typeof setTimeout> | null;
+            earlyAdvanceTimer: ReturnType<typeof setTimeout> | null;
+            simInterval: ReturnType<typeof setInterval> | null;
+            idleTimer: ReturnType<typeof setTimeout> | null;
+            players: Array<{
+              id: string;
+              isBot: boolean;
+              botPersona?: string;
+              totalPointsEarned: number;
+              attributes: Record<string, number>;
+              aliveInMatch: boolean;
+            }>;
+          }
+        >;
+        enterBattlePhase: (room: unknown) => void;
+        finishBattle: (room: unknown) => void;
+        advanceFromRoundEnd: (room: unknown) => void;
+        destroyRoom: (room: unknown) => void;
+      };
+
+      const room = internal.rooms.get(created.roomCode)!;
+      rm.startMatch('bench_host');
+      // Convert bench_host into a real bot with hostPersona and run its R1 prep
+      const hostP = room.players.find((p) => p.id === created.playerId)!;
+      hostP.isBot = true;
+      hostP.botPersona = hostPersona.id;
+      (rm as unknown as { runBotPrep: (r: unknown, p: unknown) => void }).runBotPrep(room, hostP);
+
+      for (const p of room.players) {
+        if (p.botPersona) {
+          personaApps[p.botPersona] = (personaApps[p.botPersona] ?? 0) + 1;
+        }
       }
-    }
 
-    totalRounds += round;
-    if (champion.isSaver) saverWins++;
-    else spendNowWins++;
-    const badges = getUnlockedBadges(champion.attrs);
-    totalChampBadges += badges.length;
-    totalChampPoints += champion.points;
-    champBadgeSets.push(new Set(badges));
+      let r6LeaderIds: string[] = [];
+      let r6Bottom2Ids: string[] = [];
+
+      let guard = 0;
+      const dt = 1 / 30;
+      while (room.phase !== 'match_end' && guard < 30) {
+        guard++;
+        if (room.phaseTimer) {
+          clearTimeout(room.phaseTimer);
+          room.phaseTimer = null;
+        }
+        if (room.earlyAdvanceTimer) {
+          clearTimeout(room.earlyAdvanceTimer);
+          room.earlyAdvanceTimer = null;
+        }
+
+        if (room.phase === 'prep') {
+          let r6UnderdogIds: Set<string> | null = null;
+          if (room.round === 6) {
+            const alive = room.players.filter((p) => p.aliveInMatch);
+            if (alive.length >= 3) {
+              r6Valid++;
+              const sortedPts = [...alive].sort((a, b) => b.totalPointsEarned - a.totalPointsEarned);
+              const maxPts = sortedPts[0].totalPointsEarned;
+              const minPts = sortedPts[sortedPts.length - 1].totalPointsEarned;
+              r6SpreadSum += maxPts - minPts;
+              r6LeaderIds = sortedPts
+                .filter((p) => p.totalPointsEarned === maxPts)
+                .map((p) => p.id);
+              r6Bottom2Ids = sortedPts.slice(-2).map((p) => p.id);
+
+              const maxSpent = Math.max(
+                ...alive.map((p) => computeBuildPointCost(p.attributes as never)),
+              );
+              r6UnderdogIds = new Set(
+                alive
+                  .filter((p) => maxSpent - computeBuildPointCost(p.attributes as never) >= 6)
+                  .map((p) => p.id),
+              );
+              r6UnderdogAttempts += r6UnderdogIds.size;
+            }
+          }
+
+          internal.enterBattlePhase(room);
+          if (room.simInterval) {
+            clearInterval(room.simInterval);
+            room.simInterval = null;
+          }
+          if (room.sim) {
+            let ticks = 0;
+            while (!room.sim.finished && ticks < 30 * 95) {
+              room.sim.step(dt);
+              room.sim.flushVfx();
+              ticks++;
+            }
+            if (room.sim.result) {
+              totalBattleSec += room.sim.result.durationSec;
+              if (r6UnderdogIds && r6UnderdogIds.has(room.sim.result.winnerOwnerKey)) {
+                r6UnderdogRoundWins++;
+              }
+            }
+            internal.finishBattle(room);
+          }
+        }
+        if (room.phase === 'round_end') {
+          if (room.phaseTimer) {
+            clearTimeout(room.phaseTimer);
+            room.phaseTimer = null;
+          }
+          internal.advanceFromRoundEnd(room);
+        }
+      }
+
+      if (room.phase === 'match_end' && room.champion) {
+        finishedMatches++;
+        totalRounds += room.round;
+        const champId = room.champion.id;
+        const champPlayer = room.players.find((p) => p.id === champId);
+        if (champPlayer?.botPersona) {
+          personaWins[champPlayer.botPersona] = (personaWins[champPlayer.botPersona] ?? 0) + 1;
+        }
+        if (r6LeaderIds.includes(champId)) r6LeaderChampion++;
+        if (r6Bottom2Ids.includes(champId)) r6Bottom2Champion++;
+      }
+
+      internal.destroyRoom(room);
+    }
+  } finally {
+    Math.random = origRand;
   }
 
-  // Compute pairwise Jaccard overlap of champion badge sets (lower = better build identity diversity)
-  let jaccardSum = 0;
-  let pairs = 0;
-  for (let i = 0; i < champBadgeSets.length; i++) {
-    for (let j = i + 1; j < champBadgeSets.length; j++) {
-      const a = champBadgeSets[i];
-      const b = champBadgeSets[j];
-      let inter = 0;
-      for (const x of a) if (b.has(x)) inter++;
-      const uni = a.size + b.size - inter;
-      jaccardSum += uni > 0 ? inter / uni : 0;
-      pairs++;
-    }
+  console.log(`\n=== 真实 RoomManager 完整大局基准 (${finishedMatches}/${matches} 场 | 6人FFA | AI=${aiDifficulty}) ===`);
+  console.log(`平均每场回合数: ${(totalRounds / Math.max(1, finishedMatches)).toFixed(2)}`);
+  console.log(`平均每轮战斗时长: ${(totalBattleSec / Math.max(1, totalRounds)).toFixed(1)}s`);
+  if (r6Valid > 0) {
+    console.log(`R6 平均总点数极差: ${(r6SpreadSum / r6Valid).toFixed(2)} 点`);
+    console.log(
+      `R6 经济领先者夺冠率: ${r6LeaderChampion}/${r6Valid} (${((r6LeaderChampion / r6Valid) * 100).toFixed(1)}%)`,
+    );
+    console.log(
+      `R6 经济末两位夺冠率: ${r6Bottom2Champion}/${r6Valid} (${((r6Bottom2Champion / r6Valid) * 100).toFixed(1)}%)`,
+    );
   }
-  const avgOverlap = pairs > 0 ? (jaccardSum / pairs) * 100 : 0;
+  if (r6UnderdogAttempts > 0) {
+    console.log(
+      `R6 低投入方(落后>=6点)当轮胜率: ${r6UnderdogRoundWins}/${r6UnderdogAttempts} (${((r6UnderdogRoundWins / r6UnderdogAttempts) * 100).toFixed(1)}%)`,
+    );
+  }
 
-  console.log(
-    `${variant.name.padEnd(36)} | 均轮 ${(totalRounds / matches).toFixed(1)} | 存息胜 ${String(saverWins).padStart(2)}/${matches} | 花光胜 ${String(spendNowWins).padStart(2)}/${matches} | 存息死等 ${((saverDeadFracSum / Math.max(1, saverRoundCount)) * 100).toFixed(1)}% vs 花光 ${((spenderDeadFracSum / Math.max(1, spenderRoundCount)) * 100).toFixed(1)}% | 冠军均章 ${(totalChampBadges / matches).toFixed(1)}/30 | 重合度 ${avgOverlap.toFixed(0)}% | 冠军均点 ${(totalChampPoints / matches).toFixed(0)}`,
+  console.log('\n人设夺冠分布:');
+  const sorted = Object.keys(personaApps).sort(
+    (a, b) => (personaWins[b] ?? 0) / personaApps[b] - (personaWins[a] ?? 0) / personaApps[a],
   );
+  for (const pid of sorted) {
+    const w = personaWins[pid] ?? 0;
+    const apps = personaApps[pid];
+    console.log(
+      `  ${pid.padEnd(22)} ${String(w).padStart(3)}/${String(apps).padStart(3)} (${((w / apps) * 100).toFixed(1)}%)`,
+    );
+  }
 }
 
-console.log('=== Tank War 阶段 5 经济 & 构筑上限仿真对照 (6人FFA × 24整场) ===');
-const VARIANTS: EconVariant[] = [
-  { name: 'Baseline (1/10 cap+5, 无上限)', interestUnit: 10, interestMax: 5, maxHofLines: null, tieredCost: false },
-  { name: 'E1 (1/6 cap+3=18, 无上限)', interestUnit: 6, interestMax: 3, maxHofLines: null, tieredCost: false },
-  { name: 'E2 (1/6 cap+4=24, 无上限)', interestUnit: 6, interestMax: 4, maxHofLines: null, tieredCost: false },
-  { name: 'E3 (1/8 cap+3=24, 无上限)', interestUnit: 8, interestMax: 3, maxHofLines: null, tieredCost: false },
-  { name: 'E1+B1 (1/6 cap+3 + 限2紫章)', interestUnit: 6, interestMax: 3, maxHofLines: 2, tieredCost: false },
-  { name: 'E2+B1 (1/6 cap+4 + 限2紫章)', interestUnit: 6, interestMax: 4, maxHofLines: 2, tieredCost: false },
-  { name: 'E1+B2 (1/6 cap+3 + 1/2/3递涨)', interestUnit: 6, interestMax: 3, maxHofLines: null, tieredCost: true },
-];
-
-for (const v of VARIANTS) {
-  runEconExperiment(v, 24);
-}
+const MATCHES = Number(process.env.ECON_MATCHES || 48);
+const SEED = Number(process.env.ECON_SEED || 20261216);
+runRealRoomManagerBench(MATCHES, 'all_star', SEED);

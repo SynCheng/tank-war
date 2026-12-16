@@ -48,6 +48,7 @@ export type ClientMessage =
   | { type: 'room:setTeam'; targetId: string; teamId: number }
   | { type: 'room:start' }
   | { type: 'room:returnLobby' }
+  | { type: 'room:voteRematch'; ready: boolean }
   | {
       type: 'prep:updateBuild';
       attributes: Attributes;

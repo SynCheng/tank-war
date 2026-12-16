@@ -1,23 +1,29 @@
 import { RulesButton } from './RulesButton';
 import React from 'react';
 import { BADGE_BY_ID, computeBuildPointCost, type RoomStatePayload } from '@tank-war/shared';
-import { LogOut, RotateCcw } from 'lucide-react';
+import { CheckCircle2, LogOut, RotateCcw, Settings2 } from 'lucide-react';
 import { BadgeIcon, MiniTankSvg, MvpCrownIcon } from './BlueprintIcons';
 import { BuildCard } from './BuildCard';
 
 interface MatchEndViewProps {
   room: RoomStatePayload;
+  onVoteRematch: (ready: boolean) => void;
   onReturnLobby: () => void;
   onLeave: () => void;
 }
 
 export const MatchEndView: React.FC<MatchEndViewProps> = ({
   room,
+  onVoteRematch,
   onReturnLobby,
   onLeave,
 }) => {
   const self = room.players.find((p) => p.id === room.selfId);
   const isHost = Boolean(self?.isHost);
+  const eligibleHumans = room.players.filter((p) => !p.isBot && p.connected);
+  const votedCount = eligibleHumans.filter((p) => p.rematchReady).length;
+  const selfVoted = Boolean(self?.rematchReady);
+  const isSoloQuickRematch = eligibleHumans.length <= 1;
   const champ = room.champion;
   const champPlayers = champ
     ? champ.isTeam
@@ -77,19 +83,54 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 12, marginTop: 8, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' }}>
-          {isHost ? (
-            <button className="btn btn-primary" onClick={onReturnLobby}>
-              <RotateCcw size={16} /> 返回大厅再来一局
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, marginTop: 8 }}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' }}>
+            <button
+              className={`btn ${selfVoted ? 'btn-success' : 'btn-primary'}`}
+              onClick={() => onVoteRematch(!selfVoted)}
+            >
+              {selfVoted ? <CheckCircle2 size={16} /> : <RotateCcw size={16} />}
+              {isSoloQuickRematch
+                ? '再来一局'
+                : selfVoted
+                  ? `已同意再战 (${votedCount}/${eligibleHumans.length})`
+                  : `再来一局 (${votedCount}/${eligibleHumans.length})`}
             </button>
-          ) : (
-            <span style={{ fontSize: 12.5, color: 'var(--text-muted)', fontWeight: 700 }}>
-              等待房主返回大厅开下一局…
-            </span>
-          )}
-          <button className="btn btn-secondary" onClick={onLeave}>
-            <LogOut size={16} /> 退出房间
-          </button>
+            {isHost && (
+              <button className="btn btn-secondary" onClick={onReturnLobby}>
+                <Settings2 size={16} /> 返回大厅调整
+              </button>
+            )}
+            <button className="btn btn-secondary" onClick={onLeave}>
+              <LogOut size={16} /> 退出房间
+            </button>
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+            <span>保留房间配置、队伍与大脑偏好，点数重置后直接进入 R1 整备</span>
+            {eligibleHumans.length > 1 && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                {eligibleHumans.map((h) => (
+                  <span
+                    key={h.id}
+                    title={`${h.name}：${h.rematchReady ? '已同意再战' : '等待表态'}`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 3,
+                      padding: '1px 6px',
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      background: h.rematchReady ? 'rgba(22, 163, 74, 0.14)' : 'rgba(100, 116, 139, 0.12)',
+                      color: h.rematchReady ? '#15803d' : 'var(--text-muted)',
+                    }}
+                  >
+                    {h.rematchReady ? '✓' : '·'} {h.name}
+                  </span>
+                ))}
+              </span>
+            )}
+          </div>
         </div>
       </div>
 

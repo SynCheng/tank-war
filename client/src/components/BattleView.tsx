@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ARENA_RULE_META,
   BADGE_BY_ID,
   type BadgeId,
   type BattleSnapshot,
@@ -48,6 +49,7 @@ const BATTLE_CAUSE_LABELS: Record<KillCause, string> = {
   mine: '感应地雷',
   turret: '迷你哨戒炮',
   sniper: '穿透狙击光束',
+  hazard: '过载地板',
 };
 
 const BattlePerfOverlay: React.FC<{
@@ -703,6 +705,19 @@ export const BattleView: React.FC<BattleViewProps> = ({
                   · {hudSnap.mazeTerrainLabel}
                 </span>
               )}
+            </span>
+          )}
+          {hudSnap?.arenaRuleId && hudSnap.arenaRuleId !== 'classic' && (
+            <span
+              className="highlight-tag"
+              title={ARENA_RULE_META[hudSnap.arenaRuleId].summary}
+              style={{
+                borderColor: ARENA_RULE_META[hudSnap.arenaRuleId].accentColor,
+                color: ARENA_RULE_META[hudSnap.arenaRuleId].accentColor,
+                fontWeight: 800,
+              }}
+            >
+              {ARENA_RULE_META[hudSnap.arenaRuleId].name}
             </span>
           )}
           {hudSnap?.scheduleTier === 'late_duel' && (

@@ -11,6 +11,7 @@ const DEATH_CAUSE_LABELS: Record<KillCause, string> = {
   mine: '踩中感应地雷击毁',
   turret: '被迷你哨戒炮击毁',
   sniper: '被穿透狙击弹贯杀',
+  hazard: '被过载地板击毁',
 };
 import { Clock, Eye, FastForward, Trophy } from 'lucide-react';
 import { BuildCard } from './BuildCard';
@@ -24,6 +25,7 @@ import {
 } from './BlueprintIcons';
 import type { OpponentWatchNote } from './PrepView';
 import { StageTimelineBar } from './StageTimelineBar';
+import { ArenaPreviewCard } from './ArenaPreviewCard';
 import { sfx } from '../sfx';
 
 interface RoundSummaryViewProps {
@@ -271,6 +273,15 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
         mode={room.config.mode}
         aliveUnits={summary.placements.length}
       />
+
+      {/* Next-Round Arena Preview Strip */}
+      {!isFinalRound && room.nextArena && (
+        <ArenaPreviewCard
+          arena={room.nextArena}
+          compact
+          labelPrefix={`下轮 R${room.nextArena.announcedForRound} 预告`}
+        />
+      )}
 
       {/* Pinned 3-Tile Personal Review Strip (Readable in 8s on Desktop & Mobile) */}
       {myPlacement ? (

@@ -263,6 +263,7 @@ export interface RicochetShotResult {
   hitsSelf: boolean;
   bouncesUsed: number;
   totalDist: number;
+  absorbed?: boolean;
 }
 
 /**
@@ -314,6 +315,7 @@ export function traceRicochetShot(
   destroyedWalls: Set<string>,
   targets: RicochetTarget[],
   immuneToSelf: boolean,
+  absorberWalls?: ReadonlySet<string>,
 ): RicochetShotResult {
   let x = startX;
   let y = startY;
@@ -379,6 +381,18 @@ export function traceRicochetShot(
 
     totalDist += segLen;
     remaining -= segLen;
+
+    // Absorber walls swallow the shot immediately without reflecting
+    if (absorberWalls && absorberWalls.has(wallHit.wall.id)) {
+      return {
+        hitsEnemyId: null,
+        hitsSelf: false,
+        bouncesUsed: b,
+        totalDist,
+        absorbed: true,
+      };
+    }
+
     x = wallHit.x + wallHit.nx * 0.5;
     y = wallHit.y + wallHit.ny * 0.5;
 
@@ -452,6 +466,7 @@ export function findAnalyticalRicochetAngles(
   walls: WallSegment[],
   destroyedWalls: Set<string>,
   allowDoubleBounce: boolean,
+  absorberWalls?: ReadonlySet<string>,
 ): number[] {
   const pad = 210;
   const minX = Math.min(sx, tx) - pad;
@@ -463,6 +478,7 @@ export function findAnalyticalRicochetAngles(
   for (let i = 0; i < walls.length; i++) {
     const w = walls[i];
     if (destroyedWalls.has(w.id)) continue;
+    if (absorberWalls && absorberWalls.has(w.id)) continue;
     const wxMin = Math.min(w.x1, w.x2);
     const wxMax = Math.max(w.x1, w.x2);
     const wyMin = Math.min(w.y1, w.y2);

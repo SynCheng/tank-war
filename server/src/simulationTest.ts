@@ -4,10 +4,14 @@ import {
   DEFAULT_ATTRIBUTES,
   DEFAULT_STRATEGY,
   GAME_CONSTANTS,
+  getArenaRuleConfig,
+  MAZE_BY_ID,
   MAZES,
+  OVERLOAD_ZONE_CONSTANTS,
   TANK_COLORS,
 } from '@tank-war/shared';
-import { intersectSegmentCircle } from './engine/geometry.js';
+import { intersectSegmentCircle, traceRicochetShot } from './engine/geometry.js';
+import { MazePathfinder } from './engine/pathfinding.js';
 import { BattleSimulation, type SimParticipant } from './engine/simulation.js';
 
 type AnySim = {
@@ -652,6 +656,196 @@ export function runSimulationTests(): void {
     } finally {
       Math.random = origRand;
     }
+  }
+
+  // ------------------------------------------------------------------
+  // 12. v1.2.0 Arena Rules Integrity, Absorber Walls, Overload Zones & Unified Pathfinding
+  // ------------------------------------------------------------------
+  {
+    // 12a. Verify 5 + 5 + 10 fixed binding integrity across all 20 mazes
+    let classicCount = 0;
+    let absorberCount = 0;
+    let overloadCount = 0;
+    for (const m of MAZES) {
+      const cfg = getArenaRuleConfig(m.id);
+      if (cfg.ruleId === 'classic') classicCount++;
+      else if (cfg.ruleId === 'absorber_walls') {
+        absorberCount++;
+        assert(
+          cfg.absorberWallIds.length >= 4 && cfg.absorberWallIds.length <= 8,
+          `Maze #${m.id} absorber wall count out of range: ${cfg.absorberWallIds.length}`,
+        );
+        const wallById = new Map(m.walls.map((w) => [w.id, w]));
+        for (const wid of cfg.absorberWallIds) {
+          const w = wallById.get(wid);
+          assert(w, `Maze #${m.id} absorber wall ${wid} does not exist`);
+          assert(w.destructible, `Maze #${m.id} absorber wall ${wid} must be destructible internal wall`);
+        }
+      } else if (cfg.ruleId === 'overload_zones') {
+        overloadCount++;
+        assert.equal(cfg.overloadZones.length, 2, `Maze #${m.id} must have 2 overload zones`);
+        const [z1, z2] = cfg.overloadZones;
+        const pairDist = Math.hypot(z1.x - z2.x, z1.y - z2.y);
+        assert(pairDist >= z1.radius + z2.radius + 32, `Maze #${m.id} overload zones too close: ${pairDist}`);
+        for (const z of cfg.overloadZones) {
+          for (const sp of m.spawns) {
+            const spDist = Math.hypot(z.x - sp.x, z.y - sp.y);
+            assert(spDist >= 90, `Maze #${m.id} overload zone ${z.id} too close to spawn`);
+          }
+        }
+      }
+    }
+    assert.equal(absorberCount, 5, 'Must have exactly 5 absorber wall maps');
+    assert.equal(overloadCount, 5, 'Must have exactly 5 overload zone maps');
+    assert.equal(classicCount, 10, 'Must have exactly 10 classic maps');
+
+    // 12b. Absorber wall physics: swallows normal & HE bullets cleanly (no bounce, no splash); Wall Breaker still destroys it
+    const absMaze = MAZE_BY_ID[11]; // #11 方阵走廊 (absorber_walls)
+    const absCfg = getArenaRuleConfig(absMaze.id);
+    const absWall = absMaze.walls.find((w) => w.id === absCfg.absorberWallIds[0])!;
+    const absSet = new Set(absCfg.absorberWallIds);
+
+    // Raycast stops at absorber wall without bouncing
+    const isH = absWall.orientation === 'h';
+    const mx = (absWall.x1 + absWall.x2) / 2;
+    const my = (absWall.y1 + absWall.y2) / 2;
+    const rayStartX = isH ? mx : mx - 24;
+    const rayStartY = isH ? my - 24 : my;
+    const rayAng = isH ? Math.PI / 2 : 0;
+    const traceRes = traceRicochetShot(
+      rayStartX,
+      rayStartY,
+      rayAng,
+      3,
+      300,
+      GAME_CONSTANTS.BULLET_RADIUS,
+      GAME_CONSTANTS.WALL_THICKNESS / 2,
+      absMaze.walls,
+      new Set(),
+      [],
+      true,
+      absSet,
+    );
+    assert.equal(traceRes.absorbed, true, 'traceRicochetShot must terminate with absorbed=true on absorber wall');
+    assert.equal(traceRes.bouncesUsed, 0, 'Absorber wall must yield 0 bounces');
+
+    const simAbs = new BattleSimulation(2, 'ffa', absMaze, [
+      makeParticipant('p1', { firepower: 9 }),
+      makeParticipant('p2', { armor: 3 }),
+    ]);
+    const sa = simAbs as unknown as AnySim & {
+      updateBullets: (dt: number) => void;
+      pendingBulletEvents: Array<{ kind: string }>;
+      destroyedWalls: Set<string>;
+    };
+    const t2 = sa.tanks.find((t) => t.id === 'p2')!;
+    t2.x = isH ? mx : mx + 18;
+    t2.y = isH ? my + 18 : my;
+    t2.hp = t2.maxHp;
+
+    // HE explosive bullet hitting absorber wall must NOT bounce and must NOT trigger HE splash
+    sa.bullets = [
+      {
+        ...makeBullet(901, 'p1', rayStartX, rayStartY, isH ? 0 : 900, isH ? 900 : 0, 35),
+        isExplosive: true,
+      },
+    ];
+    sa.pendingBulletEvents = [];
+    sa.updateBullets(1 / 30);
+    assert.equal(sa.bullets.length, 0, 'Normal/HE bullet must be absorbed and removed');
+    assert.equal(t2.hp, t2.maxHp, 'HE bullet absorbed by absorber wall must NOT deal splash damage');
+    assert(
+      sa.pendingBulletEvents.some((e) => e.kind === 'absorb'),
+      'Absorber wall hit must emit absorb bullet sub-event',
+    );
+
+    // Wall Breaker (Firepower 9) still destroys destructible absorber wall
+    sa.bullets = [
+      {
+        ...makeBullet(902, 'p1', rayStartX, rayStartY, isH ? 0 : 900, isH ? 900 : 0, 35),
+        isWallBreaker: true,
+      },
+    ];
+    sa.updateBullets(1 / 30);
+    assert(sa.destroyedWalls.has(absWall.id), 'Firepower 9 Wall Breaker must still destroy destructible absorber wall');
+
+    // 12c. Overload Floor state machine: dwell -> irreversible warning -> lethal hazard blast + shield/bastion protection -> cooldown
+    const ovMaze = MAZE_BY_ID[2]; // #02 蜂巢枢纽 (overload_zones)
+    const ovCfg = getArenaRuleConfig(ovMaze.id);
+    const z0 = ovCfg.overloadZones[0];
+    const simOv = new BattleSimulation(2, 'ffa', ovMaze, [
+      makeParticipant('p1', { armor: 0 }),
+      makeParticipant('p2', { armor: 9 }),
+    ]);
+    const so = simOv as unknown as AnySim & {
+      updateOverloadZones: (dt: number) => void;
+      mines: Array<{ id: number; ownerId: string; x: number; y: number; radius: number; armed: boolean; armTimer: number; color: string; teamId: number | null; damage: number }>;
+    };
+    const victim = so.tanks.find((t) => t.id === 'p1')!;
+    const bastionTank = so.tanks.find((t) => t.id === 'p2')!;
+    victim.x = 32;
+    victim.y = 32;
+    bastionTank.x = ovMaze.width - 32;
+    bastionTank.y = ovMaze.height - 32;
+
+    // Mines alone must NOT trigger overload charging
+    so.mines.push({
+      id: 1,
+      ownerId: 'p1',
+      teamId: null,
+      x: z0.x,
+      y: z0.y,
+      radius: 12,
+      armed: true,
+      armTimer: 0,
+      color: '#fff',
+      damage: 25,
+    });
+    so.updateOverloadZones(1.0);
+    assert.equal(simOv.buildSnapshot().overloadZones?.[0].phase, 'idle', 'Mines must not trigger overload zone');
+
+    // Dwell 2.2s -> enters warning; leave immediately -> blast still completes after 1.0s!
+    victim.x = z0.x;
+    victim.y = z0.y;
+    for (let i = 0; i < 67; i++) {
+      so.updateOverloadZones(1 / 30);
+    }
+    assert.equal(simOv.buildSnapshot().overloadZones?.[0].phase, 'warning', '2.2s dwell must lock into warning');
+
+    // Trigger tank leaves, bastion tank walks in at 10 HP -> must survive at 1 HP via Bastion; victim at 20 HP inside dies with cause='hazard'
+    victim.hp = 20;
+    bastionTank.x = z0.x;
+    bastionTank.y = z0.y;
+    bastionTank.hp = 10;
+    bastionTank.bastionUsed = false;
+    for (let i = 0; i < 32; i++) {
+      so.updateOverloadZones(1 / 30);
+    }
+    assert.equal(simOv.buildSnapshot().overloadZones?.[0].phase, 'cooldown', 'Overload blast must transition to cooldown');
+    assert.equal(victim.alive, false, 'Overload damage (26) must be lethal to 20 HP tank');
+    assert.equal(simOv.getDeathRecapFor('p1')?.cause, 'hazard', 'Lethal overload must record cause=hazard');
+    assert.equal(simOv.getDeathRecapFor('p1')?.killerId, null, 'Overload kill must have killerId=null');
+    assert.equal(bastionTank.alive, true, 'Armor 9 Bastion must protect against lethal overload blast');
+    assert.equal(bastionTank.hp, 1, 'Bastion must lock at 1 HP against overload');
+
+    // Cooldown expires after 8s
+    bastionTank.x = ovMaze.width - 32;
+    bastionTank.y = ovMaze.height - 32;
+    for (let i = 0; i < Math.ceil(OVERLOAD_ZONE_CONSTANTS.COOLDOWN_SEC * 30) + 2; i++) {
+      so.updateOverloadZones(1 / 30);
+    }
+    assert.equal(simOv.buildSnapshot().overloadZones?.[0].phase, 'idle', 'Overload zone must return to idle after cooldown');
+
+    // 12d. Unified pathfinding cost consistency
+    const pf = new MazePathfinder(ovMaze);
+    pf.addCellHazardCost(z0.row, z0.col, 6.0);
+    const est = pf.estimatePathDistance(32, 32, ovMaze.width - 32, ovMaze.height - 32, 1.0);
+    const full = pf.findPathResult(32, 32, ovMaze.width - 32, ovMaze.height - 32, 1.0);
+    assert.equal(full.reachable, true);
+    assert(
+      Math.abs(est - full.cost) < 1e-3,
+      `estimatePathDistance (${est}) and findPathResult.cost (${full.cost}) must match identically`,
+    );
   }
 
   console.log('All BattleSimulation engine, 10-attr & corner-spawn regression tests passed!');

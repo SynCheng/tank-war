@@ -585,6 +585,114 @@ export function runRoomManagerTests(): void {
       rm.detachSocket('p1_guest', true);
     }
 
+    // ------------------------------------------------------------------
+    // 8. v1.2.0 Next-Arena Preview Consistency, Anti-Repeat Rules & Quick Rematch Vote
+    // ------------------------------------------------------------------
+    {
+      const { rm, latestState } = createHarness();
+      const created = rm.createRoom('rm_host', 'HostR');
+      assert(created);
+      const joined = rm.joinRoom(created.roomCode, 'rm_guest', 'GuestR');
+      assert(joined);
+      rm.startMatch('rm_host');
+
+      // 8a. R1 prep announces nextArena; reconnect & early ready keep identical mazeId in battle
+      const prepState = latestState.get('rm_host')!;
+      assert.equal(prepState.phase, 'prep');
+      assert(prepState.nextArena, 'Prep phase must publish nextArena preview');
+      const announcedMazeId = prepState.nextArena.mazeId;
+      assert.equal(prepState.nextArena.announcedForRound, 1);
+
+      // Update host's BrainStrategy so we can verify Quick Rematch preserves it later
+      const customStrategy = {
+        ...DEFAULT_STRATEGY(),
+        primaryGoal: 'hunt' as const,
+        engageStance: 'rush' as const,
+      };
+      rm.updateBuild(
+        'rm_host',
+        { ...DEFAULT_ATTRIBUTES(), firepower: 3, armor: 3 },
+        customStrategy,
+        1,
+        'set_custom_strat',
+      );
+
+      // Reconnect guest mid-prep and verify preview does NOT change
+      const guestToken = latestState.get('rm_guest')!.selfPrivate!.reconnectToken;
+      rm.detachSocket('rm_guest', false);
+      rm.joinRoom(created.roomCode, 'rm_guest_2', 'GuestR', joined.playerId, guestToken);
+      assert.equal(
+        latestState.get('rm_guest_2')?.nextArena?.mazeId,
+        announcedMazeId,
+        'Reconnecting in prep must keep the exact same nextArena',
+      );
+
+      // Both ready -> enters battle on the EXACT announced mazeId
+      rm.setReady('rm_host', true, 1, latestState.get('rm_host')!.selfPrivate!.buildVersion);
+      rm.setReady('rm_guest_2', true, 1, latestState.get('rm_guest_2')!.selfPrivate!.buildVersion);
+      clock.advance(500);
+      const battleState = latestState.get('rm_host')!;
+      assert.equal(battleState.phase, 'battle');
+      assert.equal(
+        battleState.currentMazeId,
+        announcedMazeId,
+        'Battle mazeId must 100% match pre-announced nextArena.mazeId',
+      );
+
+      // 8b. Multiplayer Quick Rematch Vote in match_end
+      const roomsMap = (rm as unknown as {
+        rooms: Map<
+          string,
+          {
+            phase: string;
+            round: number;
+            pendingMatchOver: boolean;
+            champion?: RoomStatePayload['champion'];
+            players: Array<{ id: string; commanderHp: number; aliveInMatch: boolean; rematchReady: boolean }>;
+          }
+        >;
+      }).rooms;
+      const rObj = roomsMap.get(created.roomCode)!;
+      rObj.phase = 'match_end';
+      rObj.champion = { isTeam: false, id: created.playerId, name: 'HostR', color: '#E11D48' };
+      rObj.players.forEach((p) => {
+        p.rematchReady = false;
+      });
+
+      // Only host votes -> stays in match_end with 1/2
+      rm.voteRematch('rm_host', true);
+      assert.equal(latestState.get('rm_host')?.phase, 'match_end', '1/2 vote must wait for second human');
+      assert.equal(
+        latestState.get('rm_host')?.players.find((p) => p.id === created.playerId)?.rematchReady,
+        true,
+      );
+
+      // Second human votes -> immediately starts fresh R1 prep preserving host strategy & resetting build
+      rm.voteRematch('rm_guest_2', true);
+      const rematchPrep = latestState.get('rm_host')!;
+      assert.equal(rematchPrep.phase, 'prep', '2/2 vote must immediately enter R1 prep');
+      assert.equal(rematchPrep.round, 1, 'Rematch must reset round to 1');
+      assert(rematchPrep.nextArena, 'Rematch R1 prep must announce nextArena');
+      assert.equal(
+        rematchPrep.selfPrivate?.attributes.firepower,
+        0,
+        'Rematch must reset attributes to 0',
+      );
+      assert.equal(
+        rematchPrep.selfPrivate?.availablePoints,
+        GAME_CONSTANTS.OPENING_POINTS,
+        'Rematch must reset opening points',
+      );
+      assert.equal(
+        rematchPrep.selfPrivate?.strategy.engageStance,
+        'rush',
+        'Rematch must preserve human BrainStrategy preference',
+      );
+
+      rm.detachSocket('rm_host', true);
+      rm.detachSocket('rm_guest_2', true);
+    }
+
     console.log('All RoomManager P0, security & v2 economy regression tests passed!');
   } finally {
     clock.restore();
