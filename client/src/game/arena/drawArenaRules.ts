@@ -185,3 +185,207 @@ export function drawAbsorberWallsOverlay(
   }
   ctx.restore();
 }
+
+/**
+ * Draws Fragile Wall segments with clear 3-stage crack progression (0 / 1 / 2 hits).
+ */
+export function drawFragileWallsOverlay(
+  ctx: CanvasRenderingContext2D,
+  maze: MazeDef,
+  destroyedSet: ReadonlySet<string>,
+  fragileWallHits?: Record<string, number>,
+): void {
+  const ruleCfg = getArenaRuleConfig(maze.id);
+  if (ruleCfg.fragileWallIds.length === 0) return;
+
+  const fragileSet = new Set(ruleCfg.fragileWallIds);
+  const thick = GAME_CONSTANTS.WALL_THICKNESS;
+
+  ctx.save();
+  ctx.lineCap = 'square';
+  for (const w of maze.walls) {
+    if (!fragileSet.has(w.id) || destroyedSet.has(w.id)) continue;
+    const hits = fragileWallHits?.[w.id] ?? 0;
+
+    // Warm masonry base tint
+    ctx.strokeStyle = hits >= 2 ? '#9A3412' : hits === 1 ? '#B45309' : '#78350F';
+    ctx.lineWidth = thick + 1.5;
+    ctx.beginPath();
+    ctx.moveTo(w.x1, w.y1);
+    ctx.lineTo(w.x2, w.y2);
+    ctx.stroke();
+
+    // Inner amber structural mortar / crack dash
+    ctx.strokeStyle = hits >= 2 ? '#FDE047' : hits === 1 ? '#FBBF24' : '#D97706';
+    ctx.lineWidth = hits >= 2 ? 2.8 : 2.0;
+    ctx.setLineDash(hits >= 2 ? [4, 4] : hits === 1 ? [6, 5] : [10, 6]);
+    ctx.beginPath();
+    ctx.moveTo(w.x1, w.y1);
+    ctx.lineTo(w.x2, w.y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Crack fracture ticks when damaged
+    if (hits > 0) {
+      const mx = (w.x1 + w.x2) * 0.5;
+      const my = (w.y1 + w.y2) * 0.5;
+      const isHoriz = w.orientation === 'h';
+      ctx.strokeStyle = '#FEF3C7';
+      ctx.lineWidth = 1.6;
+      const offsets = hits >= 2 ? [-14, 0, 14] : [0];
+      for (const off of offsets) {
+        const cx = isHoriz ? mx + off : mx;
+        const cy = isHoriz ? my : my + off;
+        ctx.beginPath();
+        ctx.moveTo(cx - 4, cy - 3.5);
+        ctx.lineTo(cx, cy);
+        ctx.lineTo(cx + 4, cy + 3.5);
+        ctx.stroke();
+      }
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Draws One-Way Portal entry/exit pads on the floor layer with crisp directional distinction.
+ */
+export function drawPortalsLayer(
+  ctx: CanvasRenderingContext2D,
+  maze: MazeDef,
+  nowMs: number,
+): void {
+  const ruleCfg = getArenaRuleConfig(maze.id);
+  if (ruleCfg.portals.length === 0) return;
+
+  for (const portal of ruleCfg.portals) {
+    const { entry, exit, radius } = portal;
+
+    ctx.save();
+    // Subtle dotted link line so players can visually read entry -> exit pairing
+    ctx.strokeStyle = 'rgba(8, 145, 178, 0.22)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 7]);
+    ctx.beginPath();
+    ctx.moveTo(entry.x, entry.y);
+    ctx.lineTo(exit.x, exit.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Entry Portal (Cyan rotating vortex)
+    ctx.save();
+    ctx.translate(entry.x, entry.y);
+    ctx.fillStyle = 'rgba(6, 182, 212, 0.14)';
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.rotate(nowMs * 0.0024);
+    ctx.strokeStyle = '#0891B2';
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([9, 6]);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius - 1, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.rotate(-nowMs * 0.0044);
+    ctx.strokeStyle = '#22D3EE';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.56, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    ctx.fillStyle = '#0E7490';
+    ctx.font = '800 9.5px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('入口 IN', entry.x, entry.y - radius - 4);
+
+    // Exit Portal (Amber-Teal receiver pad)
+    ctx.save();
+    ctx.translate(exit.x, exit.y);
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.12)';
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#D97706';
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius - 1, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = '#0891B2';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.45, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#B45309';
+    ctx.font = '800 9.5px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('出口 OUT', exit.x, exit.y - radius - 4);
+    ctx.restore();
+  }
+}
+
+/**
+ * Draws Directional Boost Pads on the floor layer with scrolling chevron strips.
+ */
+export function drawBoostPadsLayer(
+  ctx: CanvasRenderingContext2D,
+  maze: MazeDef,
+  nowMs: number,
+): void {
+  const ruleCfg = getArenaRuleConfig(maze.id);
+  if (ruleCfg.boostPads.length === 0) return;
+
+  for (const pad of ruleCfg.boostPads) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.12)';
+    ctx.strokeStyle = 'rgba(5, 150, 105, 0.55)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.roundRect(pad.x, pad.y, pad.width, pad.height, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Clip animated directional chevrons inside the boost lane
+    ctx.clip();
+    const cx = pad.x + pad.width / 2;
+    const cy = pad.y + pad.height / 2;
+    ctx.translate(cx, cy);
+    const rot =
+      pad.dir === 'right'
+        ? 0
+        : pad.dir === 'down'
+          ? Math.PI / 2
+          : pad.dir === 'left'
+            ? Math.PI
+            : -Math.PI / 2;
+    ctx.rotate(rot);
+
+    const span = pad.dir === 'left' || pad.dir === 'right' ? pad.width : pad.height;
+    const halfSpan = span / 2;
+    const spacing = 22;
+    const shift = (nowMs * 0.045) % spacing;
+
+    ctx.strokeStyle = 'rgba(5, 150, 105, 0.85)';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let x = -halfSpan - spacing + shift; x <= halfSpan + spacing; x += spacing) {
+      ctx.beginPath();
+      ctx.moveTo(x - 6, -10);
+      ctx.lineTo(x + 4, 0);
+      ctx.lineTo(x - 6, 10);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}

@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import type {
   Attributes,
   BrainStrategy,
+  GamePace,
   RoomConfig,
   RoomStatePayload,
+  TacticalModuleId,
 } from '@tank-war/shared';
 import { AlertCircle, Wifi } from 'lucide-react';
 import { type ConnectionStatus, getTankClient } from './socket';
@@ -171,8 +173,13 @@ export default function App() {
     void client.createRoom(name);
   };
 
-  const handleQuickSolo = (name: string, botCount: number, mode: 'ffa' | 'team') => {
-    void client.quickSolo(name, botCount, mode);
+  const handleQuickSolo = (
+    name: string,
+    botCount: number,
+    mode: 'ffa' | 'team',
+    pace: GamePace = 'classic',
+  ) => {
+    void client.quickSolo(name, botCount, mode, pace);
   };
 
   const handleJoinRoom = (roomCode: string, name: string) => {
@@ -285,6 +292,9 @@ export default function App() {
           }
           onSetReady={(ready: boolean, round: number, buildVersion: number) =>
             client.send({ type: 'prep:setReady', ready, round, buildVersion })
+          }
+          onSelectModule={(moduleId: TacticalModuleId | null, round: number) =>
+            client.send({ type: 'prep:selectModule', moduleId, round })
           }
           onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
         />

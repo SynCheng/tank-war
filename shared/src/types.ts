@@ -72,6 +72,8 @@ export interface BrainStrategy {
 
 export type GameMode = 'ffa' | 'team';
 
+export type GamePace = 'classic' | 'turbo';
+
 export type AiDifficulty = 'rookie' | 'pro' | 'all_star' | 'hof';
 
 export type AiPersonaId =
@@ -88,6 +90,7 @@ export type AiPersonaId =
 
 export interface RoomConfig {
   mode: GameMode;
+  pace: GamePace;
   prepDurationSec: number;
   respecChestForTeam: boolean;
   teamCount: number; // 2, 3, or 4
@@ -130,6 +133,22 @@ export interface PlayerPublicState {
   revealedBuild?: RevealedBuild;
 }
 
+export type TacticalModuleCategory = 'arena' | 'general' | 'underdog';
+
+export type TacticalModuleId =
+  | 'overload_insulation'
+  | 'portal_phase_guard'
+  | 'fragile_breach'
+  | 'boost_stabilizer'
+  | 'direct_calibrator'
+  | 'emergency_repair'
+  | 'pickup_radar'
+  | 'opening_aegis'
+  | 'capture_siphon'
+  | 'last_stand_surge'
+  | 'underdog_aegis'
+  | 'underdog_counter';
+
 export interface PlayerPrivateState {
   attributes: Attributes;
   lockedAttributes: Attributes;
@@ -144,6 +163,9 @@ export interface PlayerPrivateState {
   reconnectToken: string;
   buildVersion: number;
   lastAckOpId?: string;
+  offeredModules?: TacticalModuleId[];
+  selectedModule?: TacticalModuleId | null;
+  isUnderdogOffer?: boolean;
 }
 
 export interface TeamPublicState {
@@ -242,7 +264,13 @@ export interface GridPoint {
 
 export type MazeTerrainTag = 'corridor' | 'ricochet' | 'hub' | 'balanced';
 
-export type ArenaRuleId = 'classic' | 'absorber_walls' | 'overload_zones';
+export type ArenaRuleId =
+  | 'classic'
+  | 'absorber_walls'
+  | 'overload_zones'
+  | 'fragile_walls'
+  | 'one_way_portals'
+  | 'boost_pads';
 
 export interface OverloadZoneAnchor {
   id: string;
@@ -251,6 +279,32 @@ export interface OverloadZoneAnchor {
   x: number;
   y: number;
   radius: number;
+}
+
+export interface PortalEndpoint {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+}
+
+export interface PortalPairAnchor {
+  id: string;
+  entry: PortalEndpoint;
+  exit: PortalEndpoint;
+  radius: number;
+}
+
+export type BoostPadDir = 'up' | 'down' | 'left' | 'right';
+
+export interface BoostPadAnchor {
+  id: string;
+  cells: Array<{ col: number; row: number }>;
+  dir: BoostPadDir;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface ArenaPreview {
@@ -264,6 +318,9 @@ export interface ArenaPreview {
   tacticalTip: string;
   absorberWallIds: string[];
   overloadZones: OverloadZoneAnchor[];
+  fragileWallIds?: string[];
+  portals?: PortalPairAnchor[];
+  boostPads?: BoostPadAnchor[];
   announcedForRound: number;
 }
 
@@ -319,6 +376,10 @@ export interface TankSnap {
   capturesThisRound: number;
   lastHitAge: number;
   lastFireAge: number;
+  teleported?: boolean;
+  boosted?: boolean;
+  pulseCoreArmed?: boolean;
+  resupplyBuffActive?: boolean;
 }
 
 export interface BulletSnap {
@@ -404,6 +465,26 @@ export interface ChestSnap {
   radius: number;
 }
 
+export type TacticalPickupKind = 'overload_shield' | 'emergency_resupply' | 'pulse_core';
+
+export interface TacticalPickupWarningSnap {
+  kind: TacticalPickupKind;
+  x: number;
+  y: number;
+  inSec: number;
+}
+
+export interface TacticalPickupSnap {
+  id: number;
+  kind: TacticalPickupKind;
+  x: number;
+  y: number;
+  radius: number;
+  progress: number; // 0..1
+  capturingColor: string | null;
+  contested: boolean;
+}
+
 export interface PoisonSnap {
   active: boolean;
   warningSec: number;
@@ -433,7 +514,11 @@ export type VfxType =
   | 'turret_deploy'
   | 'lifesteal'
   | 'wall_absorb'
-  | 'overload_blast';
+  | 'overload_blast'
+  | 'fragile_crack'
+  | 'portal_warp'
+  | 'pickup_collect'
+  | 'pulse_clear';
 
 export interface VfxEvent {
   id: number;
@@ -472,7 +557,7 @@ export interface KillFeedItem {
   id: number;
   text: string;
   color: string;
-  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard';
+  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard' | 'pickup';
   actorId?: string;
   targetId?: string;
   cause?: KillCause;
@@ -504,6 +589,16 @@ export interface PostBattleBanner {
 
 export type BattleScheduleTier = 'standard' | 'late_multi' | 'late_duel';
 
+export interface BattlePrivateState {
+  round: number;
+  prophetHints?: ProphetHint[];
+  selfDeathRecap?: SelfDeathRecap;
+  selfIntentHint?: string;
+  pickupRadarHint?: TacticalPickupWarningSnap;
+  activeModule?: TacticalModuleId | null;
+  activeModuleConsumed?: boolean;
+}
+
 export interface BattleSnapshot {
   seq: number;
   tickRate: number;
@@ -514,6 +609,7 @@ export interface BattleSnapshot {
   mazeTerrainLabel?: string;
   arenaRuleId?: ArenaRuleId;
   overloadZones?: OverloadZoneSnap[];
+  fragileWallHits?: Record<string, number>;
   scheduleTier?: BattleScheduleTier;
   width: number;
   height: number;
@@ -525,6 +621,8 @@ export interface BattleSnapshot {
   mines?: MineSnap[];
   turrets?: TurretSnap[];
   goldenWarning?: GoldenWarningSnap;
+  tacticalPickup?: TacticalPickupSnap;
+  tacticalPickupWarning?: TacticalPickupWarningSnap;
   wrecks: WreckSnap[];
   poison: PoisonSnap;
   vfx: VfxEvent[];

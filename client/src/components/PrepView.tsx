@@ -18,6 +18,8 @@ import {
   getAttrLevelStepCost,
   type RoomStatePayload,
   STRATEGY_META,
+  TACTICAL_MODULE_META,
+  type TacticalModuleId,
 } from '@tank-war/shared';
 import {
   AlertTriangle,
@@ -68,6 +70,7 @@ interface PrepViewProps {
   onUseRespec: (round: number, opId: string) => boolean;
   onCommitRespec: (attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) => boolean;
   onSetReady: (ready: boolean, round: number, buildVersion: number) => boolean;
+  onSelectModule?: (moduleId: TacticalModuleId | null, round: number) => boolean;
   onFastForwardBots?: () => void;
 }
 
@@ -153,6 +156,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   onUseRespec: _onUseRespec,
   onCommitRespec,
   onSetReady,
+  onSelectModule,
   onFastForwardBots,
 }) => {
   const selfPub = room.players.find((p) => p.id === room.selfId);
@@ -762,6 +766,107 @@ export const PrepView: React.FC<PrepViewProps> = ({
           arena={room.nextArena}
           labelPrefix={`R${room.round} 即将开战`}
         />
+      )}
+
+      {/* R2+ Unified Single-Slot Round Tactical Module Picker (2-pick-1; underdogs get 3rd slot) */}
+      {alive && selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && (
+        <div
+          className="tactical-module-strip"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '10px 14px',
+            borderRadius: 10,
+            background: 'var(--bg-surface)',
+            border: selfPriv.isUnderdogOffer
+              ? '1.5px solid rgba(220, 38, 38, 0.35)'
+              : '1px solid var(--border)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 120 }}>
+            <strong style={{ fontSize: 12.5, color: 'var(--text-main)' }}>本轮战术模块</strong>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>单轮有效</span>
+            {selfPriv.isUnderdogOffer && (
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: 'rgba(220, 38, 38, 0.12)',
+                  color: '#DC2626',
+                  border: '1px solid rgba(220, 38, 38, 0.35)',
+                }}
+              >
+                逆风加选 3选1
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flex: 1 }}>
+            {selfPriv.offeredModules.map((modId) => {
+              const meta = TACTICAL_MODULE_META[modId];
+              const selected = selfPriv.selectedModule === modId;
+              return (
+                <button
+                  key={modId}
+                  type="button"
+                  disabled={!canEdit}
+                  onClick={() => {
+                    if (!canEdit || !onSelectModule) return;
+                    sfx.playUiTick(!selected);
+                    onSelectModule(selected ? null : modId, room.round);
+                  }}
+                  title={meta.desc}
+                  style={{
+                    flex: '1 1 175px',
+                    textAlign: 'left',
+                    padding: '7px 10px',
+                    borderRadius: 8,
+                    cursor: canEdit ? 'pointer' : 'not-allowed',
+                    background: selected ? `${meta.color}1A` : 'var(--bg-muted, #f8fafc)',
+                    border: selected ? `2px solid ${meta.color}` : '1px solid var(--border)',
+                    transition: 'border-color 0.12s, background 0.12s',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <strong style={{ fontSize: 12.5, color: selected ? meta.color : 'var(--text-main)' }}>
+                      {selected ? '✓ ' : ''}
+                      {meta.name}
+                    </strong>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 800,
+                        padding: '1px 6px',
+                        borderRadius: 4,
+                        background: `${meta.color}18`,
+                        color: meta.color,
+                      }}
+                    >
+                      {meta.category === 'arena' ? '场地反制' : meta.category === 'underdog' ? '逆风专属' : '通用战术'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 3, lineHeight: 1.35 }}>
+                    {meta.desc}
+                  </div>
+                </button>
+              );
+            })}
+            {selfPriv.selectedModule && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={!canEdit}
+                onClick={() => onSelectModule?.(null, room.round)}
+                style={{ alignSelf: 'center', fontSize: 11.5 }}
+              >
+                不选
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Local Respec Draft Banner (atomic commit — zero accidental empty-tank round) */}

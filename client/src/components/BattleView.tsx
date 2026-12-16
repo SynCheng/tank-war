@@ -3,11 +3,13 @@ import {
   ARENA_RULE_META,
   BADGE_BY_ID,
   type BadgeId,
+  type BattlePrivateState,
   type BattleSnapshot,
   type BrainStrategy,
   type KillCause,
   type RoomStatePayload,
   STRATEGY_META,
+  TACTICAL_MODULE_META,
 } from '@tank-war/shared';
 import {
   Activity,
@@ -28,6 +30,7 @@ import { BattleArena, type BattlePerfStats } from './BattleArena';
 import { BadgeIcon } from './BlueprintIcons';
 import { GoldPointsMedallion } from './GoldPointsMedallion';
 import { StageTimelineBar } from './StageTimelineBar';
+import { getTankClient } from '../socket';
 import { sfx } from '../sfx';
 
 interface BattleViewProps {
@@ -487,6 +490,7 @@ export const BattleView: React.FC<BattleViewProps> = ({
   const [muted, setMuted] = useState(() => sfx.isMuted());
   const [focusedTankId, setFocusedTankId] = useState<string | null>(null);
   const [hudSnap, setHudSnap] = useState<BattleSnapshot | null>(null);
+  const [privateState, setPrivateState] = useState<BattlePrivateState | null>(null);
   const [feedHistory, setFeedHistory] = useState<BattleSnapshot['killFeed']>([]);
   const [showPerf, setShowPerf] = useState<boolean>(false);
   const [dismissedDeathTip, setDismissedDeathTip] = useState<boolean>(false);
@@ -504,9 +508,19 @@ export const BattleView: React.FC<BattleViewProps> = ({
   useEffect(() => {
     setFocusedTankId(null);
     setHudSnap(null);
+    setPrivateState(null);
     setFeedHistory([]);
     setDismissedDeathTip(false);
     seenFeedIdsRef.current.clear();
+  }, [room.round]);
+
+  useEffect(() => {
+    const client = getTankClient();
+    return client.subscribeBattlePrivate((state) => {
+      if (state.round === room.round) {
+        setPrivateState(state);
+      }
+    });
   }, [room.round]);
 
   const selfPub = useMemo(
@@ -634,6 +648,9 @@ export const BattleView: React.FC<BattleViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [modalBlocked, sortedAliveTanks, room.selfId, room.players]);
 
+  const activeIntentHint = privateState?.selfIntentHint ?? hudSnap?.selfIntentHint;
+  const activeDeathRecap = privateState?.selfDeathRecap ?? hudSnap?.selfDeathRecap;
+
   const selfBadges = useMemo(() => room.selfPrivate?.badges ?? [], [room.selfPrivate?.badges]);
   const selfTank = useMemo(
     () => hudSnap?.tanks.find((t) => t.id === room.selfId) ?? null,
@@ -740,9 +757,27 @@ export const BattleView: React.FC<BattleViewProps> = ({
               快进至终局
             </button>
           )}
-          {hudSnap?.selfIntentHint && selfTank?.alive && (
+          {privateState?.activeModule && (
+            <span
+              className="intent-hint-pill"
+              style={{
+                borderColor: privateState.activeModuleConsumed
+                  ? 'var(--border)'
+                  : TACTICAL_MODULE_META[privateState.activeModule].color,
+                color: privateState.activeModuleConsumed
+                  ? 'var(--text-muted)'
+                  : TACTICAL_MODULE_META[privateState.activeModule].color,
+                opacity: privateState.activeModuleConsumed ? 0.65 : 1,
+              }}
+              title={TACTICAL_MODULE_META[privateState.activeModule].desc}
+            >
+              模块：{TACTICAL_MODULE_META[privateState.activeModule].name}
+              {privateState.activeModuleConsumed ? ' (已触发)' : ''}
+            </span>
+          )}
+          {activeIntentHint && selfTank?.alive && (
             <span className="intent-hint-pill" title="你的 AI 大脑当前战术意图（仅本人可见）">
-              意图：{hudSnap.selfIntentHint}
+              意图：{activeIntentHint}
             </span>
           )}
           {hudSnap && (
@@ -951,23 +986,23 @@ export const BattleView: React.FC<BattleViewProps> = ({
             ) : undefined
           }
           deathRecapSlot={
-            selfAliveInMatch && hudSnap?.selfDeathRecap ? (
+            selfAliveInMatch && activeDeathRecap ? (
               <div className="panel-card death-recap-card">
                 <div className="panel-title" style={{ fontSize: 12.5, color: '#b91c1c' }}>
-                  本轮阵亡复盘 ({hudSnap.selfDeathRecap.eliminatedAtSec.toFixed(1)}s)
+                  本轮阵亡复盘 ({activeDeathRecap.eliminatedAtSec.toFixed(1)}s)
                 </div>
                 <div style={{ fontSize: 12, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span className="color-dot" style={{ background: hudSnap.selfDeathRecap.killerColor, width: 9, height: 9 }} />
-                  <span>{hudSnap.selfDeathRecap.killerName}</span>
+                  <span className="color-dot" style={{ background: activeDeathRecap.killerColor, width: 9, height: 9 }} />
+                  <span>{activeDeathRecap.killerName}</span>
                   <span className="stage-code-chip" style={{ background: '#b91c1c', padding: '1px 5px', fontSize: 10 }}>
-                    {BATTLE_CAUSE_LABELS[hudSnap.selfDeathRecap.cause]}
-                    {hudSnap.selfDeathRecap.bounces > 0 ? ` · ${hudSnap.selfDeathRecap.bounces}跳` : ''}
+                    {BATTLE_CAUSE_LABELS[activeDeathRecap.cause]}
+                    {activeDeathRecap.bounces > 0 ? ` · ${activeDeathRecap.bounces}跳` : ''}
                   </span>
                 </div>
-                {hudSnap.selfDeathRecap.last5sDamage.length > 0 && (
+                {activeDeathRecap.last5sDamage.length > 0 && (
                   <div className="death-dmg-list">
                     <div style={{ fontSize: 10.5, color: 'var(--text-muted)', fontWeight: 700 }}>阵亡前 5 秒承伤来源</div>
-                    {hudSnap.selfDeathRecap.last5sDamage.map((d, i) => (
+                    {activeDeathRecap.last5sDamage.map((d, i) => (
                       <div key={`${d.sourceId}_${i}`} className="death-dmg-row mono-num">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <span className="color-dot" style={{ background: d.color, width: 7, height: 7 }} />

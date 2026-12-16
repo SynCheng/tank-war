@@ -1,12 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { ROOM_CODE_LENGTH } from '@tank-war/shared';
+import { type GamePace, PACE_PRESETS, ROOM_CODE_LENGTH } from '@tank-war/shared';
 import { ArrowRight, ChevronRight, Crosshair, Dices, LogIn, Pause, Play, Plus, Shuffle, UserRound, Zap } from 'lucide-react';
 import { HomeSimCanvas } from './HomeSimCanvas';
 
 interface HomeViewProps {
   initialRoomCode: string;
   onCreateRoom: (name: string) => void;
-  onQuickSolo: (name: string, botCount: number, mode: 'ffa' | 'team') => void;
+  onQuickSolo: (name: string, botCount: number, mode: 'ffa' | 'team', pace: GamePace) => void;
   onJoinRoom: (roomCode: string, name: string) => void;
 }
 
@@ -102,6 +102,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     () => localStorage.getItem('tankwar_name') || `指挥官${Math.floor(100 + Math.random() * 899)}`,
   );
   const [activeTab, setActiveTab] = useState<HomeTab>(cleanedInitial.length > 0 ? 'join' : 'quick');
+  const [pace, setPace] = useState<GamePace>('classic');
   const [codeSlots, setCodeSlots] = useState<[string, string, string, string]>(() => [
     cleanedInitial[0] || '',
     cleanedInitial[1] || '',
@@ -327,13 +328,29 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
             {activeTab === 'quick' && (
               <div className="home-tab-panel" role="tabpanel" id="home-panel" aria-labelledby="home-tab-quick">
+                <div className="pill-group" style={{ marginBottom: 10 }}>
+                  {(['classic', 'turbo'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className="capsule-btn"
+                      aria-pressed={pace === p}
+                      onClick={() => setPace(p)}
+                      title={PACE_PRESETS[p].summary}
+                      style={{ flex: 1, fontSize: 12 }}
+                    >
+                      {p === 'turbo' ? '⚡ ' : ''}
+                      {PACE_PRESETS[p].shortTag}
+                    </button>
+                  ))}
+                </div>
                 <div className="home-mode-grid">
                   {QUICK_MODES.map(({ mode, players, label }) => (
                     <button
                       key={label}
                       type="button"
                       className={`tac-mode-btn ${mode === 'team' ? 'tac-mode-blue' : ''}`}
-                      onClick={() => onQuickSolo(name, players - 1, mode)}
+                      onClick={() => onQuickSolo(name, players - 1, mode, pace)}
                     >
                       <span className="tac-mode-inner">
                         <FormationIcon players={players} team={mode === 'team'} />

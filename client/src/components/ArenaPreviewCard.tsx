@@ -4,7 +4,7 @@ import {
   type ArenaPreview,
   MAZE_BY_ID,
 } from '@tank-war/shared';
-import { Map as MapIcon, ShieldOff, Zap } from 'lucide-react';
+import { FastForward, Hammer, Map as MapIcon, Orbit, ShieldOff, Zap } from 'lucide-react';
 
 interface ArenaPreviewCardProps {
   arena: ArenaPreview;
@@ -22,6 +22,7 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
     const maze = MAZE_BY_ID[arena.mazeId];
     const meta = ARENA_RULE_META[arena.ruleId];
     const absorberSet = useMemo(() => new Set(arena.absorberWallIds), [arena.absorberWallIds]);
+    const fragileSet = useMemo(() => new Set(arena.fragileWallIds ?? []), [arena.fragileWallIds]);
 
     if (!maze) return null;
 
@@ -31,13 +32,25 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
         ? 'rgba(99, 102, 241, 0.14)'
         : arena.ruleId === 'overload_zones'
           ? 'rgba(234, 88, 12, 0.14)'
-          : 'rgba(100, 116, 139, 0.12)';
+          : arena.ruleId === 'fragile_walls'
+            ? 'rgba(180, 83, 9, 0.14)'
+            : arena.ruleId === 'one_way_portals'
+              ? 'rgba(8, 145, 178, 0.14)'
+              : arena.ruleId === 'boost_pads'
+                ? 'rgba(5, 150, 105, 0.14)'
+                : 'rgba(100, 116, 139, 0.12)';
     const badgeBorder =
       arena.ruleId === 'absorber_walls'
         ? 'rgba(99, 102, 241, 0.45)'
         : arena.ruleId === 'overload_zones'
           ? 'rgba(234, 88, 12, 0.45)'
-          : 'rgba(100, 116, 139, 0.28)';
+          : arena.ruleId === 'fragile_walls'
+            ? 'rgba(180, 83, 9, 0.45)'
+            : arena.ruleId === 'one_way_portals'
+              ? 'rgba(8, 145, 178, 0.45)'
+              : arena.ruleId === 'boost_pads'
+                ? 'rgba(5, 150, 105, 0.45)'
+                : 'rgba(100, 116, 139, 0.28)';
 
     const svgWidth = compact ? 132 : 176;
     const svgHeight = Math.round((svgWidth * maze.height) / maze.width);
@@ -84,6 +97,54 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               rx={4}
             />
 
+            {/* Boost Pads */}
+            {(arena.boostPads ?? []).map((bp) => (
+              <rect
+                key={bp.id}
+                x={bp.x}
+                y={bp.y}
+                width={bp.width}
+                height={bp.height}
+                rx={10}
+                fill="rgba(16, 185, 129, 0.28)"
+                stroke="#059669"
+                strokeWidth={5}
+              />
+            ))}
+
+            {/* One-Way Portals */}
+            {(arena.portals ?? []).map((pt) => (
+              <g key={pt.id}>
+                <line
+                  x1={pt.entry.x}
+                  y1={pt.entry.y}
+                  x2={pt.exit.x}
+                  y2={pt.exit.y}
+                  stroke="#0891B2"
+                  strokeWidth={6}
+                  strokeDasharray="14 10"
+                  opacity={0.55}
+                />
+                <circle
+                  cx={pt.entry.x}
+                  cy={pt.entry.y}
+                  r={pt.radius + 6}
+                  fill="rgba(6, 182, 212, 0.28)"
+                  stroke="#0891B2"
+                  strokeWidth={7}
+                />
+                <circle
+                  cx={pt.exit.x}
+                  cy={pt.exit.y}
+                  r={pt.radius + 6}
+                  fill="rgba(245, 158, 11, 0.24)"
+                  stroke="#D97706"
+                  strokeWidth={7}
+                  strokeDasharray="10 8"
+                />
+              </g>
+            ))}
+
             {/* Overload Zones */}
             {arena.overloadZones.map((oz) => (
               <g key={oz.id}>
@@ -103,7 +164,7 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
             {/* Classic walls */}
             <g stroke="#475569" strokeWidth={10} strokeLinecap="square">
               {maze.walls.map((w) =>
-                absorberSet.has(w.id) ? null : (
+                absorberSet.has(w.id) || fragileSet.has(w.id) ? null : (
                   <line key={w.id} x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2} />
                 ),
               )}
@@ -114,6 +175,17 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               <g stroke="#4F46E5" strokeWidth={15} strokeLinecap="square">
                 {maze.walls.map((w) =>
                   absorberSet.has(w.id) ? (
+                    <line key={w.id} x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2} />
+                  ) : null,
+                )}
+              </g>
+            )}
+
+            {/* Fragile walls */}
+            {fragileSet.size > 0 && (
+              <g stroke="#D97706" strokeWidth={15} strokeDasharray="16 10" strokeLinecap="square">
+                {maze.walls.map((w) =>
+                  fragileSet.has(w.id) ? (
                     <line key={w.id} x1={w.x1} y1={w.y1} x2={w.x2} y2={w.y2} />
                   ) : null,
                 )}
@@ -163,6 +235,9 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
             >
               {arena.ruleId === 'absorber_walls' && <ShieldOff size={12} />}
               {arena.ruleId === 'overload_zones' && <Zap size={12} />}
+              {arena.ruleId === 'fragile_walls' && <Hammer size={12} />}
+              {arena.ruleId === 'one_way_portals' && <Orbit size={12} />}
+              {arena.ruleId === 'boost_pads' && <FastForward size={12} />}
               {arena.ruleName}
             </span>
           </div>

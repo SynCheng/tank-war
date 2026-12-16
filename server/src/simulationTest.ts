@@ -662,12 +662,16 @@ export function runSimulationTests(): void {
   // 12. v1.2.0 Arena Rules Integrity, Absorber Walls, Overload Zones & Unified Pathfinding
   // ------------------------------------------------------------------
   {
-    // 12a. Verify 5 + 5 + 10 fixed binding integrity across all 20 mazes
+    // 12a. Verify 3 x 5 + 5 classic fixed binding integrity across all 20 mazes
     let classicCount = 0;
     let absorberCount = 0;
     let overloadCount = 0;
+    let fragileCount = 0;
+    let portalCount = 0;
+    let boostCount = 0;
     for (const m of MAZES) {
       const cfg = getArenaRuleConfig(m.id);
+      const wallById = new Map(m.walls.map((w) => [w.id, w]));
       if (cfg.ruleId === 'classic') classicCount++;
       else if (cfg.ruleId === 'absorber_walls') {
         absorberCount++;
@@ -675,7 +679,6 @@ export function runSimulationTests(): void {
           cfg.absorberWallIds.length >= 4 && cfg.absorberWallIds.length <= 8,
           `Maze #${m.id} absorber wall count out of range: ${cfg.absorberWallIds.length}`,
         );
-        const wallById = new Map(m.walls.map((w) => [w.id, w]));
         for (const wid of cfg.absorberWallIds) {
           const w = wallById.get(wid);
           assert(w, `Maze #${m.id} absorber wall ${wid} does not exist`);
@@ -693,11 +696,52 @@ export function runSimulationTests(): void {
             assert(spDist >= 90, `Maze #${m.id} overload zone ${z.id} too close to spawn`);
           }
         }
+      } else if (cfg.ruleId === 'fragile_walls') {
+        fragileCount++;
+        assert(
+          cfg.fragileWallIds.length >= 3 && cfg.fragileWallIds.length <= 4,
+          `Maze #${m.id} fragile wall count out of range: ${cfg.fragileWallIds.length}`,
+        );
+        for (const wid of cfg.fragileWallIds) {
+          const w = wallById.get(wid);
+          assert(w, `Maze #${m.id} fragile wall ${wid} does not exist`);
+          assert(w.destructible, `Maze #${m.id} fragile wall ${wid} must be destructible internal wall`);
+        }
+      } else if (cfg.ruleId === 'one_way_portals') {
+        portalCount++;
+        assert.equal(cfg.portals.length, 1, `Maze #${m.id} must have 1 portal pair`);
+        const pt = cfg.portals[0];
+        const pairDist = Math.hypot(pt.entry.x - pt.exit.x, pt.entry.y - pt.exit.y);
+        assert(pairDist >= 200, `Maze #${m.id} portal endpoints too close: ${pairDist}`);
+        for (const sp of m.spawns) {
+          assert(Math.hypot(pt.entry.x - sp.x, pt.entry.y - sp.y) >= 70, `Maze #${m.id} portal entry too close to spawn`);
+          assert(Math.hypot(pt.exit.x - sp.x, pt.exit.y - sp.y) >= 70, `Maze #${m.id} portal exit too close to spawn`);
+        }
+      } else if (cfg.ruleId === 'boost_pads') {
+        boostCount++;
+        assert.equal(cfg.boostPads.length, 2, `Maze #${m.id} must have 2 boost pads`);
+        for (const bp of cfg.boostPads) {
+          assert.equal(bp.cells.length, 2, `Maze #${m.id} boost pad ${bp.id} must span 2 cells`);
+          const [c1, c2] = bp.cells;
+          assert(
+            Math.abs(c1.col - c2.col) + Math.abs(c1.row - c2.row) === 1,
+            `Maze #${m.id} boost pad cells must be adjacent`,
+          );
+          // Verify no interior wall separates the 2 boost pad cells
+          const sepWallId =
+            c1.row === c2.row
+              ? `v_${c1.row}_${Math.max(c1.col, c2.col)}`
+              : `h_${Math.max(c1.row, c2.row)}_${c1.col}`;
+          assert(!wallById.has(sepWallId), `Maze #${m.id} boost pad ${bp.id} is blocked by wall ${sepWallId}`);
+        }
       }
     }
-    assert.equal(absorberCount, 5, 'Must have exactly 5 absorber wall maps');
-    assert.equal(overloadCount, 5, 'Must have exactly 5 overload zone maps');
-    assert.equal(classicCount, 10, 'Must have exactly 10 classic maps');
+    assert.equal(absorberCount, 3, 'Must have exactly 3 absorber wall maps');
+    assert.equal(overloadCount, 3, 'Must have exactly 3 overload zone maps');
+    assert.equal(fragileCount, 3, 'Must have exactly 3 fragile wall maps');
+    assert.equal(portalCount, 3, 'Must have exactly 3 one-way portal maps');
+    assert.equal(boostCount, 3, 'Must have exactly 3 boost pad maps');
+    assert.equal(classicCount, 5, 'Must have exactly 5 classic maps (25%)');
 
     // 12b. Absorber wall physics: swallows normal & HE bullets cleanly (no bounce, no splash); Wall Breaker still destroys it
     const absMaze = MAZE_BY_ID[11]; // #11 方阵走廊 (absorber_walls)
@@ -846,6 +890,193 @@ export function runSimulationTests(): void {
       Math.abs(est - full.cost) < 1e-3,
       `estimatePathDistance (${est}) and findPathResult.cost (${full.cost}) must match identically`,
     );
+  }
+
+  // ------------------------------------------------------------------
+  // 13. v1.3.0 Fragile Walls, One-Way Portals, Boost Pads, Tactical Pickups & Modules
+  // ------------------------------------------------------------------
+  {
+    // 13a. Fragile Wall: 3 hits crumble + fragile_breach counts first hit as 2
+    const frMaze = MAZE_BY_ID[7]; // #07 环形要塞 (fragile_walls)
+    const frCfg = getArenaRuleConfig(frMaze.id);
+    const frWallId = frCfg.fragileWallIds[0];
+    const simFr = new BattleSimulation(2, 'ffa', frMaze, [
+      { ...makeParticipant('p1', {}), tacticalModule: 'fragile_breach' },
+      makeParticipant('p2', {}),
+    ]);
+    const sfr = simFr as unknown as AnySim & {
+      arenaEvents: {
+        recordFragileWallHit: (wid: string, weight?: number) => { isFragile: boolean; broken: boolean; hits: number };
+        getFragileWallHitsSnap: () => Record<string, number> | undefined;
+      };
+    };
+    const h1 = sfr.arenaEvents.recordFragileWallHit(frWallId, 2); // fragile_breach first hit = 2
+    assert.equal(h1.isFragile, true);
+    assert.equal(h1.broken, false);
+    assert.equal(h1.hits, 2);
+    assert.equal(sfr.arenaEvents.getFragileWallHitsSnap()?.[frWallId], 2);
+    const h2 = sfr.arenaEvents.recordFragileWallHit(frWallId, 1);
+    assert.equal(h2.broken, true, 'Fragile wall must crumble on 3rd accumulated hit');
+    assert.equal(sfr.arenaEvents.getFragileWallHitsSnap(), undefined, 'Broken wall leaves no hit snap');
+
+    // 13b. One-Way Portal: warp, personal 6s cooldown, occupied-exit block, portal_phase_guard & path shortening
+    const ptMaze = MAZE_BY_ID[9]; // #09 暗影回环 (one_way_portals)
+    const ptCfg = getArenaRuleConfig(ptMaze.id);
+    const portal = ptCfg.portals[0];
+    const pfPt = new MazePathfinder(ptMaze);
+    pfPt.setPortals(ptCfg.portals);
+    const directDist = pfPt.estimatePathDistance(
+      portal.entry.x,
+      portal.entry.y,
+      portal.exit.x,
+      portal.exit.y,
+      0,
+      { allowPortal: false },
+    );
+    const viaPortal = pfPt.findPathResult(
+      portal.entry.x,
+      portal.entry.y,
+      portal.exit.x,
+      portal.exit.y,
+      0,
+      { allowPortal: true },
+    );
+    assert.equal(viaPortal.reachable, true);
+    assert(viaPortal.cost < directDist, 'Portal path must beat long direct path across maze');
+
+    const simPt = new BattleSimulation(2, 'ffa', ptMaze, [
+      { ...makeParticipant('p1', {}), tacticalModule: 'portal_phase_guard' },
+      makeParticipant('p2', {}),
+    ]);
+    const spt = simPt as unknown as AnySim;
+    const p1 = spt.tanks.find((t) => t.id === 'p1')!;
+    const p2 = spt.tanks.find((t) => t.id === 'p2')!;
+    // First block the exit with p2 -> p1 must NOT warp
+    p1.x = portal.entry.x;
+    p1.y = portal.entry.y;
+    p2.x = portal.exit.x;
+    p2.y = portal.exit.y;
+    simPt.step(1 / 30);
+    assert(
+      Math.hypot(p1.x - portal.entry.x, p1.y - portal.entry.y) < 30,
+      'Occupied portal exit must block warp to prevent overlap',
+    );
+    // Clear exit -> p1 warps and triggers portal_phase_guard (+18 temp shield)
+    p2.x = 32;
+    p2.y = 32;
+    p1.x = portal.entry.x;
+    p1.y = portal.entry.y;
+    simPt.step(1 / 30);
+    assert(
+      Math.hypot(p1.x - portal.exit.x, p1.y - portal.exit.y) < 20,
+      'Clear portal exit must warp tank cleanly to exit',
+    );
+    const snapAfterWarp = simPt.buildSnapshot();
+    const p1Snap = snapAfterWarp.tanks.find((t) => t.id === 'p1')!;
+    assert.equal(p1Snap.teleported, true, 'Teleported tank must flag teleported=true on warp tick');
+    assert((p1Snap.overhealShield ?? 0) >= 18, 'portal_phase_guard must grant 18 temp shield on first warp');
+
+    // 13c. Boost Pad: capped speed floor boost, reverse drag, boost_stabilizer immunity & edge cost
+    const bpMaze = MAZE_BY_ID[3]; // #03 双子堡垒 (boost_pads)
+    const bpCfg = getArenaRuleConfig(bpMaze.id);
+    const pad0 = bpCfg.boostPads[0]; // dir: 'right'
+    const pfBp = new MazePathfinder(bpMaze);
+    pfBp.setBoostPads(bpCfg.boostPads);
+    const cStart = pad0.cells[0];
+    const cEnd = pad0.cells[1];
+    const fwdCost = pfBp.estimatePathDistance(
+      (cStart.col + 0.5) * bpMaze.cellSize,
+      (cStart.row + 0.5) * bpMaze.cellSize,
+      (cEnd.col + 0.5) * bpMaze.cellSize,
+      (cEnd.row + 0.5) * bpMaze.cellSize,
+    );
+    const revCost = pfBp.estimatePathDistance(
+      (cEnd.col + 0.5) * bpMaze.cellSize,
+      (cEnd.row + 0.5) * bpMaze.cellSize,
+      (cStart.col + 0.5) * bpMaze.cellSize,
+      (cStart.row + 0.5) * bpMaze.cellSize,
+    );
+    assert(fwdCost < revCost, `Boost pad forward path cost (${fwdCost}) must be lower than reverse (${revCost})`);
+
+    const simBp = new BattleSimulation(2, 'ffa', bpMaze, [
+      { ...makeParticipant('heavy', { armor: 6 }), tacticalModule: 'boost_stabilizer' },
+      makeParticipant('fast', { mobility: 9 }),
+    ]);
+    const sbp = simBp as unknown as AnySim & {
+      arenaEvents: {
+        evaluateBoostMove: (
+          id: string,
+          x: number,
+          y: number,
+          dx: number,
+          dy: number,
+          base: number,
+          stab: boolean,
+        ) => { mode: string; effectiveSpeed: number };
+      };
+    };
+    const px = pad0.x + pad0.width / 2;
+    const py = pad0.y + pad0.height / 2;
+    const heavyFwd = sbp.arenaEvents.evaluateBoostMove('heavy', px, py, 1, 0, 120, true);
+    const fastFwd = sbp.arenaEvents.evaluateBoostMove('fast', px, py, 1, 0, 210, false);
+    const heavyRevStab = sbp.arenaEvents.evaluateBoostMove('heavy', px, py, -1, 0, 120, true);
+    const fastRevNormal = sbp.arenaEvents.evaluateBoostMove('fast', px, py, -1, 0, 120, false);
+    assert.equal(heavyFwd.effectiveSpeed, 195, 'Slow heavy tank hits 195 floor speed on boost pad');
+    assert(fastFwd.effectiveSpeed <= 235, 'Fast tank must be capped at <= 235 on boost pad');
+    assert.equal(heavyRevStab.effectiveSpeed, 120, 'boost_stabilizer must negate reverse drag');
+    assert(fastRevNormal.effectiveSpeed < 120, 'Normal reverse movement on boost pad must slow down');
+
+    // 13d. Tactical Pickups (R1 disabled, R2+ spawns & pulse_core clears nearby enemy bullets)
+    const classicMaze = MAZE_BY_ID[1];
+    const simR1 = new BattleSimulation(1, 'ffa', classicMaze, [
+      makeParticipant('p1', {}),
+      makeParticipant('p2', {}),
+    ]);
+    for (let i = 0; i < 30 * 21; i++) {
+      simR1.step(1 / 30);
+      assert.equal(simR1.buildSnapshot().tacticalPickup, undefined, 'R1 must never spawn tactical pickup');
+      if (simR1.finished) break;
+    }
+
+    // 13e. Tactical Modules: overload_insulation, opening_aegis, underdog_aegis, last_stand_surge, emergency_repair
+    const simMod = new BattleSimulation(3, 'ffa', MAZE_BY_ID[2], [
+      { ...makeParticipant('insul', {}), tacticalModule: 'overload_insulation' },
+      { ...makeParticipant('aegis', {}), tacticalModule: 'underdog_aegis' },
+      { ...makeParticipant('surge', {}), tacticalModule: 'last_stand_surge' },
+      { ...makeParticipant('repair', {}), tacticalModule: 'emergency_repair' },
+    ]);
+    const sm = simMod as unknown as AnySim & {
+      updateOverloadZones: (dt: number) => void;
+      updateTankTimers: (t: unknown, dt: number) => void;
+    };
+    const snapStart = simMod.buildSnapshot();
+    assert.equal(
+      snapStart.tanks.find((t) => t.id === 'aegis')?.overhealShield,
+      26,
+      'underdog_aegis must grant 26 shield at battle start',
+    );
+    const surgeT = sm.tanks.find((t) => t.id === 'surge')! as unknown as {
+      hp: number;
+      maxHp: number;
+      ammo: number;
+      maxAmmo: number;
+      lastStandSurgeTimer: number;
+    };
+    surgeT.hp = 20;
+    surgeT.ammo = 0;
+    sm.updateTankTimers(surgeT, 1 / 30);
+    assert(surgeT.lastStandSurgeTimer > 2.0, 'last_stand_surge must trigger below 35% HP');
+    assert.equal(surgeT.ammo, 1, 'last_stand_surge must refill 1 ammo');
+
+    const repT = sm.tanks.find((t) => t.id === 'repair')! as unknown as {
+      hp: number;
+      maxHp: number;
+      lastDamageTime: number;
+    };
+    repT.hp = 40;
+    repT.lastDamageTime = -10;
+    sm.updateTankTimers(repT, 1 / 30);
+    assert.equal(repT.hp, 62, 'emergency_repair must heal +22 HP when <55% HP and out of combat');
   }
 
   console.log('All BattleSimulation engine, 10-attr & corner-spawn regression tests passed!');

@@ -9,7 +9,102 @@ import type {
   BrainStrategy,
   ComputedTankStats,
   GameMode,
+  GamePace,
+  TacticalPickupKind,
 } from './types.js';
+
+export interface TacticalPickupMeta {
+  kind: TacticalPickupKind;
+  name: string;
+  shortTag: string;
+  desc: string;
+  color: string;
+}
+
+export const TACTICAL_PICKUP_META: Record<TacticalPickupKind, TacticalPickupMeta> = {
+  overload_shield: {
+    kind: 'overload_shield',
+    name: '过载护盾',
+    shortTag: '护盾+30',
+    desc: '获得 30 点限时护盾（持续 10s，不提供永久点数）',
+    color: '#0284C7',
+  },
+  emergency_resupply: {
+    kind: 'emergency_resupply',
+    name: '紧急补给',
+    shortTag: '满弹+速装',
+    desc: '瞬间装满弹匣，并在 6s 内装填速度提升 35%',
+    color: '#D97706',
+  },
+  pulse_core: {
+    kind: 'pulse_core',
+    name: '脉冲核心',
+    shortTag: '防身清弹',
+    desc: '14s 内首次遭遇近距敌方炮弹时，自动爆发 85px 局部清弹',
+    color: '#7C3AED',
+  },
+};
+
+export const TACTICAL_PICKUP_CONSTANTS = {
+  MIN_ROUND: 2,
+  SPAWN_MIN_SEC: 15.0,
+  SPAWN_MAX_SEC: 19.0,
+  PUBLIC_WARNING_SEC: 2.5,
+  RADAR_EXTRA_SEC: 3.0,
+  RADIUS: 24,
+  CAPTURE_TIME_SEC: 1.4,
+  OVERLOAD_SHIELD_AMOUNT: 30,
+  OVERLOAD_SHIELD_SEC: 10.0,
+  RESUPPLY_BUFF_SEC: 6.0,
+  RESUPPLY_RELOAD_MULT: 0.65,
+  PULSE_CORE_SEC: 14.0,
+  PULSE_THREAT_RADIUS: 46,
+  PULSE_CLEAR_RADIUS: 85,
+} as const;
+
+export interface PacePreset {
+  id: GamePace;
+  name: string;
+  shortTag: string;
+  commanderStartHp: number;
+  openingPoints: number;
+  baseRoundPoints: number;
+  r1PrepSec: number;
+  defaultPrepSec: number;
+  roundEndSec: number;
+  summary: string;
+}
+
+export const PACE_PRESETS: Record<GamePace, PacePreset> = {
+  classic: {
+    id: 'classic',
+    name: '经典竞技',
+    shortTag: '经典 100HP',
+    commanderStartHp: 100,
+    openingPoints: 12,
+    baseRoundPoints: 2,
+    r1PrepSec: 25,
+    defaultPrepSec: 25,
+    roundEndSec: 8,
+    summary: '100 HP · 开局 12 点 · 保底 +2/轮 · 标准 10–15 分钟深构筑对局',
+  },
+  turbo: {
+    id: 'turbo',
+    name: '极速开黑',
+    shortTag: '极速 60HP',
+    commanderStartHp: 60,
+    openingPoints: 15,
+    baseRoundPoints: 3,
+    r1PrepSec: 20,
+    defaultPrepSec: 15,
+    roundEndSec: 5,
+    summary: '60 HP · 开局 15 点 · 保底 +3/轮 · 整备 20s/15s · 6–8 轮（5–8 分钟）成紫章',
+  },
+};
+
+export function getPacePreset(pace?: GamePace): PacePreset {
+  return pace === 'turbo' ? PACE_PRESETS.turbo : PACE_PRESETS.classic;
+}
 
 export const GAME_CONSTANTS = {
   MIN_PLAYERS: 2,

@@ -3,6 +3,7 @@ import {
   AI_DIFFICULTY_META,
   AI_DIFFICULTY_ORDER,
   GAME_CONSTANTS,
+  PACE_PRESETS,
   type RoomConfig,
   type RoomStatePayload,
   TEAM_META,
@@ -354,6 +355,29 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               )}
 
               <div>
+                <label className="field-label">对局节奏</label>
+                <div className="pill-group">
+                  {(['classic', 'turbo'] as const).map((p) => {
+                    const active = (room.config.pace ?? 'classic') === p;
+                    return (
+                      <button
+                        key={p}
+                        className="capsule-btn"
+                        aria-pressed={active}
+                        onClick={() => onUpdateConfig({ pace: p })}
+                      >
+                        {p === 'turbo' ? '⚡ ' : ''}
+                        {PACE_PRESETS[p].name} ({PACE_PRESETS[p].shortTag})
+                      </button>
+                    );
+                  })}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                  {PACE_PRESETS[room.config.pace ?? 'classic'].summary}
+                </div>
+              </div>
+
+              <div>
                 <label className="field-label">每回合整备时长</label>
                 <div className="pill-group">
                   {[15, 25, 35, 45].map((sec) => (
@@ -416,6 +440,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 <div className="readonly-rule-cell">
                   <span>对战模式</span>
                   <strong>{room.config.mode === 'ffa' ? '自由混战 (FFA)' : `组队对抗 (${room.config.teamCount} 队)`}</strong>
+                </div>
+                <div className="readonly-rule-cell">
+                  <span>对局节奏</span>
+                  <strong>{PACE_PRESETS[room.config.pace ?? 'classic'].shortTag}</strong>
                 </div>
                 <div className="readonly-rule-cell">
                   <span>每回合整备</span>

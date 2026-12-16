@@ -401,6 +401,40 @@ class SoundEngine {
     }
   }
 
+  playPortalWarp(priority = false): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('portal_warp', 110)) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(320, t);
+    osc.frequency.exponentialRampToValueAtTime(980, t + 0.14);
+    const vol = priority ? 0.1 : 0.05;
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.17);
+  }
+
+  playFragileCrack(priority = false): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle('fragile_crack', 80)) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(420, t);
+    osc.frequency.exponentialRampToValueAtTime(140, t + 0.08);
+    const vol = priority ? 0.09 : 0.045;
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + 0.095);
+  }
+
   playHpDrop(hasElimination = false): void {
     const ctx = this.ensureCtx();
     if (!ctx) return;

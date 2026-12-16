@@ -1,11 +1,33 @@
-import type { MazeDef } from '@tank-war/shared';
+import {
+  BOOST_PAD_CONSTANTS,
+  type BoostPadAnchor,
+  type BoostPadDir,
+  type MazeDef,
+  PORTAL_CONSTANTS,
+  type PortalPairAnchor,
+} from '@tank-war/shared';
 import type { Vec2 } from './geometry.js';
 
 export interface PathSearchResult {
   reachable: boolean;
   path: Vec2[];
   cost: number; // world-pixel equivalent cost
+  usesPortal?: boolean;
 }
+
+export interface PathSearchOptions {
+  allowPortal?: boolean;
+  portalExitPenaltyCells?: number;
+}
+
+const BOOST_DIR_CODE: Record<BoostPadDir, number> = {
+  up: 0,
+  down: 1,
+  left: 2,
+  right: 3,
+};
+
+const OPPOSITE_DIR = [1, 0, 3, 2] as const;
 
 /**
  * Dynamic grid A* pathfinder for a MazeDef that supports real-time wall destruction
@@ -22,6 +44,10 @@ export class MazePathfinder {
   private readonly vBlocked: boolean[][];
   // Dynamic per-cell hazard risk map (0 = safe, >0 = hazard cost in cells)
   private readonly cellHazardCost: Float32Array;
+  // Static directional boost pad grid (-1 = none, 0=up, 1=down, 2=left, 3=right)
+  private readonly cellBoostDir: Int8Array;
+  private hasBoostPads = false;
+  private portals: readonly PortalPairAnchor[] = [];
   private _navVersion = 0;
 
   // Reusable scratch buffers to avoid per-call typed-array allocation in hot 30Hz ticks
@@ -53,6 +79,8 @@ export class MazePathfinder {
       }
     }
     this.cellHazardCost = new Float32Array(this.totalCells);
+    this.cellBoostDir = new Int8Array(this.totalCells);
+    this.cellBoostDir.fill(-1);
     this.gScore = new Float32Array(this.totalCells);
     this.fScore = new Float32Array(this.totalCells);
     this.cameFrom = new Int32Array(this.totalCells);
@@ -126,13 +154,39 @@ export class MazePathfinder {
     return exits;
   }
 
+  setBoostPads(pads: readonly BoostPadAnchor[]): void {
+    this.cellBoostDir.fill(-1);
+    this.hasBoostPads = pads.length > 0;
+    for (const pad of pads) {
+      const code = BOOST_DIR_CODE[pad.dir];
+      for (const cell of pad.cells) {
+        if (cell.row >= 0 && cell.row < this.rows && cell.col >= 0 && cell.col < this.cols) {
+          this.cellBoostDir[cell.row * this.cols + cell.col] = code;
+        }
+      }
+    }
+  }
+
+  setPortals(portals: readonly PortalPairAnchor[]): void {
+    this.portals = portals;
+  }
+
   /**
    * Shared edge cost function used identically by both estimatePathDistance() and findPathResult().
    */
   private computeEdgeCost(fromDir: number, toDir: number, nextCellIdx: number, riskWeight: number): number {
     const turnPenalty = fromDir !== -1 && fromDir !== toDir ? MazePathfinder.TURN_PENALTY : 0;
     const hazardPenalty = riskWeight > 0 ? this.cellHazardCost[nextCellIdx] * riskWeight : 0;
-    return 1 + turnPenalty + hazardPenalty;
+    let stepCost = 1;
+    if (this.hasBoostPads) {
+      const bDir = this.cellBoostDir[nextCellIdx];
+      if (bDir === toDir) {
+        stepCost = BOOST_PAD_CONSTANTS.FORWARD_EDGE_MULT;
+      } else if (bDir !== -1 && bDir === OPPOSITE_DIR[toDir]) {
+        stepCost = BOOST_PAD_CONSTANTS.REVERSE_EDGE_MULT;
+      }
+    }
+    return stepCost + turnPenalty + hazardPenalty;
   }
 
   /**
@@ -168,8 +222,9 @@ export class MazePathfinder {
     this.inOpen.fill(0);
     this.closed.fill(0);
 
+    const hScale = this.hasBoostPads ? BOOST_PAD_CONSTANTS.FORWARD_EDGE_MULT : 1;
     this.gScore[startIdx] = 0;
-    this.fScore[startIdx] = Math.abs(start.r - goal.r) + Math.abs(start.c - goal.c);
+    this.fScore[startIdx] = (Math.abs(start.r - goal.r) + Math.abs(start.c - goal.c)) * hScale;
 
     const openList: number[] = [startIdx];
     this.inOpen[startIdx] = 1;
@@ -225,7 +280,8 @@ export class MazePathfinder {
             this.cameFrom[nIdx] = current;
             this.gScore[nIdx] = tentativeG;
             this.dirArr[nIdx] = 0;
-            this.fScore[nIdx] = tentativeG + Math.abs(r - 1 - goal.r) + Math.abs(c - goal.c);
+            this.fScore[nIdx] =
+              tentativeG + (Math.abs(r - 1 - goal.r) + Math.abs(c - goal.c)) * hScale;
             if (!this.inOpen[nIdx]) {
               openList.push(nIdx);
               this.inOpen[nIdx] = 1;
@@ -242,7 +298,8 @@ export class MazePathfinder {
             this.cameFrom[nIdx] = current;
             this.gScore[nIdx] = tentativeG;
             this.dirArr[nIdx] = 1;
-            this.fScore[nIdx] = tentativeG + Math.abs(r + 1 - goal.r) + Math.abs(c - goal.c);
+            this.fScore[nIdx] =
+              tentativeG + (Math.abs(r + 1 - goal.r) + Math.abs(c - goal.c)) * hScale;
             if (!this.inOpen[nIdx]) {
               openList.push(nIdx);
               this.inOpen[nIdx] = 1;
@@ -259,7 +316,8 @@ export class MazePathfinder {
             this.cameFrom[nIdx] = current;
             this.gScore[nIdx] = tentativeG;
             this.dirArr[nIdx] = 2;
-            this.fScore[nIdx] = tentativeG + Math.abs(r - goal.r) + Math.abs(c - 1 - goal.c);
+            this.fScore[nIdx] =
+              tentativeG + (Math.abs(r - goal.r) + Math.abs(c - 1 - goal.c)) * hScale;
             if (!this.inOpen[nIdx]) {
               openList.push(nIdx);
               this.inOpen[nIdx] = 1;
@@ -276,7 +334,8 @@ export class MazePathfinder {
             this.cameFrom[nIdx] = current;
             this.gScore[nIdx] = tentativeG;
             this.dirArr[nIdx] = 3;
-            this.fScore[nIdx] = tentativeG + Math.abs(r - goal.r) + Math.abs(c + 1 - goal.c);
+            this.fScore[nIdx] =
+              tentativeG + (Math.abs(r - goal.r) + Math.abs(c + 1 - goal.c)) * hScale;
             if (!this.inOpen[nIdx]) {
               openList.push(nIdx);
               this.inOpen[nIdx] = 1;
@@ -289,8 +348,77 @@ export class MazePathfinder {
     return { reachable: false, path: [], cost: Infinity };
   }
 
+  private searchWithOptionalPortals(
+    startX: number,
+    startY: number,
+    goalX: number,
+    goalY: number,
+    riskWeight: number,
+    reconstructPath: boolean,
+    opts?: PathSearchOptions,
+  ): PathSearchResult {
+    const direct = this.runAStar(startX, startY, goalX, goalY, riskWeight, reconstructPath);
+    if (!opts?.allowPortal || this.portals.length === 0) {
+      return direct;
+    }
+
+    let best: PathSearchResult = direct;
+    const exitPenaltyCells = opts.portalExitPenaltyCells ?? 0;
+    const hopWorldCost = (PORTAL_CONSTANTS.HOP_PATH_COST_CELLS + exitPenaltyCells) * this.cellSize;
+
+    for (const portal of this.portals) {
+      // Skip portal if already standing near its exit or goal is already very close
+      if (direct.reachable && direct.cost <= this.cellSize * 2.5) continue;
+      const toEntry = this.runAStar(
+        startX,
+        startY,
+        portal.entry.x,
+        portal.entry.y,
+        riskWeight,
+        false,
+      );
+      if (!toEntry.reachable) continue;
+      const fromExit = this.runAStar(
+        portal.exit.x,
+        portal.exit.y,
+        goalX,
+        goalY,
+        riskWeight,
+        false,
+      );
+      if (!fromExit.reachable) continue;
+      const totalViaCost = toEntry.cost + hopWorldCost + fromExit.cost;
+      if (!best.reachable || totalViaCost < best.cost * 0.9) {
+        if (reconstructPath) {
+          const entryPathRes = this.runAStar(
+            startX,
+            startY,
+            portal.entry.x,
+            portal.entry.y,
+            riskWeight,
+            true,
+          );
+          best = {
+            reachable: true,
+            path: entryPathRes.path,
+            cost: totalViaCost,
+            usesPortal: true,
+          };
+        } else {
+          best = {
+            reachable: true,
+            path: [],
+            cost: totalViaCost,
+            usesPortal: true,
+          };
+        }
+      }
+    }
+    return best;
+  }
+
   /**
-   * Maze-aware travel cost in world pixels (turn-penalized & hazard-aware).
+   * Maze-aware travel cost in world pixels (turn-penalized, hazard-aware, boost & optional portal aware).
    * Returns Infinity if unreachable.
    */
   estimatePathDistance(
@@ -299,8 +427,9 @@ export class MazePathfinder {
     goalX: number,
     goalY: number,
     riskWeight = 0,
+    opts?: PathSearchOptions,
   ): number {
-    return this.runAStar(startX, startY, goalX, goalY, riskWeight, false).cost;
+    return this.searchWithOptionalPortals(startX, startY, goalX, goalY, riskWeight, false, opts).cost;
   }
 
   /**
@@ -312,8 +441,9 @@ export class MazePathfinder {
     goalX: number,
     goalY: number,
     riskWeight = 0,
+    opts?: PathSearchOptions,
   ): PathSearchResult {
-    return this.runAStar(startX, startY, goalX, goalY, riskWeight, true);
+    return this.searchWithOptionalPortals(startX, startY, goalX, goalY, riskWeight, true, opts);
   }
 
   /**
@@ -325,7 +455,8 @@ export class MazePathfinder {
     goalX: number,
     goalY: number,
     riskWeight = 0,
+    opts?: PathSearchOptions,
   ): Vec2[] {
-    return this.runAStar(startX, startY, goalX, goalY, riskWeight, true).path;
+    return this.searchWithOptionalPortals(startX, startY, goalX, goalY, riskWeight, true, opts).path;
   }
 }

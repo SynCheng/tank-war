@@ -2,6 +2,9 @@ import {
   AI_PERSONA_LIST,
   type AiDifficulty,
   computeBuildPointCost,
+  countHofLines,
+  type GamePace,
+  PACE_PRESETS,
   type RoomStatePayload,
 } from '@tank-war/shared';
 import { RoomManager } from './roomManager.js';
@@ -18,20 +21,35 @@ function mulberry32(seed: number): () => number {
 }
 
 /**
- * Full-match Economy & Comeback Benchmark powered by the REAL RoomManager
- * (real arena draw + anti-repeat + tiered cost + 6/+1 cap 3 interest + max-2 HoF + All-Star micro).
+ * Full-match Economy, Comeback & Pace Benchmark powered by the REAL RoomManager
+ * (real 3x5+5 arena draw + tactical pickups + round tactical modules + tiered cost + 6/+1 cap 3 interest + max-2 HoF).
  */
-function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, baseSeed: number) {
+function runRealRoomManagerBench(
+  matches: number,
+  aiDifficulty: AiDifficulty,
+  pace: GamePace,
+  baseSeed: number,
+) {
   let totalRounds = 0;
   let totalBattleSec = 0;
   let finishedMatches = 0;
 
-  let r6Valid = 0;
-  let r6SpreadSum = 0;
-  let r6LeaderChampion = 0;
-  let r6Bottom2Champion = 0;
-  let r6UnderdogAttempts = 0;
-  let r6UnderdogRoundWins = 0;
+  const checkRound = pace === 'turbo' ? 4 : 6;
+  let ckValid = 0;
+  let ckSpreadSum = 0;
+  let ckLeaderChampion = 0;
+  let ckBottom2Champion = 0;
+  let ckUnderdogAttempts = 0;
+  let ckUnderdogRoundWins = 0;
+
+  let duelGap12Total = 0;
+  let duelGap12UnderdogWins = 0;
+
+  let pickupTotal = 0;
+  let pickupLeaderWins = 0;
+
+  let hofReachedPlayers = 0;
+  let totalPlayerSlots = 0;
 
   const personaWins: Record<string, number> = {};
   const personaApps: Record<string, number> = {};
@@ -44,14 +62,14 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
       const rm = new RoomManager({
         sendRoomState: () => {},
         sendBattleSnapshot: () => {},
+        sendBattlePrivate: () => {},
         sendError: () => {},
       });
 
       const created = rm.createRoom('bench_host', 'BotHost');
       if (!created) continue;
-      rm.updateConfig('bench_host', { aiDifficulty, mode: 'ffa' });
+      rm.updateConfig('bench_host', { aiDifficulty, mode: 'ffa', pace });
 
-      // Add 5 bots + convert bench_host into 6th bot persona right before startMatch
       const hostPersona = AI_PERSONA_LIST[m % AI_PERSONA_LIST.length];
       for (let i = 1; i < 6; i++) {
         const persona = AI_PERSONA_LIST[(m + i) % AI_PERSONA_LIST.length];
@@ -70,7 +88,11 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
               finished: boolean;
               step: (dt: number) => void;
               flushVfx: () => void;
-              result: { durationSec: number; winnerOwnerKey: string } | null;
+              result: {
+                durationSec: number;
+                winnerOwnerKey: string;
+                tacticalPickupCollectorId?: string;
+              } | null;
             } | null;
             phaseTimer: ReturnType<typeof setTimeout> | null;
             earlyAdvanceTimer: ReturnType<typeof setTimeout> | null;
@@ -94,7 +116,6 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
 
       const room = internal.rooms.get(created.roomCode)!;
       rm.startMatch('bench_host');
-      // Convert bench_host into a real bot with hostPersona and run its R1 prep
       const hostP = room.players.find((p) => p.id === created.playerId)!;
       hostP.isBot = true;
       hostP.botPersona = hostPersona.id;
@@ -106,8 +127,8 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
         }
       }
 
-      let r6LeaderIds: string[] = [];
-      let r6Bottom2Ids: string[] = [];
+      let ckLeaderIds: string[] = [];
+      let ckBottom2Ids: string[] = [];
 
       let guard = 0;
       const dt = 1 / 30;
@@ -123,29 +144,45 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
         }
 
         if (room.phase === 'prep') {
-          let r6UnderdogIds: Set<string> | null = null;
-          if (room.round === 6) {
-            const alive = room.players.filter((p) => p.aliveInMatch);
+          const alive = room.players.filter((p) => p.aliveInMatch);
+          let ckUnderdogIds: Set<string> | null = null;
+
+          // Track leader before battle for pickup monopoly measurement
+          const maxPtsBefore = Math.max(...alive.map((p) => p.totalPointsEarned));
+          const leaderSetBefore = new Set(
+            alive.filter((p) => p.totalPointsEarned === maxPtsBefore).map((p) => p.id),
+          );
+
+          // Track 2-player duel >= 12pt spent gap
+          let duelUnderdogId: string | null = null;
+          if (alive.length === 2) {
+            const c0 = computeBuildPointCost(alive[0].attributes as never);
+            const c1 = computeBuildPointCost(alive[1].attributes as never);
+            if (Math.abs(c0 - c1) >= 12) {
+              duelGap12Total++;
+              duelUnderdogId = c0 < c1 ? alive[0].id : alive[1].id;
+            }
+          }
+
+          if (room.round === checkRound) {
             if (alive.length >= 3) {
-              r6Valid++;
-              const sortedPts = [...alive].sort((a, b) => b.totalPointsEarned - a.totalPointsEarned);
-              const maxPts = sortedPts[0].totalPointsEarned;
-              const minPts = sortedPts[sortedPts.length - 1].totalPointsEarned;
-              r6SpreadSum += maxPts - minPts;
-              r6LeaderIds = sortedPts
-                .filter((p) => p.totalPointsEarned === maxPts)
-                .map((p) => p.id);
-              r6Bottom2Ids = sortedPts.slice(-2).map((p) => p.id);
+              ckValid++;
+              const sortedByPts = [...alive].sort((a, b) => b.totalPointsEarned - a.totalPointsEarned);
+              ckSpreadSum +=
+                sortedByPts[0].totalPointsEarned - sortedByPts[sortedByPts.length - 1].totalPointsEarned;
+              const topPts = sortedByPts[0].totalPointsEarned;
+              ckLeaderIds = sortedByPts.filter((p) => p.totalPointsEarned === topPts).map((p) => p.id);
+              ckBottom2Ids = sortedByPts.slice(-2).map((p) => p.id);
 
               const maxSpent = Math.max(
                 ...alive.map((p) => computeBuildPointCost(p.attributes as never)),
               );
-              r6UnderdogIds = new Set(
+              ckUnderdogIds = new Set(
                 alive
                   .filter((p) => maxSpent - computeBuildPointCost(p.attributes as never) >= 6)
                   .map((p) => p.id),
               );
-              r6UnderdogAttempts += r6UnderdogIds.size;
+              ckUnderdogAttempts += ckUnderdogIds.size;
             }
           }
 
@@ -163,8 +200,17 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
             }
             if (room.sim.result) {
               totalBattleSec += room.sim.result.durationSec;
-              if (r6UnderdogIds && r6UnderdogIds.has(room.sim.result.winnerOwnerKey)) {
-                r6UnderdogRoundWins++;
+              if (ckUnderdogIds && ckUnderdogIds.has(room.sim.result.winnerOwnerKey)) {
+                ckUnderdogRoundWins++;
+              }
+              if (duelUnderdogId && room.sim.result.winnerOwnerKey === duelUnderdogId) {
+                duelGap12UnderdogWins++;
+              }
+              if (room.sim.result.tacticalPickupCollectorId) {
+                pickupTotal++;
+                if (leaderSetBefore.has(room.sim.result.tacticalPickupCollectorId)) {
+                  pickupLeaderWins++;
+                }
               }
             }
             internal.finishBattle(room);
@@ -187,8 +233,12 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
         if (champPlayer?.botPersona) {
           personaWins[champPlayer.botPersona] = (personaWins[champPlayer.botPersona] ?? 0) + 1;
         }
-        if (r6LeaderIds.includes(champId)) r6LeaderChampion++;
-        if (r6Bottom2Ids.includes(champId)) r6Bottom2Champion++;
+        if (ckLeaderIds.includes(champId)) ckLeaderChampion++;
+        if (ckBottom2Ids.includes(champId)) ckBottom2Champion++;
+        for (const p of room.players) {
+          totalPlayerSlots++;
+          if (countHofLines(p.attributes as never) >= 1) hofReachedPlayers++;
+        }
       }
 
       internal.destroyRoom(room);
@@ -197,29 +247,52 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
     Math.random = origRand;
   }
 
-  console.log(`\n=== 真实 RoomManager 完整大局基准 (${finishedMatches}/${matches} 场 | 6人FFA | AI=${aiDifficulty}) ===`);
-  console.log(`平均每场回合数: ${(totalRounds / Math.max(1, finishedMatches)).toFixed(2)}`);
-  console.log(`平均每轮战斗时长: ${(totalBattleSec / Math.max(1, totalRounds)).toFixed(1)}s`);
-  if (r6Valid > 0) {
-    console.log(`R6 平均总点数极差: ${(r6SpreadSum / r6Valid).toFixed(2)} 点`);
+  const preset = PACE_PRESETS[pace];
+  const avgRounds = totalRounds / Math.max(1, finishedMatches);
+  const avgBattle = totalBattleSec / Math.max(1, totalRounds);
+  const estPrepAndSummary =
+    preset.r1PrepSec + Math.max(0, avgRounds - 1) * preset.defaultPrepSec + avgRounds * (preset.roundEndSec + 2.8);
+  const estTotalMin = (avgRounds * avgBattle + estPrepAndSummary) / 60;
+
+  console.log(
+    `\n=== 真实 RoomManager 完整大局基准 [${preset.name} ${preset.shortTag}] (${finishedMatches}/${matches} 场 | 6人FFA | AI=${aiDifficulty}) ===`,
+  );
+  console.log(
+    `平均回合数: ${avgRounds.toFixed(2)} | 平均单轮战斗: ${avgBattle.toFixed(1)}s | 估算满时整场: ${estTotalMin.toFixed(1)} min`,
+  );
+  console.log(
+    `末局紫章触达率(>=1紫章): ${hofReachedPlayers}/${totalPlayerSlots} (${((hofReachedPlayers / Math.max(1, totalPlayerSlots)) * 100).toFixed(1)}%)`,
+  );
+  if (ckValid > 0) {
+    console.log(`R${checkRound} 平均总点数极差: ${(ckSpreadSum / ckValid).toFixed(2)} 点`);
     console.log(
-      `R6 经济领先者夺冠率: ${r6LeaderChampion}/${r6Valid} (${((r6LeaderChampion / r6Valid) * 100).toFixed(1)}%)`,
+      `R${checkRound} 经济领先者夺冠率: ${ckLeaderChampion}/${ckValid} (${((ckLeaderChampion / ckValid) * 100).toFixed(1)}%)`,
     );
     console.log(
-      `R6 经济末两位夺冠率: ${r6Bottom2Champion}/${r6Valid} (${((r6Bottom2Champion / r6Valid) * 100).toFixed(1)}%)`,
+      `R${checkRound} 经济末两位夺冠率: ${ckBottom2Champion}/${ckValid} (${((ckBottom2Champion / ckValid) * 100).toFixed(1)}%)`,
     );
   }
-  if (r6UnderdogAttempts > 0) {
+  if (ckUnderdogAttempts > 0) {
     console.log(
-      `R6 低投入方(落后>=6点)当轮胜率: ${r6UnderdogRoundWins}/${r6UnderdogAttempts} (${((r6UnderdogRoundWins / r6UnderdogAttempts) * 100).toFixed(1)}%)`,
+      `R${checkRound} 低投入方(落后>=6点)当轮胜率: ${ckUnderdogRoundWins}/${ckUnderdogAttempts} (${((ckUnderdogRoundWins / ckUnderdogAttempts) * 100).toFixed(1)}%)`,
+    );
+  }
+  if (duelGap12Total > 0) {
+    console.log(
+      `双人决战投入差>=12点弱方胜率: ${duelGap12UnderdogWins}/${duelGap12Total} (${((duelGap12UnderdogWins / duelGap12Total) * 100).toFixed(1)}%)`,
+    );
+  }
+  if (pickupTotal > 0) {
+    console.log(
+      `战术补给箱被经济领跑者夺取占比: ${pickupLeaderWins}/${pickupTotal} (${((pickupLeaderWins / pickupTotal) * 100).toFixed(1)}%)`,
     );
   }
 
-  console.log('\n人设夺冠分布:');
+  console.log('人设夺冠分布 (前5):');
   const sorted = Object.keys(personaApps).sort(
     (a, b) => (personaWins[b] ?? 0) / personaApps[b] - (personaWins[a] ?? 0) / personaApps[a],
   );
-  for (const pid of sorted) {
+  for (const pid of sorted.slice(0, 5)) {
     const w = personaWins[pid] ?? 0;
     const apps = personaApps[pid];
     console.log(
@@ -228,6 +301,7 @@ function runRealRoomManagerBench(matches: number, aiDifficulty: AiDifficulty, ba
   }
 }
 
-const MATCHES = Number(process.env.ECON_MATCHES || 48);
+const MATCHES = Number(process.env.ECON_MATCHES || 36);
 const SEED = Number(process.env.ECON_SEED || 20261216);
-runRealRoomManagerBench(MATCHES, 'all_star', SEED);
+runRealRoomManagerBench(MATCHES, 'all_star', 'classic', SEED);
+runRealRoomManagerBench(MATCHES, 'all_star', 'turbo', SEED + 50000);

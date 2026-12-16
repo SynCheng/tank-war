@@ -1,11 +1,14 @@
 import type {
   AiPersonaId,
   Attributes,
+  BattlePrivateState,
   BattleSnapshot,
   BrainStrategy,
   GameMode,
+  GamePace,
   RoomConfig,
   RoomStatePayload,
+  TacticalModuleId,
 } from './types.js';
 
 export const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -33,7 +36,7 @@ export function isValidRoomCode(raw: string): boolean {
 
 export type ClientMessage =
   | { type: 'room:create'; name: string }
-  | { type: 'room:quickSolo'; name: string; botCount?: number; mode?: GameMode }
+  | { type: 'room:quickSolo'; name: string; botCount?: number; mode?: GameMode; pace?: GamePace }
   | {
       type: 'room:join';
       roomCode: string;
@@ -65,6 +68,7 @@ export type ClientMessage =
       opId?: string;
     }
   | { type: 'prep:setReady'; ready: boolean; round?: number; buildVersion?: number }
+  | { type: 'prep:selectModule'; moduleId: TacticalModuleId | null; round?: number }
   | { type: 'battle:draftStrategy'; strategy: BrainStrategy }
   | { type: 'round:skipSummary'; round?: number }
   | { type: 'room:fastForwardBots' }
@@ -73,6 +77,7 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'room:state'; payload: RoomStatePayload }
   | { type: 'battle:snapshot'; snapshot: BattleSnapshot }
+  | { type: 'battle:private'; state: BattlePrivateState }
   | { type: 'room:error'; message: string }
   | { type: 'pong'; ts?: number };
 

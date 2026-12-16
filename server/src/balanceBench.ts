@@ -191,6 +191,9 @@ function runBatch(
     classic: { games: 0, wins: {} },
     absorber_walls: { games: 0, wins: {} },
     overload_zones: { games: 0, wins: {} },
+    fragile_walls: { games: 0, wins: {} },
+    one_way_portals: { games: 0, wins: {} },
+    boost_pads: { games: 0, wins: {} },
   };
   for (const b of builds) {
     wins[b.id] = 0;
@@ -201,6 +204,9 @@ function runBatch(
     byRule.classic.wins[b.id] = 0;
     byRule.absorber_walls.wins[b.id] = 0;
     byRule.overload_zones.wins[b.id] = 0;
+    byRule.fragile_walls.wins[b.id] = 0;
+    byRule.one_way_portals.wins[b.id] = 0;
+    byRule.boost_pads.wins[b.id] = 0;
   }
 
   let totalDuration = 0;
@@ -299,12 +305,15 @@ function runBatch(
 }
 
 function printArenaMatrix(label: string, builds: BuildPreset[], summary: BatchSummary): void {
-  console.log(`\n--- ${label} · 场地规则交叉胜率矩阵 ---`);
+  console.log(`\n--- ${label} · 场地规则交叉胜率矩阵 (6类场地) ---`);
   console.log(
-    '流派'.padEnd(24) +
-      `经典(${summary.byRule.classic.games})`.padStart(12) +
-      `吸弹墙(${summary.byRule.absorber_walls.games})`.padStart(14) +
-      `过载区(${summary.byRule.overload_zones.games})`.padStart(14),
+    '流派'.padEnd(22) +
+      `经典(${summary.byRule.classic.games})`.padStart(10) +
+      `吸弹墙(${summary.byRule.absorber_walls.games})`.padStart(11) +
+      `过载区(${summary.byRule.overload_zones.games})`.padStart(11) +
+      `脆性墙(${summary.byRule.fragile_walls.games})`.padStart(11) +
+      `传送门(${summary.byRule.one_way_portals.games})`.padStart(11) +
+      `加速带(${summary.byRule.boost_pads.games})`.padStart(11),
   );
   for (const b of builds) {
     const fmt = (rule: ArenaRuleId) => {
@@ -313,10 +322,13 @@ function printArenaMatrix(label: string, builds: BuildPreset[], summary: BatchSu
       return `${(((summary.byRule[rule].wins[b.id] ?? 0) / g) * 100).toFixed(1)}%`;
     };
     console.log(
-      b.name.padEnd(24) +
-        fmt('classic').padStart(12) +
-        fmt('absorber_walls').padStart(14) +
-        fmt('overload_zones').padStart(14),
+      b.name.padEnd(22) +
+        fmt('classic').padStart(10) +
+        fmt('absorber_walls').padStart(11) +
+        fmt('overload_zones').padStart(11) +
+        fmt('fragile_walls').padStart(11) +
+        fmt('one_way_portals').padStart(11) +
+        fmt('boost_pads').padStart(11),
     );
   }
 }

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import {
+  type BattlePrivateState,
   type BattleSnapshot,
   GAME_CONSTANTS,
   MAZE_BY_ID,
@@ -10,8 +11,12 @@ import { getTankClient } from '../socket';
 import { sfx } from '../sfx';
 import {
   drawAbsorberWallsOverlay,
+  drawBoostPadsLayer,
+  drawFragileWallsOverlay,
   drawOverloadZonesLayer,
+  drawPortalsLayer,
 } from '../game/arena/drawArenaRules';
+import { drawTacticalPickupLayer } from '../game/arena/drawArenaPickups';
 
 export interface BattlePerfStats {
   fps: number;
@@ -175,6 +180,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
   const resyncCountRef = useRef<number>(0);
   const hpTrailRef = useRef<Map<string, number>>(new Map());
   const hitstopUntilRef = useRef<number>(0);
+  const battlePrivateRef = useRef<BattlePrivateState | null>(null);
 
   const clearTransientVfx = () => {
     particlesRef.current.length = 0;
@@ -191,6 +197,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
 
   const resetArenaState = (nextRound: number) => {
     activeRoundRef.current = nextRound;
+    battlePrivateRef.current = null;
     frameQueueRef.current = [];
     playheadMsRef.current = null;
     lastIngestedSeqRef.current = 0;
@@ -226,7 +233,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
   // Subscribe directly to WS battle snapshots (bypasses React root state completely)
   useEffect(() => {
     const client = getTankClient();
-    return client.subscribeBattleSnapshot((snapshot, receivedAt) => {
+    const unsubSnap = client.subscribeBattleSnapshot((snapshot, receivedAt) => {
       const tickRate = snapshot.tickRate > 0 ? snapshot.tickRate : 30;
       const incomingSeq =
         typeof snapshot.seq === 'number' && snapshot.seq > 0
@@ -271,6 +278,15 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         playheadMsRef.current = serverTimeMs - BUFFER_DELAY_MS;
       }
     });
+    const unsubPrivate = client.subscribeBattlePrivate((state) => {
+      if (state.round >= activeRoundRef.current) {
+        battlePrivateRef.current = state;
+      }
+    });
+    return () => {
+      unsubSnap();
+      unsubPrivate();
+    };
   }, []);
 
   const triggerShake = (mag: number, duration: number, forceOverride = false) => {
@@ -438,6 +454,112 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
             color: i % 2 === 0 ? '#EA580C' : '#FACC15',
             life: 0.35,
             maxLife: 0.35,
+          });
+        }
+        break;
+      }
+      case 'fragile_crack': {
+        sfx.playFragileCrack(isPriority);
+        for (let i = 0; i < 6; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = 25 + Math.random() * 50;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.2,
+            color: i % 2 === 0 ? '#D97706' : '#FDE047',
+            life: 0.22,
+            maxLife: 0.22,
+          });
+        }
+        break;
+      }
+      case 'portal_warp': {
+        sfx.playPortalWarp(isPriority);
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: 28,
+          color: '#0891B2',
+          life: 0.32,
+          maxLife: 0.32,
+        });
+        if (ev.x2 !== undefined && ev.y2 !== undefined) {
+          rings.push({
+            x: ev.x2,
+            y: ev.y2,
+            maxRadius: 30,
+            color: '#F59E0B',
+            life: 0.36,
+            maxLife: 0.36,
+          });
+          for (let i = 0; i < 10; i++) {
+            const a = Math.random() * Math.PI * 2;
+            const sp = 35 + Math.random() * 65;
+            particles.push({
+              x: ev.x2,
+              y: ev.y2,
+              vx: Math.cos(a) * sp,
+              vy: Math.sin(a) * sp,
+              size: 2.4,
+              color: i % 2 === 0 ? '#22D3EE' : '#FBBF24',
+              life: 0.28,
+              maxLife: 0.28,
+            });
+          }
+        }
+        break;
+      }
+      case 'pickup_collect': {
+        sfx.playVfx('capture_done', { priority: isPriority });
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.radius || 34,
+          color: ev.color || '#0284C7',
+          life: 0.38,
+          maxLife: 0.38,
+        });
+        for (let i = 0; i < 10; i++) {
+          const a = (i / 10) * Math.PI * 2;
+          const sp = 45 + Math.random() * 65;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.5,
+            color: ev.color || '#0284C7',
+            life: 0.32,
+            maxLife: 0.32,
+          });
+        }
+        break;
+      }
+      case 'pulse_clear': {
+        sfx.playVfx('emp_pulse', { priority: isPriority });
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.radius || 85,
+          color: '#7C3AED',
+          life: 0.34,
+          maxLife: 0.34,
+        });
+        for (let i = 0; i < 12; i++) {
+          const a = (i / 12) * Math.PI * 2;
+          const sp = 60 + Math.random() * 70;
+          particles.push({
+            x: ev.x,
+            y: ev.y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            size: 2.4,
+            color: i % 2 === 0 ? '#7C3AED' : '#DDD6FE',
+            life: 0.28,
+            maxLife: 0.28,
           });
         }
         break;
@@ -1019,9 +1141,13 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         }
       }
 
-      // 2. Prophet Hints (visible ONLY if server sent them for Tactics 9)
-      if (snap.prophetHints && snap.prophetHints.length > 0) {
-        for (const h of snap.prophetHints) {
+      // 2. Prophet Hints (visible ONLY if server sent them via battle:private for Tactics 9)
+      const activeProphetHints =
+        (battlePrivateRef.current?.round === snap.round
+          ? battlePrivateRef.current.prophetHints
+          : undefined) ?? snap.prophetHints;
+      if (activeProphetHints && activeProphetHints.length > 0) {
+        for (const h of activeProphetHints) {
           ctx.save();
           ctx.strokeStyle = h.kind === 'chest' ? '#9333EA' : h.kind === 'golden' ? '#D97706' : '#0EA5E9';
           ctx.setLineDash([4, 4]);
@@ -1068,8 +1194,23 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         ctx.restore();
       }
 
-      // 2b. Arena Rule: Overload Floor Zones (below checkpoints & tanks)
+      // 2b. Arena Rules Floor Layers (Boost Pads, One-Way Portals, Overload Zones)
+      drawBoostPadsLayer(ctx, maze, now);
+      drawPortalsLayer(ctx, maze, now);
       drawOverloadZonesLayer(ctx, maze, snap.overloadZones, now);
+
+      // 2c. One-Time Tactical Pickup (warning, private radar beacon, active crate)
+      const activeRadarHint =
+        battlePrivateRef.current?.round === snap.round
+          ? battlePrivateRef.current.pickupRadarHint
+          : undefined;
+      drawTacticalPickupLayer(
+        ctx,
+        snap.tacticalPickup,
+        snap.tacticalPickupWarning,
+        activeRadarHint,
+        now,
+      );
 
       // 3. Checkpoints (Upgraded Multi-Ring Golden Checkpoint + Normal Checkpoint)
       for (const cp of snap.checkpoints) {
@@ -1358,8 +1499,9 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         }
         ctx.stroke();
       }
-      // 5a. Arena Rule: High-contrast Absorber Wall segments overlay
+      // 5a. Arena Rule: High-contrast Absorber & Fragile Wall segments overlay
       drawAbsorberWallsOverlay(ctx, maze, destroyedWallSet);
+      drawFragileWallsOverlay(ctx, maze, destroyedWallSet, snap.fragileWallHits);
 
       // 5b. Track newly destroyed walls and draw crisp breach highlights (0.8s)
       if (snap.destroyedWallIds.length > seenDestroyedWallsRef.current.size) {
@@ -1628,11 +1770,17 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
             ? Math.max(hpRatioNow, prevTrail - dt * 1.4)
             : hpRatioNow;
         hpTrailRef.current.set(t.id, nextTrail);
+        // Teleport snap guard: never interpolate a tank across walls when warping through a portal
+        const jumped =
+          Boolean(t.teleported) ||
+          (pt !== undefined && Math.hypot(t.x - pt.x, t.y - pt.y) > 56);
+        const renderTank = jumped && interpAlpha < 0.5 && pt ? { ...syncedTank, x: pt.x, y: pt.y, angle: pt.angle } : syncedTank;
+        const renderPrev = jumped ? undefined : pt;
         drawTank(
           ctx,
-          syncedTank,
-          pt,
-          interpAlpha,
+          renderTank,
+          renderPrev,
+          jumped ? 1 : interpAlpha,
           isSelfTank,
           isTeammateTank,
           t.id === focusedTankIdRef.current,
@@ -1856,6 +2004,27 @@ function drawTank(
     ctx.beginPath();
     ctx.arc(x, y, 86, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 0b. Armed Pulse Core / Emergency Resupply tactical buff halo
+  if (t.pulseCoreArmed) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(124, 58, 237, 0.72)';
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(x, y, t.radius + 7, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  if (t.resupplyBuffActive) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(217, 119, 6, 0.65)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(x, y, t.radius + 4.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 1.5);
     ctx.stroke();
     ctx.restore();
   }

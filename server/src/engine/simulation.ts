@@ -33,6 +33,11 @@ import {
   type SelfDeathRecap,
   type SelfRoundAttribution,
   type SpawnPoint,
+  TACTICAL_PICKUP_CONSTANTS,
+  TACTICAL_PICKUP_META,
+  type TacticalModuleId,
+  type TacticalPickupKind,
+  type TacticalPickupWarningSnap,
   type TankSnap,
   type TurretSnap,
   type VfxEvent,
@@ -54,7 +59,12 @@ import {
   traceRicochetShot,
   type Vec2,
 } from './geometry.js';
-import { MazePathfinder } from './pathfinding.js';
+import { ArenaEventsController } from './arenaEvents.js';
+import { MazePathfinder, type PathSearchOptions } from './pathfinding.js';
+import {
+  type PickupParticipantRef,
+  TacticalPickupController,
+} from './tacticalPickups.js';
 
 export interface SimParticipant {
   id: string;
@@ -64,6 +74,8 @@ export interface SimParticipant {
   attributes: Attributes;
   strategy: BrainStrategy;
   aiDifficulty?: AiDifficulty;
+  economyRankRatio?: number;
+  tacticalModule?: TacticalModuleId | null;
 }
 
 interface TankEntity {
@@ -114,6 +126,14 @@ interface TankEntity {
 
   // 10-attr extended combat state
   overhealShield: number;
+  tempShield: number;
+  tempShieldTimer: number;
+  resupplyBuffTimer: number;
+  pulseCoreTimer: number;
+  economyRankRatio: number;
+  tacticalModule: TacticalModuleId | null;
+  tacticalModuleConsumed: boolean;
+  lastStandSurgeTimer: number;
   slowTimer: number;
   slowFactor: number; // e.g. 0.25 means -25% speed
   reloadSlowTimer: number;
@@ -154,6 +174,7 @@ interface TankEntity {
   deathCause?: KillCause;
   bastionTriggered: boolean;
   eliminatedAt: number | null; // elapsedSec when eliminated
+  teleportedThisTick: boolean;
   intentHint?: string;
   damageLog: Array<{
     time: number;
@@ -313,6 +334,8 @@ export interface BattleResult {
   >;
   perPlayerAttributions: Record<string, SelfRoundAttribution>;
   publicClues: ObservedPublicClue[];
+  tacticalPickupCollectorId?: string;
+  tacticalPickupKind?: TacticalPickupKind;
 }
 
 const WALL_HALF = GAME_CONSTANTS.WALL_THICKNESS / 2;
@@ -324,6 +347,10 @@ export class BattleSimulation {
   readonly arenaRuleId: ArenaRuleId;
   readonly schedule: BattleEventSchedule;
   private readonly pathfinder: MazePathfinder;
+  private readonly arenaEvents: ArenaEventsController;
+  private readonly tacticalPickups: TacticalPickupController;
+  private tacticalPickupCollectorId?: string;
+  private tacticalPickupKind?: TacticalPickupKind;
   private readonly destroyedWalls = new Set<string>();
   private readonly absorberWalls = new Set<string>();
   private readonly overloadZones: OverloadZoneEntity[] = [];
@@ -396,6 +423,17 @@ export class BattleSimulation {
 
     const arenaCfg = getArenaRuleConfig(maze.id);
     this.arenaRuleId = arenaCfg.ruleId;
+    this.arenaEvents = new ArenaEventsController(maze, arenaCfg);
+    this.pathfinder.setBoostPads(arenaCfg.boostPads);
+    this.pathfinder.setPortals(arenaCfg.portals);
+    this.tacticalPickups = new TacticalPickupController(
+      round,
+      this.isGuaranteedFinalDuel,
+      mode,
+      maze,
+      arenaCfg,
+      this.pathfinder,
+    );
     for (const wid of arenaCfg.absorberWallIds) {
       this.absorberWalls.add(wid);
     }
@@ -427,6 +465,11 @@ export class BattleSimulation {
       const sp = assignedSpawns[idx];
       const stats = computeTankStats(p.attributes);
       const aiDifficulty: AiDifficulty = p.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY;
+      const selectedMod: TacticalModuleId | null = p.tacticalModule ?? null;
+      const initTempShield =
+        selectedMod === 'underdog_aegis' ? 26 : selectedMod === 'opening_aegis' ? 18 : 0;
+      const initTempShieldSec =
+        selectedMod === 'underdog_aegis' ? 15.0 : selectedMod === 'opening_aegis' ? 12.0 : 0;
       const tank: TankEntity = {
         id: p.id,
         name: p.name,
@@ -470,6 +513,14 @@ export class BattleSimulation {
         cloaked: false,
         effectiveRadius: GAME_CONSTANTS.TANK_RADIUS,
         overhealShield: 0,
+        tempShield: initTempShield,
+        tempShieldTimer: initTempShieldSec,
+        resupplyBuffTimer: 0,
+        pulseCoreTimer: 0,
+        economyRankRatio: p.economyRankRatio ?? 0.5,
+        tacticalModule: selectedMod,
+        tacticalModuleConsumed: selectedMod === 'opening_aegis' || selectedMod === 'underdog_aegis',
+        lastStandSurgeTimer: 0,
         slowTimer: 0,
         slowFactor: 0,
         reloadSlowTimer: 0,
@@ -506,6 +557,7 @@ export class BattleSimulation {
         deathCause: undefined,
         bastionTriggered: false,
         eliminatedAt: null,
+        teleportedThisTick: false,
         intentHint: undefined,
         damageLog: [],
         deathRecap: undefined,
@@ -765,7 +817,11 @@ export class BattleSimulation {
     this.tickSeq++;
     this.elapsedSec += dt;
 
-    // 1. Dynamic Events scheduling & spawning
+    // 1. Dynamic Events scheduling & spawning + arena cooldown timers
+    this.arenaEvents.stepTimers(dt);
+    for (const t of this.tanks) {
+      t.teleportedThisTick = false;
+    }
     this.updateDynamicEvents(dt);
 
     // 2. Update tanks (AI brain, movement, timers, shooting)
@@ -788,9 +844,10 @@ export class BattleSimulation {
     // 3b. Update deployed engineering gadgets (proximity mines & mini turrets)
     this.updateMinesAndTurrets(dt);
 
-    // 4. Update Checkpoints & Respec Chests
+    // 4. Update Checkpoints, Respec Chests & One-Time Tactical Pickup
     this.updateCheckpoints(dt);
     this.updateChests();
+    this.updateTacticalPickups(dt);
 
     // 5. Update Poison Zone damage
     this.updatePoison(dt);
@@ -1030,6 +1087,83 @@ export class BattleSimulation {
     if (tank.reloadSlowTimer > 0) tank.reloadSlowTimer = Math.max(0, tank.reloadSlowTimer - dt);
     if (tank.silenceTimer > 0) tank.silenceTimer = Math.max(0, tank.silenceTimer - dt);
     if (tank.disruptCooldown > 0) tank.disruptCooldown = Math.max(0, tank.disruptCooldown - dt);
+    if (tank.tempShieldTimer > 0) {
+      tank.tempShieldTimer = Math.max(0, tank.tempShieldTimer - dt);
+      if (tank.tempShieldTimer === 0) tank.tempShield = 0;
+    }
+    if (tank.resupplyBuffTimer > 0) {
+      tank.resupplyBuffTimer = Math.max(0, tank.resupplyBuffTimer - dt);
+    }
+    if (tank.lastStandSurgeTimer > 0) {
+      tank.lastStandSurgeTimer = Math.max(0, tank.lastStandSurgeTimer - dt);
+    }
+
+    // Tactical Module: emergency_repair (once per round: <55% HP and out of damage for 2.5s -> +22 HP)
+    if (
+      tank.tacticalModule === 'emergency_repair' &&
+      !tank.tacticalModuleConsumed &&
+      tank.hp < tank.maxHp * 0.55 &&
+      this.elapsedSec - tank.lastDamageTime >= 2.5
+    ) {
+      tank.tacticalModuleConsumed = true;
+      const { hpGained } = this.healTank(tank, 22, false);
+      if (hpGained > 0.5) {
+        this.emitVfx('lifesteal', tank.x, tank.y, {
+          color: '#16A34A',
+          text: `应急维修 +${Math.round(hpGained)}`,
+          actorId: tank.id,
+          subKind: 'hp_heal',
+        });
+      }
+    }
+
+    // Tactical Module: last_stand_surge (underdog, once per round: <35% HP -> 2.5s +25% speed + 1 ammo)
+    if (
+      tank.tacticalModule === 'last_stand_surge' &&
+      !tank.tacticalModuleConsumed &&
+      tank.hp < tank.maxHp * 0.35
+    ) {
+      tank.tacticalModuleConsumed = true;
+      tank.lastStandSurgeTimer = 2.5;
+      if (tank.ammo < tank.maxAmmo) {
+        tank.ammo = Math.min(tank.maxAmmo, tank.ammo + 1);
+      }
+      this.emitVfx('dash', tank.x, tank.y, {
+        color: '#DC2626',
+        text: '最后一搏!',
+        actorId: tank.id,
+      });
+    }
+    if (tank.pulseCoreTimer > 0) {
+      tank.pulseCoreTimer = Math.max(0, tank.pulseCoreTimer - dt);
+      if (tank.pulseCoreTimer > 0) {
+        const threatFound = this.bullets.some(
+          (b) =>
+            !b.removed &&
+            b.ownerId !== tank.id &&
+            !(this.mode === 'team' && b.teamId !== null && b.teamId === tank.teamId) &&
+            dist(tank.x, tank.y, b.x, b.y) <= TACTICAL_PICKUP_CONSTANTS.PULSE_THREAT_RADIUS,
+        );
+        if (threatFound) {
+          tank.pulseCoreTimer = 0;
+          let cleared = 0;
+          for (const b of this.bullets) {
+            if (b.removed || b.ownerId === tank.id) continue;
+            if (this.mode === 'team' && b.teamId !== null && b.teamId === tank.teamId) continue;
+            if (dist(tank.x, tank.y, b.x, b.y) <= TACTICAL_PICKUP_CONSTANTS.PULSE_CLEAR_RADIUS) {
+              b.removed = true;
+              cleared++;
+            }
+          }
+          this.emitVfx('pulse_clear', tank.x, tank.y, {
+            radius: TACTICAL_PICKUP_CONSTANTS.PULSE_CLEAR_RADIUS,
+            color: '#7C3AED',
+            text: cleared > 0 ? `脉冲清弹×${cleared}` : '脉冲护体',
+            actorId: tank.id,
+          });
+        }
+      }
+    }
 
     // EMP 9: overload_pulse (every 8s emit EMP pulse if enemy or enemy bullet nearby)
     if (tank.stats.badges.has('overload_pulse')) {
@@ -1149,9 +1283,20 @@ export class BattleSimulation {
       }
     }
 
-    // Reload ammo (frenzy_reaper doubles reload speed; disrupt_shock slows reload by 25%)
+    // Reload ammo (frenzy_reaper doubles reload speed; emergency_resupply +35%; direct_calibrator first-shot +20%; disrupt_shock -25%)
     if (tank.ammo < tank.maxAmmo) {
       let reloadRate = tank.frenzyTimer > 0 ? 2.0 : 1.0;
+      if (tank.resupplyBuffTimer > 0) {
+        reloadRate /= TACTICAL_PICKUP_CONSTANTS.RESUPPLY_RELOAD_MULT;
+      }
+      if (
+        tank.tacticalModule === 'direct_calibrator' &&
+        !tank.tacticalModuleConsumed &&
+        this.arenaRuleId === 'absorber_walls' &&
+        tank.shotCounter === 1
+      ) {
+        reloadRate *= 1.2;
+      }
       if (tank.reloadSlowTimer > 0) reloadRate *= 0.75;
       tank.reloadTimer += dt * reloadRate;
       if (tank.reloadTimer >= tank.stats.reloadInterval) {
@@ -1678,6 +1823,64 @@ export class BattleSimulation {
         }
       }
 
+      // Active One-Time Tactical Pickup (high-value comeback objective!)
+      const activePickup = this.tacticalPickups.getActivePickup();
+      if (activePickup) {
+        const d = this.pathfinder.estimatePathDistance(
+          tank.x,
+          tank.y,
+          activePickup.x,
+          activePickup.y,
+          riskWeight,
+          this.getPortalPathOptions(tank),
+        );
+        if (Number.isFinite(d)) {
+          const hpRatioNow = tank.hp / Math.max(1, tank.maxHp);
+          let weight = 460;
+          if (goal === 'capture' || goal === 'balanced') weight += 75;
+          if (activePickup.kind === 'overload_shield' && hpRatioNow < 0.65) weight += 110;
+          if (activePickup.kind === 'emergency_resupply' && tank.ammo <= 1) weight += 120;
+          if (activePickup.kind === 'pulse_core' && hpRatioNow < 0.75) weight += 90;
+          if (tank.economyRankRatio <= 0.45) weight += 65; // underdogs prioritize comeback pickups
+          if (this.poisonActive) {
+            const pDist = dist(activePickup.x, activePickup.y, this.poisonCenterX, this.poisonCenterY);
+            if (pDist > this.poisonCurrentRadius - 12) weight -= 800;
+          }
+          options.push({
+            pos: { x: activePickup.x, y: activePickup.y },
+            score: weight - d * 0.42,
+            intent: `争夺${TACTICAL_PICKUP_META[activePickup.kind].name}`,
+          });
+        }
+      } else {
+        const pickupWarn =
+          tank.tacticalModule === 'pickup_radar'
+            ? this.tacticalPickups.getRadarWarning(this.elapsedSec)
+            : this.tacticalPickups.getPublicWarning(this.elapsedSec);
+        if (pickupWarn) {
+          const d = this.pathfinder.estimatePathDistance(
+            tank.x,
+            tank.y,
+            pickupWarn.x,
+            pickupWarn.y,
+            riskWeight,
+            this.getPortalPathOptions(tank),
+          );
+          if (Number.isFinite(d)) {
+            let weight = 340 + (tank.economyRankRatio <= 0.45 ? 70 : 0);
+            if (this.poisonActive) {
+              const pDist = dist(pickupWarn.x, pickupWarn.y, this.poisonCenterX, this.poisonCenterY);
+              if (pDist > this.poisonCurrentRadius - 14) weight -= 800;
+            }
+            options.push({
+              pos: { x: pickupWarn.x, y: pickupWarn.y },
+              score: weight - d * 0.4,
+              intent: '预抢战术补给',
+            });
+          }
+        }
+      }
+
       // Active Respec Chests
       for (const ch of this.chests) {
         const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, ch.x, ch.y, riskWeight);
@@ -1860,6 +2063,7 @@ export class BattleSimulation {
         }
       }
 
+      const pathOpts = this.getPortalPathOptions(tank);
       options.sort((a, b) => b.score - a.score);
       // Pick highest-scoring reachable option so unreachable targets cleanly fall back
       let chosenOpt = options[0];
@@ -1871,6 +2075,7 @@ export class BattleSimulation {
           opt.pos.x,
           opt.pos.y,
           riskWeight,
+          pathOpts,
         );
         if (search.reachable) {
           chosenOpt = opt;
@@ -2251,7 +2456,12 @@ export class BattleSimulation {
       const isCenter = i === Math.floor(offsets.length / 2);
       const shellWallBreaker = isWallBreaker && isCenter;
       const shellSniper = isSniperBeam && isCenter;
-      const shellSpeed = shellSniper ? tank.stats.bulletSpeed * 1.9 : tank.stats.bulletSpeed;
+      const directCalibMult =
+        tank.tacticalModule === 'direct_calibrator' && this.arenaRuleId === 'absorber_walls'
+          ? 1.12
+          : 1.0;
+      const shellSpeed =
+        (shellSniper ? tank.stats.bulletSpeed * 1.9 : tank.stats.bulletSpeed) * directCalibMult;
       const shellDmg = tank.stats.bulletDamage * dmgScale * (shellSniper ? 1.15 : 1.0);
 
       const sx = tank.x + cos * spawnDist;
@@ -2568,16 +2778,27 @@ export class BattleSimulation {
         const alignFactor = clamp(Math.cos(diff) * 0.4 + 0.65, 0.35, 1.0);
         const nx = moveX / mag;
         const ny = moveY / mag;
-        finalVx = nx * tank.stats.moveSpeed * speedMult * alignFactor;
-        finalVy = ny * tank.stats.moveSpeed * speedMult * alignFactor;
+        const baseMoveSpeed =
+          tank.stats.moveSpeed * speedMult * (tank.lastStandSurgeTimer > 0 ? 1.25 : 1.0);
+        const boostRes = this.arenaEvents.evaluateBoostMove(
+          tank.id,
+          tank.x,
+          tank.y,
+          nx,
+          ny,
+          baseMoveSpeed,
+          tank.tacticalModule === 'boost_stabilizer',
+        );
+        finalVx = nx * boostRes.effectiveSpeed * alignFactor;
+        finalVy = ny * boostRes.effectiveSpeed * alignFactor;
       }
     }
 
     tank.vx = finalVx;
     tank.vy = finalVy;
 
-    // Sub-step high-speed dash movement to prevent corner wall tunneling
-    const moveSubSteps = tank.dashTimer > 0 ? 2 : 1;
+    // Sub-step high-speed dash/boost movement to prevent corner wall tunneling
+    const moveSubSteps = tank.dashTimer > 0 || this.arenaEvents.isBoosted(tank.id) ? 2 : 1;
     const subDt = dt / moveSubSteps;
     const pos = { x: tank.x, y: tank.y };
     for (let s = 0; s < moveSubSteps; s++) {
@@ -2596,6 +2817,33 @@ export class BattleSimulation {
     tank.x = pos.x;
     tank.y = pos.y;
 
+    // One-Way Portal warp check (tank-only, personal cooldown, blocked-exit guard)
+    if (this.arenaEvents.hasPortals && tank.alive) {
+      const blockers: Array<{ id: string; x: number; y: number; alive?: boolean }> = [
+        ...this.tanks,
+        ...this.turrets.map((tr) => ({ id: `turret_${tr.id}`, x: tr.x, y: tr.y, alive: true })),
+      ];
+      const warp = this.arenaEvents.tryWarpTank(tank, blockers);
+      if (warp.warped && warp.fromX !== undefined && warp.toX !== undefined) {
+        tank.teleportedThisTick = true;
+        tank.path = [];
+        tank.macroTimer = 0;
+        tank.stuckTimer = 0;
+        tank.lastProgressPos = { x: tank.x, y: tank.y };
+        if (tank.tacticalModule === 'portal_phase_guard' && !tank.tacticalModuleConsumed) {
+          tank.tacticalModuleConsumed = true;
+          tank.tempShield = Math.max(tank.tempShield, 18);
+          tank.tempShieldTimer = Math.max(tank.tempShieldTimer, 3.5);
+        }
+        this.emitVfx('portal_warp', warp.fromX, warp.fromY!, {
+          x2: warp.toX,
+          y2: warp.toY!,
+          color: '#06B6D4',
+          actorId: tank.id,
+        });
+      }
+    }
+
     // Anti-stuck check if intending to move
     if (!shouldHoldCp && tank.path.length > 0) {
       tank.stuckTimer += dt;
@@ -2613,6 +2861,30 @@ export class BattleSimulation {
       tank.stuckTimer = 0;
       tank.lastProgressPos = { x: tank.x, y: tank.y };
     }
+  }
+
+  private getPortalPathOptions(tank: TankEntity): PathSearchOptions | undefined {
+    if (!this.arenaEvents.canUsePortal(tank.id)) return undefined;
+    const portals = this.arenaEvents.getPortals();
+    let exitPenaltyCells = 0;
+    if (portals.length > 0) {
+      const exit = portals[0].exit;
+      // Avoid warping outside safe poison zone
+      if (this.poisonActive) {
+        const dPoison = dist(exit.x, exit.y, this.poisonCenterX, this.poisonCenterY);
+        if (dPoison > this.poisonCurrentRadius - 18) {
+          return undefined;
+        }
+      }
+      // Penalize exit if enemies are camping right on top of it
+      for (const other of this.tanks) {
+        if (!other.alive || other.id === tank.id || this.areAllies(tank, other)) continue;
+        const dExit = dist(other.x, other.y, exit.x, exit.y);
+        if (dExit < 40) return undefined; // occupied exit -> don't route into blocked portal
+        if (dExit < 130) exitPenaltyCells += 2.2;
+      }
+    }
+    return { allowPortal: true, portalExitPenaltyCells: exitPenaltyCells };
   }
 
   private resolveTankPairCollisions(): void {
@@ -2874,6 +3146,7 @@ export class BattleSimulation {
           // Firepower 9: wall_breaker destroys destructible internal maze walls!
           if (b.isWallBreaker && wallHit.wall.destructible) {
             this.destroyedWalls.add(wallHit.wall.id);
+            this.arenaEvents.clearFragileWall(wallHit.wall.id);
             this.pathfinder.openWall(wallHit.wall.id);
             const shooter = this.tankById.get(b.ownerId);
             if (shooter) shooter.wallsBroken++;
@@ -2916,6 +3189,57 @@ export class BattleSimulation {
             alive = false;
             b.removed = true;
             break;
+          }
+
+          // Arena Rule: Fragile Wall crumbles after 3 normal shell hits (fragile_breach counts first hit as 2!)
+          if (this.arenaEvents.hasFragileWalls && wallHit.wall.destructible) {
+            const wallShooter = this.tankById.get(b.ownerId);
+            let hitWeight = 1;
+            if (
+              wallShooter &&
+              wallShooter.tacticalModule === 'fragile_breach' &&
+              !wallShooter.tacticalModuleConsumed &&
+              this.arenaEvents.isFragileWall(wallHit.wall.id)
+            ) {
+              wallShooter.tacticalModuleConsumed = true;
+              hitWeight = 2;
+            }
+            const fragileRes = this.arenaEvents.recordFragileWallHit(wallHit.wall.id, hitWeight);
+            if (fragileRes.isFragile) {
+              const midX = (wallHit.wall.x1 + wallHit.wall.x2) / 2;
+              const midY = (wallHit.wall.y1 + wallHit.wall.y2) / 2;
+              if (fragileRes.broken) {
+                this.destroyedWalls.add(wallHit.wall.id);
+                this.pathfinder.openWall(wallHit.wall.id);
+                const shooter = this.tankById.get(b.ownerId);
+                if (shooter) shooter.wallsBroken++;
+                this.pendingBulletEvents.push({
+                  bulletId: b.id,
+                  subT: Math.round(wallSubT * 1000) / 1000,
+                  x: Math.round(b.x * 10) / 10,
+                  y: Math.round(b.y * 10) / 10,
+                  kind: 'wall_break',
+                  ownerId: b.ownerId,
+                  bounces: b.bounces,
+                });
+                this.emitVfx('wall_break', midX, midY, {
+                  color: '#D97706',
+                  actorId: b.ownerId,
+                  text: '脆墙坍塌',
+                });
+                if (b.isExplosive) {
+                  this.triggerExplosion(b, b.x, b.y);
+                }
+                alive = false;
+                b.removed = true;
+                break;
+              } else {
+                this.emitVfx('fragile_crack', midX, midY, {
+                  color: '#D97706',
+                  actorId: b.ownerId,
+                });
+              }
+            }
           }
 
           b.bounces++;
@@ -3102,6 +3426,23 @@ export class BattleSimulation {
           shooter.ammo++;
           if (shooter.ammo >= shooter.maxAmmo) shooter.reloadTimer = 0;
         }
+      }
+      // Tactical Module: underdog_counter (once per round: direct hit on >70% HP enemy deals +14 dmg)
+      if (
+        !b.isTurretShot &&
+        b.bounces === 0 &&
+        shooter.tacticalModule === 'underdog_counter' &&
+        !shooter.tacticalModuleConsumed &&
+        target.hp > target.maxHp * 0.7
+      ) {
+        shooter.tacticalModuleConsumed = true;
+        dmg += 14;
+        this.emitVfx('crit_hit', target.x, target.y, {
+          color: '#E11D48',
+          text: '绝境反击 +14',
+          actorId: shooter.id,
+          targetId: target.id,
+        });
       }
     }
 
@@ -3328,13 +3669,24 @@ export class BattleSimulation {
       }
     }
 
-    // Absorb non-poison damage with Overheal Siphon shield (unless piercing sniper ignores it)
+    // Absorb non-poison damage with Temporary Tactical Shield first, then Overheal Siphon shield
     let absorbed = 0;
+    if (!isPoison && target.tempShield > 0 && dmg > 0) {
+      const tempAbs = Math.min(target.tempShield, dmg);
+      target.tempShield -= tempAbs;
+      if (target.tempShield <= 0.01) {
+        target.tempShield = 0;
+        target.tempShieldTimer = 0;
+      }
+      absorbed += tempAbs;
+      dmg -= tempAbs;
+    }
     if (!isPoison && !source.ignoreOverhealShield && target.overhealShield > 0 && dmg > 0) {
-      absorbed = Math.min(target.overhealShield, dmg);
-      target.overhealShield -= absorbed;
-      target.badgeMetrics.overhealAbsorbed += absorbed;
-      dmg -= absorbed;
+      const ovAbs = Math.min(target.overhealShield, dmg);
+      target.overhealShield -= ovAbs;
+      target.badgeMetrics.overhealAbsorbed += ovAbs;
+      absorbed += ovAbs;
+      dmg -= ovAbs;
     }
 
     const effectiveDmg = Math.min(target.hp, dmg);
@@ -3458,6 +3810,10 @@ export class BattleSimulation {
       // Tank eliminated!
       target.hp = 0;
       target.overhealShield = 0;
+      target.tempShield = 0;
+      target.tempShieldTimer = 0;
+      target.resupplyBuffTimer = 0;
+      target.pulseCoreTimer = 0;
       target.alive = false;
       target.eliminatedAt = this.elapsedSec;
       // Owner death immediately self-destructs its deployed mines & mini turret
@@ -3733,6 +4089,23 @@ export class BattleSimulation {
             }
           }
 
+          // Tactical Module: capture_siphon (first checkpoint capture heals +20 HP)
+          if (
+            fastestTank.tacticalModule === 'capture_siphon' &&
+            !fastestTank.tacticalModuleConsumed
+          ) {
+            fastestTank.tacticalModuleConsumed = true;
+            const { hpGained } = this.healTank(fastestTank, 20, false);
+            if (hpGained > 0.5) {
+              this.emitVfx('lifesteal', fastestTank.x, fastestTank.y, {
+                color: '#0D9488',
+                text: `意外收获 +${Math.round(hpGained)}`,
+                actorId: fastestTank.id,
+                subKind: 'hp_heal',
+              });
+            }
+          }
+
           // Guaranteed final duel: golden objective grants immediate combat buff (ammo refill + 35 temporary shield)
           const isFinalDuelGolden = this.isGuaranteedFinalDuel && cp.kind === 'golden';
           if (isFinalDuelGolden) {
@@ -3781,6 +4154,99 @@ export class BattleSimulation {
         }
       }
     }
+  }
+
+  private updateTacticalPickups(dt: number): void {
+    const refs: PickupParticipantRef[] = this.tanks.map((t) => ({
+      id: t.id,
+      teamId: t.teamId,
+      color: t.color,
+      x: t.x,
+      y: t.y,
+      alive: t.alive,
+      speed: t.stats.moveSpeed,
+      captureSpeedMult: t.stats.captureSpeedMult,
+      economyRankRatio: t.economyRankRatio,
+      hasPickupRadarModule: t.tacticalModule === 'pickup_radar',
+    }));
+    const occupied: Vec2[] = [
+      ...this.checkpoints.map((c) => ({ x: c.x, y: c.y })),
+      ...this.chests.map((c) => ({ x: c.x, y: c.y })),
+      ...this.scheduledSpawns.map((s) => ({ x: s.x, y: s.y })),
+    ];
+    // Predict poison safe radius 8s ahead
+    const futureShrink = this.poisonActive ? 8 * 14 : 0;
+    const outcome = this.tacticalPickups.step(dt, this.elapsedSec, refs, occupied, {
+      active: this.poisonActive,
+      centerX: this.poisonCenterX,
+      centerY: this.poisonCenterY,
+      futureSafeRadius: Math.max(70, this.poisonCurrentRadius - futureShrink - 24),
+    });
+
+    if (outcome.justWarned) {
+      const meta = TACTICAL_PICKUP_META[outcome.justWarned.kind];
+      this.addFeed(`战术补给「${meta.name}」将在 2.5s 后空投！`, meta.color, {
+        kind: 'pickup',
+      });
+    }
+
+    if (outcome.collected) {
+      const collector = this.tankById.get(outcome.collected.collectorId);
+      const meta = TACTICAL_PICKUP_META[outcome.collected.kind];
+      this.lastCombatOrCapSec = this.elapsedSec;
+      this.tacticalPickupCollectorId = outcome.collected.collectorId;
+      this.tacticalPickupKind = outcome.collected.kind;
+
+      if (collector && collector.alive) {
+        if (outcome.collected.kind === 'overload_shield') {
+          collector.tempShield = Math.max(
+            collector.tempShield,
+            TACTICAL_PICKUP_CONSTANTS.OVERLOAD_SHIELD_AMOUNT,
+          );
+          collector.tempShieldTimer = TACTICAL_PICKUP_CONSTANTS.OVERLOAD_SHIELD_SEC;
+        } else if (outcome.collected.kind === 'emergency_resupply') {
+          collector.ammo = collector.maxAmmo;
+          collector.reloadTimer = 0;
+          collector.resupplyBuffTimer = TACTICAL_PICKUP_CONSTANTS.RESUPPLY_BUFF_SEC;
+        } else if (outcome.collected.kind === 'pulse_core') {
+          collector.pulseCoreTimer = TACTICAL_PICKUP_CONSTANTS.PULSE_CORE_SEC;
+        }
+        if (collector.tacticalModule === 'pickup_radar') {
+          collector.tacticalModuleConsumed = true;
+        } else if (
+          collector.tacticalModule === 'capture_siphon' &&
+          !collector.tacticalModuleConsumed
+        ) {
+          collector.tacticalModuleConsumed = true;
+          this.healTank(collector, 20, false);
+        }
+
+        this.emitVfx('pickup_collect', outcome.collected.x, outcome.collected.y, {
+          color: meta.color,
+          radius: 34,
+          text: `${meta.name} (${meta.shortTag})`,
+          actorId: collector.id,
+        });
+        this.addFeed(`${collector.name} 夺取了战术补给「${meta.name}」！`, meta.color, {
+          kind: 'pickup',
+          actorId: collector.id,
+        });
+      }
+    }
+  }
+
+  getPickupRadarHintFor(playerId: string): TacticalPickupWarningSnap | undefined {
+    const t = this.tankById.get(playerId);
+    if (!t || !t.alive || t.tacticalModule !== 'pickup_radar') return undefined;
+    return this.tacticalPickups.getRadarWarning(this.elapsedSec);
+  }
+
+  getActiveModuleStatusFor(
+    playerId: string,
+  ): { moduleId: TacticalModuleId | null; consumed: boolean } | undefined {
+    const t = this.tankById.get(playerId);
+    if (!t || !t.tacticalModule) return undefined;
+    return { moduleId: t.tacticalModule, consumed: t.tacticalModuleConsumed };
   }
 
   private updateChests(): void {
@@ -3852,7 +4318,17 @@ export class BattleSimulation {
           for (const tank of this.tanks) {
             if (!tank.alive) continue;
             if (dist(tank.x, tank.y, zone.x, zone.y) <= zone.radius + tank.effectiveRadius * 0.45) {
-              this.applyDamage(tank, OVERLOAD_ZONE_CONSTANTS.DAMAGE, null, { kind: 'hazard' });
+              let hazardDmg: number = OVERLOAD_ZONE_CONSTANTS.DAMAGE;
+              if (tank.tacticalModule === 'overload_insulation' && !tank.tacticalModuleConsumed) {
+                tank.tacticalModuleConsumed = true;
+                hazardDmg = Math.round(OVERLOAD_ZONE_CONSTANTS.DAMAGE * 0.45);
+                this.emitVfx('shield_block', tank.x, tank.y, {
+                  color: '#EA580C',
+                  text: '过载绝缘!',
+                  actorId: tank.id,
+                });
+              }
+              this.applyDamage(tank, hazardDmg, null, { kind: 'hazard' });
             }
           }
           zone.phase = 'cooldown';
@@ -3961,6 +4437,8 @@ export class BattleSimulation {
         perPlayerStats,
         perPlayerAttributions,
         publicClues,
+        tacticalPickupCollectorId: this.tacticalPickupCollectorId,
+        tacticalPickupKind: this.tacticalPickupKind,
       };
     }
   }
@@ -3988,7 +4466,10 @@ export class BattleSimulation {
         t.stats.badges.has('regen_shield') &&
         this.elapsedSec - t.lastDamageTime >= 4.0 &&
         t.hp < t.maxHp,
-      overhealShield: t.overhealShield > 0.5 ? Math.round(t.overhealShield) : undefined,
+      overhealShield:
+        t.overhealShield + t.tempShield > 0.5
+          ? Math.round(t.overhealShield + t.tempShield)
+          : undefined,
       slowed: t.slowTimer > 0,
       silenced: t.silenceTimer > 0,
       empFieldActive: t.alive && t.stats.badges.has('emp_field'),
@@ -3998,6 +4479,10 @@ export class BattleSimulation {
       capturesThisRound: t.capturesThisRound,
       lastHitAge: Math.round(Math.max(0, this.elapsedSec - t.lastHitTime) * 100) / 100,
       lastFireAge: Math.round(Math.max(0, this.elapsedSec - t.lastFireTime) * 100) / 100,
+      ...(t.teleportedThisTick ? { teleported: true } : {}),
+      ...(this.arenaEvents.isBoosted(t.id) ? { boosted: true } : {}),
+      ...(t.pulseCoreTimer > 0 ? { pulseCoreArmed: true } : {}),
+      ...(t.resupplyBuffTimer > 0 ? { resupplyBuffActive: true } : {}),
     }));
 
     const bullets: BulletSnap[] = this.bullets.map((b) => ({
@@ -4106,6 +4591,11 @@ export class BattleSimulation {
           }))
         : undefined;
 
+    const fragileWallHits = this.arenaEvents.getFragileWallHitsSnap();
+
+    const tacticalPickup = this.tacticalPickups.getSnapshot();
+    const tacticalPickupWarning = this.tacticalPickups.getPublicWarning(this.elapsedSec);
+
     return {
       seq: this.tickSeq,
       tickRate,
@@ -4116,6 +4606,7 @@ export class BattleSimulation {
       mazeTerrainLabel: this.maze.terrainLabel,
       arenaRuleId: this.arenaRuleId,
       overloadZones: overloadZonesSnap,
+      ...(fragileWallHits ? { fragileWallHits } : {}),
       scheduleTier: this.schedule.tier,
       width: this.maze.width,
       height: this.maze.height,
@@ -4127,6 +4618,8 @@ export class BattleSimulation {
       mines,
       turrets,
       goldenWarning,
+      ...(tacticalPickup ? { tacticalPickup } : {}),
+      ...(tacticalPickupWarning ? { tacticalPickupWarning } : {}),
       wrecks: this.wrecks,
       poison: {
         active: this.poisonActive,

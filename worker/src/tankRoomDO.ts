@@ -40,6 +40,9 @@ export class TankRoomDO extends DurableObject<Env> {
       sendBattleSnapshot: (socketId, snapshot) => {
         this.sendToSocket(socketId, { type: 'battle:snapshot', snapshot });
       },
+      sendBattlePrivate: (socketId, state) => {
+        this.sendToSocket(socketId, { type: 'battle:private', state });
+      },
       sendRaw: (socketId, rawJson) => {
         this.sendRawToSocket(socketId, rawJson);
       },

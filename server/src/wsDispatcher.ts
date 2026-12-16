@@ -89,7 +89,15 @@ export function handleRawWsMessage(
       const botCount =
         typeof msg.botCount === 'number' && Number.isInteger(msg.botCount) ? msg.botCount : 3;
       const mode = msg.mode === 'team' ? 'team' : 'ffa';
-      const created = roomManager.createQuickSoloRoom(socketId, name, botCount, mode, routeRoomCode);
+      const pace = msg.pace === 'turbo' ? 'turbo' : 'classic';
+      const created = roomManager.createQuickSoloRoom(
+        socketId,
+        name,
+        botCount,
+        mode,
+        routeRoomCode,
+        pace,
+      );
       if (!created) {
         transport.close(socketId, WS_CLOSE_CODES.NORMAL, 'Create failed');
       }
@@ -193,6 +201,16 @@ export function handleRawWsMessage(
           ? msg.buildVersion
           : undefined;
       roomManager.setReady(socketId, msg.ready, round, buildVersion);
+      return;
+    }
+    case 'prep:selectModule': {
+      const round = typeof msg.round === 'number' && Number.isInteger(msg.round) ? msg.round : undefined;
+      const moduleId = msg.moduleId === null ? null : typeof msg.moduleId === 'string' ? msg.moduleId : undefined;
+      if (moduleId === undefined) {
+        transport.send(socketId, { type: 'room:error', message: '战术模块参数无效' });
+        return;
+      }
+      roomManager.selectTacticalModule(socketId, moduleId, round);
       return;
     }
     case 'battle:draftStrategy': {

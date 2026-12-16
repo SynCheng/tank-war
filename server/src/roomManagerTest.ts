@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  type BattlePrivateState,
   computeBuildPointCost,
   computeInterestPoints,
   computeRoundHpLoss,
@@ -10,6 +11,8 @@ import {
   DEFAULT_STRATEGY,
   GAME_CONSTANTS,
   generate2KArchetype,
+  isUnderdogForModules,
+  PACE_PRESETS,
   type RoomStatePayload,
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
@@ -691,6 +694,110 @@ export function runRoomManagerTests(): void {
 
       rm.detachSocket('rm_host', true);
       rm.detachSocket('rm_guest_2', true);
+    }
+
+    // ------------------------------------------------------------------
+    // 9. v1.3.0 Turbo Mode, battle:private 1x Shared Broadcast & Round Tactical Modules
+    // ------------------------------------------------------------------
+    {
+      const latestState = new Map<string, RoomStatePayload>();
+      const rawSends: Array<{ socketId: string; raw: string }> = [];
+      const privateSends: Array<{ socketId: string; state: BattlePrivateState }> = [];
+      const errors = new Map<string, string[]>();
+
+      const rm = new RoomManager({
+        sendRoomState(socketId, payload) {
+          latestState.set(socketId, payload);
+        },
+        sendBattleSnapshot() {
+          throw new Error('Should use sendRaw for shared 30Hz public snapshot when sendRaw is provided');
+        },
+        sendBattlePrivate(socketId, state) {
+          privateSends.push({ socketId, state });
+        },
+        sendRaw(socketId, rawJson) {
+          rawSends.push({ socketId, raw: rawJson });
+        },
+        sendError(socketId, msg) {
+          const list = errors.get(socketId) ?? [];
+          list.push(msg);
+          errors.set(socketId, list);
+        },
+      });
+
+      // 9a. Quick Solo Turbo Mode starts with 60 HP, 15 opening points, NO modules on R1
+      const solo = rm.createQuickSoloRoom('t_host', 'TurboHost', 3, 'ffa', undefined, 'turbo');
+      assert(solo);
+      rm.startMatch('t_host');
+      const r1State = latestState.get('t_host')!;
+      assert.equal(r1State.config.pace, 'turbo');
+      assert.equal(r1State.players[0].commanderHp, PACE_PRESETS.turbo.commanderStartHp);
+      assert.equal(r1State.selfPrivate?.availablePoints, PACE_PRESETS.turbo.openingPoints);
+      assert.equal(r1State.selfPrivate?.offeredModules, undefined, 'R1 must not offer tactical modules');
+
+      // 9b. Multiplayer shared 1x JSON broadcast + differential battle:private
+      const multi = rm.createRoom('m_h1', 'Human1');
+      assert(multi);
+      const m2 = rm.joinRoom(multi.roomCode, 'm_h2', 'Human2');
+      assert(m2);
+      rm.updateConfig('m_h1', { pace: 'turbo' });
+      rm.startMatch('m_h1');
+      rm.setReady('m_h1', true, 1, latestState.get('m_h1')!.selfPrivate!.buildVersion);
+      rm.setReady('m_h2', true, 1, latestState.get('m_h2')!.selfPrivate!.buildVersion);
+      clock.advance(550);
+      assert.equal(latestState.get('m_h1')?.phase, 'battle');
+
+      rawSends.length = 0;
+      privateSends.length = 0;
+      clock.advance(340);
+      assert(rawSends.length >= 16, `Expected >=16 raw snapshot sends across 2 humans, got ${rawSends.length}`);
+      assert.equal(rawSends[0].raw, rawSends[1].raw, 'All human recipients must receive identical serialized public snapshot');
+      assert(!rawSends[0].raw.includes('selfIntentHint'), '30Hz public snapshot must not contain private selfIntentHint');
+      assert(!rawSends[0].raw.includes('selfDeathRecap'), '30Hz public snapshot must not contain private selfDeathRecap');
+      assert(privateSends.length < rawSends.length, 'battle:private must be differential and sparser than 30Hz snapshots');
+
+      // 9c. Underdog check resists fake-underdog banking (uses cumulative totalPointsEarned, NOT unspent)
+      const standings = [
+        { id: 'leader', commanderHp: 60, totalPointsEarned: 24 },
+        { id: 'mid', commanderHp: 56, totalPointsEarned: 22 },
+        { id: 'trail', commanderHp: 38, totalPointsEarned: 16 },
+      ];
+      assert.equal(isUnderdogForModules('leader', standings), false);
+      assert.equal(isUnderdogForModules('trail', standings), true);
+
+      // 9d. R2+ Tactical Module offer, selection validation, reconnect persistence
+      const internal = rm as unknown as {
+        rooms: Map<string, { round: number; phase: string; players: Array<{ id: string; commanderHp: number; totalPointsEarned: number }> }>;
+        enterPrepPhase: (r: unknown) => void;
+      };
+      const mRoom = internal.rooms.get(multi.roomCode)!;
+      mRoom.players[0].commanderHp = 60;
+      mRoom.players[0].totalPointsEarned = 26;
+      mRoom.players[1].commanderHp = 35;
+      mRoom.players[1].totalPointsEarned = 18;
+      internal.enterPrepPhase(mRoom);
+      const h1R2 = latestState.get('m_h1')!.selfPrivate!;
+      const h2R2 = latestState.get('m_h2')!.selfPrivate!;
+      assert.equal(h1R2.offeredModules?.length, 2, 'Leader gets 2 module choices in R2');
+      assert.equal(h1R2.isUnderdogOffer, false);
+      assert.equal(h2R2.offeredModules?.length, 3, 'Trailing player gets 3 module choices in R2');
+      assert.equal(h2R2.isUnderdogOffer, true);
+
+      const pickMod = h2R2.offeredModules![2];
+      rm.selectTacticalModule('m_h2', pickMod, 2);
+      assert.equal(latestState.get('m_h2')!.selfPrivate?.selectedModule, pickMod);
+      rm.selectTacticalModule('m_h1', 'non_existent_mod', 2);
+      assert((errors.get('m_h1')?.length ?? 0) >= 1, 'Invalid module selection must emit error');
+
+      const h2Token = h2R2.reconnectToken;
+      rm.detachSocket('m_h2', false);
+      rm.joinRoom(multi.roomCode, 'm_h2_re', 'Human2', m2.playerId, h2Token);
+      assert.deepEqual(latestState.get('m_h2_re')!.selfPrivate?.offeredModules, h2R2.offeredModules);
+      assert.equal(latestState.get('m_h2_re')!.selfPrivate?.selectedModule, pickMod);
+
+      rm.detachSocket('t_host', true);
+      rm.detachSocket('m_h1', true);
+      rm.detachSocket('m_h2_re', true);
     }
 
     console.log('All RoomManager P0, security & v2 economy regression tests passed!');

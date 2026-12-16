@@ -77,6 +77,9 @@ const roomManager = new RoomManager({
   sendBattleSnapshot(socketId, snapshot) {
     sendToSocket(socketId, { type: 'battle:snapshot', snapshot });
   },
+  sendBattlePrivate(socketId, state) {
+    sendToSocket(socketId, { type: 'battle:private', state });
+  },
   sendRaw(socketId, rawJson) {
     sendRawToSocket(socketId, rawJson);
   },

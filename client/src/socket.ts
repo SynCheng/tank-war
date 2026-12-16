@@ -1,8 +1,10 @@
 import {
+  type BattlePrivateState,
   type BattleSnapshot,
   type ClientMessage,
   type CreateRoomApiResponse,
   type GameMode,
+  type GamePace,
   isValidRoomCode,
   normalizeRoomCode,
   type RoomStatePayload,
@@ -17,6 +19,7 @@ export type ConnectionStatus =
   | 'reconnecting'
   | 'disconnected';
 export type BattleSnapshotListener = (snapshot: BattleSnapshot, receivedAt: number) => void;
+export type BattlePrivateListener = (state: BattlePrivateState) => void;
 
 export interface TankClientListeners {
   onRoomState?: (payload: RoomStatePayload) => void;
@@ -48,6 +51,8 @@ export class TankClient {
   private ws: WebSocket | null = null;
   private listeners: TankClientListeners = {};
   private battleListeners = new Set<BattleSnapshotListener>();
+  private battlePrivateListeners = new Set<BattlePrivateListener>();
+  private latestBattlePrivate: BattlePrivateState | null = null;
   private pendingSnapshots: Array<{ snapshot: BattleSnapshot; receivedAt: number }> = [];
   private status: ConnectionStatus = 'idle';
   private actionToken = 0;
@@ -94,6 +99,16 @@ export class TankClient {
     }
     return () => {
       this.battleListeners.delete(listener);
+    };
+  }
+
+  subscribeBattlePrivate(listener: BattlePrivateListener): () => void {
+    this.battlePrivateListeners.add(listener);
+    if (this.latestBattlePrivate) {
+      listener(this.latestBattlePrivate);
+    }
+    return () => {
+      this.battlePrivateListeners.delete(listener);
     };
   }
 
@@ -174,7 +189,12 @@ export class TankClient {
     this.openSocket(roomCode, { type: 'room:create', name });
   }
 
-  async quickSolo(name: string, botCount: number, mode: GameMode): Promise<void> {
+  async quickSolo(
+    name: string,
+    botCount: number,
+    mode: GameMode,
+    pace: GamePace = 'classic',
+  ): Promise<void> {
     const action = ++this.actionToken;
     this.manualClose = false;
     this.reconnectAttempt = 0;
@@ -186,7 +206,7 @@ export class TankClient {
       return;
     }
     this.session = { roomCode, name };
-    this.openSocket(roomCode, { type: 'room:quickSolo', name, botCount, mode });
+    this.openSocket(roomCode, { type: 'room:quickSolo', name, botCount, mode, pace });
   }
 
   joinRoom(
@@ -342,6 +362,7 @@ export class TankClient {
         }
         if (msg.payload.phase !== 'battle') {
           this.pendingSnapshots = [];
+          this.latestBattlePrivate = null;
         }
         this.listeners.onRoomState?.(msg.payload);
       } else if (msg.type === 'battle:snapshot') {
@@ -357,6 +378,11 @@ export class TankClient {
           }
         }
         this.listeners.onBattleSnapshot?.(msg.snapshot);
+      } else if (msg.type === 'battle:private') {
+        this.latestBattlePrivate = msg.state;
+        for (const listener of this.battlePrivateListeners) {
+          listener(msg.state);
+        }
       } else if (msg.type === 'room:error') {
         receivedRoomError = true;
         this.listeners.onError?.(msg.message);

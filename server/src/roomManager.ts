@@ -4,10 +4,12 @@ import {
   AI_PERSONAS,
   type AiDifficulty,
   type AiPersonaId,
+  ALL_TACTICAL_MODULE_IDS,
   type ArenaPreview,
   type ArenaRuleId,
   ATTR_KEYS,
   type Attributes,
+  type BattlePrivateState,
   type BattleSnapshot,
   type BrainStrategy,
   buildArenaPreview,
@@ -20,12 +22,16 @@ import {
   DEFAULT_ATTRIBUTES,
   DEFAULT_STRATEGY,
   GAME_CONSTANTS,
+  type GamePace,
   generate2KArchetype,
+  generateModuleOffers,
   getArenaRuleConfig,
   getAttrCostDelta,
   getAttrLevelStepCost,
+  getPacePreset,
   getUnlockedBadges,
   IDLE_ROOM_TIMEOUT_MS,
+  isUnderdogForModules,
   isValidRoomCode,
   MAZE_BY_ID,
   MAZES,
@@ -46,6 +52,7 @@ import {
   type RoundSummary,
   type SelfRoundAttribution,
   TANK_COLORS,
+  type TacticalModuleId,
   TEAM_META,
   type TeamPublicState,
   VALID_STRATEGY_VALUES,
@@ -91,6 +98,9 @@ interface InternalPlayer {
   finalRank?: number;
   draftStrategy?: BrainStrategy;
   lastRoundAttribution?: SelfRoundAttribution;
+  offeredModules?: TacticalModuleId[];
+  selectedModule?: TacticalModuleId | null;
+  isUnderdogOffer?: boolean;
 }
 
 interface InternalTeam {
@@ -128,11 +138,13 @@ interface Room {
   emptyDestroyTimer: ReturnType<typeof setTimeout> | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   disconnectTimers: Map<string, ReturnType<typeof setTimeout>>;
+  lastPrivateDigest: Map<string, string>;
 }
 
 export interface RoomBroadcaster {
   sendRoomState(socketId: string, payload: RoomStatePayload): void;
   sendBattleSnapshot(socketId: string, snapshot: BattleSnapshot): void;
+  sendBattlePrivate?(socketId: string, state: BattlePrivateState): void;
   sendRaw?(socketId: string, rawJson: string): void;
   sendError(socketId: string, message: string): void;
   closeSocket?(socketId: string, code?: number, reason?: string): void;
@@ -188,6 +200,7 @@ export class RoomManager {
       isHost: boolean;
     },
   ): InternalPlayer {
+    const pace = getPacePreset(room.config.pace);
     const teamId =
       room.config.mode === 'team' ? room.players.length % room.config.teamCount : null;
     const personaStrategy = opts.botPersona
@@ -206,7 +219,7 @@ export class RoomManager {
       leftMatchEnd: false,
       color: this.pickColor(room),
       teamId,
-      commanderHp: GAME_CONSTANTS.COMMANDER_START_HP,
+      commanderHp: pace.commanderStartHp,
       aliveInMatch: true,
       ready: opts.isBot,
       skipSummaryReady: opts.isBot,
@@ -217,7 +230,7 @@ export class RoomManager {
       buildVersion: 0,
       lastAckOpId: undefined,
       processedRespecOpIds: new Set<string>(),
-      totalPointsEarned: GAME_CONSTANTS.OPENING_POINTS,
+      totalPointsEarned: pace.openingPoints,
       lockedInterestPoints: 0,
       winStreak: 0,
       lossStreak: 0,
@@ -230,12 +243,13 @@ export class RoomManager {
   }
 
   private syncTeams(room: Room, prevTeamCount?: number): void {
+    const pace = getPacePreset(room.config.pace);
     const count = room.config.teamCount;
     room.teams = TEAM_META.slice(0, count).map((tm) => ({
       teamId: tm.teamId,
       name: tm.name,
       color: tm.color,
-      commanderHp: GAME_CONSTANTS.COMMANDER_START_HP,
+      commanderHp: pace.commanderStartHp,
       aliveInMatch: true,
     }));
 
@@ -333,6 +347,7 @@ export class RoomManager {
       phaseEndsAt: 0,
       config: {
         mode: 'ffa',
+        pace: 'classic',
         prepDurationSec: GAME_CONSTANTS.DEFAULT_PREP_SEC,
         respecChestForTeam: false,
         teamCount: 2,
@@ -352,6 +367,7 @@ export class RoomManager {
       emptyDestroyTimer: null,
       idleTimer: null,
       disconnectTimers: new Map(),
+      lastPrivateDigest: new Map(),
     };
     this.syncTeams(room);
 
@@ -376,11 +392,22 @@ export class RoomManager {
     botCount = 3,
     mode: 'ffa' | 'team' = 'ffa',
     preferredCode?: string,
+    pace: GamePace = 'classic',
   ): { roomCode: string; playerId: string } | null {
     const created = this.createRoom(socketId, playerName, preferredCode);
     if (!created) return null;
     const { roomCode, playerId } = created;
     const room = this.rooms.get(roomCode)!;
+    if (pace === 'turbo') {
+      const preset = getPacePreset('turbo');
+      room.config.pace = 'turbo';
+      room.config.prepDurationSec = preset.defaultPrepSec;
+      for (const p of room.players) {
+        p.commanderHp = preset.commanderStartHp;
+        p.totalPointsEarned = preset.openingPoints;
+      }
+      this.syncTeams(room);
+    }
     if (mode === 'team') {
       room.config.mode = 'team';
       room.config.teamCount = 2;
@@ -507,10 +534,8 @@ export class RoomManager {
         const withBanner = room.postBattleBanner
           ? { ...baseSnap, postBattleBanner: room.postBattleBanner }
           : baseSnap;
-        const hasProphet = existing.aliveInMatch && existing.attributes.tactics >= 9;
-        const hints = hasProphet ? room.sim.getProphetHints(existing.id) : undefined;
-        const snap = hints && hints.length > 0 ? { ...withBanner, prophetHints: hints } : withBanner;
-        this.broadcaster.sendBattleSnapshot(socketId, snap);
+        this.broadcaster.sendBattleSnapshot(socketId, withBanner);
+        this.pushBattlePrivateForPlayer(room, existing, true);
       }
       return { roomCode: code, playerId: existing.id };
     }
@@ -680,6 +705,19 @@ export class RoomManager {
     if (partial.mode === 'ffa' || partial.mode === 'team') {
       room.config.mode = partial.mode;
     }
+    if (partial.pace === 'classic' || partial.pace === 'turbo') {
+      if (room.config.pace !== partial.pace) {
+        room.config.pace = partial.pace;
+        const nextPreset = getPacePreset(partial.pace);
+        if (partial.prepDurationSec === undefined) {
+          room.config.prepDurationSec = nextPreset.defaultPrepSec;
+        }
+        for (const p of room.players) {
+          p.commanderHp = nextPreset.commanderStartHp;
+          p.totalPointsEarned = nextPreset.openingPoints;
+        }
+      }
+    }
     if (
       typeof partial.teamCount === 'number' &&
       (partial.teamCount === 2 || partial.teamCount === 3 || partial.teamCount === 4)
@@ -822,17 +860,18 @@ export class RoomManager {
     room.lastRuleId = undefined;
     this.syncTeams(room);
 
+    const pace = getPacePreset(room.config.pace);
     // Mark teams with 0 players as not alive
     if (room.config.mode === 'team') {
       for (const team of room.teams) {
         const hasMember = room.players.some((p) => p.teamId === team.teamId);
         team.aliveInMatch = hasMember;
-        team.commanderHp = hasMember ? GAME_CONSTANTS.COMMANDER_START_HP : 0;
+        team.commanderHp = hasMember ? pace.commanderStartHp : 0;
       }
     }
 
     for (const p of room.players) {
-      p.commanderHp = GAME_CONSTANTS.COMMANDER_START_HP;
+      p.commanderHp = pace.commanderStartHp;
       p.aliveInMatch = true;
       p.leftMatchEnd = false;
       p.ready = p.isBot;
@@ -846,7 +885,7 @@ export class RoomManager {
       p.buildVersion = 0;
       p.lastAckOpId = undefined;
       p.processedRespecOpIds.clear();
-      p.totalPointsEarned = GAME_CONSTANTS.OPENING_POINTS;
+      p.totalPointsEarned = pace.openingPoints;
       p.lockedInterestPoints = 0;
       p.winStreak = 0;
       p.lossStreak = 0;
@@ -860,6 +899,9 @@ export class RoomManager {
       p.finalRank = undefined;
       p.draftStrategy = undefined;
       p.lastRoundAttribution = undefined;
+      p.offeredModules = undefined;
+      p.selectedModule = null;
+      p.isUnderdogOffer = false;
     }
 
     this.enterPrepPhase(room);
@@ -895,8 +937,10 @@ export class RoomManager {
       this.transferHostToOnlineHuman(room);
     }
 
+    const lobbyPace = getPacePreset(room.config.pace);
     for (const p of room.players) {
-      p.commanderHp = GAME_CONSTANTS.COMMANDER_START_HP;
+      p.commanderHp = lobbyPace.commanderStartHp;
+      p.totalPointsEarned = lobbyPace.openingPoints;
       p.aliveInMatch = true;
       p.leftMatchEnd = false;
       p.ready = p.isBot;
@@ -974,16 +1018,17 @@ export class RoomManager {
     }
     this.syncTeams(room);
 
+    const rematchPace = getPacePreset(room.config.pace);
     if (room.config.mode === 'team') {
       for (const team of room.teams) {
         const hasMember = room.players.some((p) => p.teamId === team.teamId);
         team.aliveInMatch = hasMember;
-        team.commanderHp = hasMember ? GAME_CONSTANTS.COMMANDER_START_HP : 0;
+        team.commanderHp = hasMember ? rematchPace.commanderStartHp : 0;
       }
     }
 
     for (const p of room.players) {
-      p.commanderHp = GAME_CONSTANTS.COMMANDER_START_HP;
+      p.commanderHp = rematchPace.commanderStartHp;
       p.aliveInMatch = true;
       p.leftMatchEnd = false;
       p.ready = p.isBot;
@@ -1000,7 +1045,7 @@ export class RoomManager {
       p.buildVersion = 0;
       p.lastAckOpId = undefined;
       p.processedRespecOpIds.clear();
-      p.totalPointsEarned = GAME_CONSTANTS.OPENING_POINTS;
+      p.totalPointsEarned = rematchPace.openingPoints;
       p.lockedInterestPoints = 0;
       p.winStreak = 0;
       p.lossStreak = 0;
@@ -1014,6 +1059,9 @@ export class RoomManager {
       p.finalRank = undefined;
       p.draftStrategy = undefined;
       p.lastRoundAttribution = undefined;
+      p.offeredModules = undefined;
+      p.selectedModule = null;
+      p.isUnderdogOffer = false;
     }
 
     this.enterPrepPhase(room);
@@ -1071,20 +1119,51 @@ export class RoomManager {
     room.sim = null;
     room.battleLingerRemaining = 0;
     room.postBattleBanner = undefined;
+    room.lastPrivateDigest.clear();
 
     const aliveConnectedHumans = room.players.filter(
       (p) => !p.isBot && p.aliveInMatch && p.connected,
     );
+    const pace = getPacePreset(room.config.pace);
+    const effectivePrepSec =
+      targetRound === 1 &&
+      room.config.pace === 'turbo' &&
+      room.config.prepDurationSec === pace.defaultPrepSec
+        ? pace.r1PrepSec
+        : room.config.prepDurationSec;
     const prepMs =
       aliveConnectedHumans.length === 0
         ? 2000
-        : room.config.prepDurationSec * 1000;
+        : effectivePrepSec * 1000;
     room.phaseEndsAt = Date.now() + prepMs;
+
+    // Generate R2+ unified single-slot Round Tactical Module offers (2-pick-1, underdogs 3-pick-1)
+    const aliveStandings = room.players
+      .filter((p) => p.aliveInMatch)
+      .map((p) => ({
+        id: p.id,
+        commanderHp:
+          room.config.mode === 'team' && p.teamId !== null
+            ? (room.teams.find((t) => t.teamId === p.teamId)?.commanderHp ?? p.commanderHp)
+            : p.commanderHp,
+        totalPointsEarned: p.totalPointsEarned,
+      }));
+    const prepRuleId = room.nextArena?.ruleId ?? 'classic';
 
     for (const p of room.players) {
       p.ready = p.isBot || !p.aliveInMatch;
       p.buildVersion++;
       p.lastAckOpId = undefined;
+      if (targetRound >= 2 && p.aliveInMatch) {
+        const underdog = isUnderdogForModules(p.id, aliveStandings);
+        p.isUnderdogOffer = underdog;
+        p.offeredModules = generateModuleOffers(targetRound, prepRuleId, p.id, underdog, room.code);
+        p.selectedModule = null;
+      } else {
+        p.isUnderdogOffer = false;
+        p.offeredModules = undefined;
+        p.selectedModule = null;
+      }
       if (!p.isBot && p.aliveInMatch && p.draftStrategy) {
         p.strategy = { ...p.draftStrategy };
         p.draftStrategy = undefined;
@@ -1327,6 +1406,63 @@ export class RoomManager {
         if (bot.attributes.mobility < 3) {
           baseWeights.mobility = Math.min(5, baseWeights.mobility + 1);
         }
+      } else if (nextRule === 'fragile_walls') {
+        // Fragile walls open mid-battle corridors: discourage pure stealth camping
+        if (bot.strategy.engageStance === 'stealth') {
+          bot.strategy.engageStance = bot.attributes.firepower >= 6 ? 'rush' : 'kite';
+        }
+        baseWeights.firepower = Math.min(5, baseWeights.firepower + 1);
+      } else if (nextRule === 'one_way_portals') {
+        // Portals enable flank steals & escapes: lean toward objective pressure / mobility
+        if (bot.strategy.primaryGoal === 'balanced' && Math.random() < 0.5) {
+          bot.strategy.primaryGoal = 'capture';
+        }
+        if (bot.attributes.mobility < 3) {
+          baseWeights.mobility = Math.min(5, baseWeights.mobility + 1);
+        }
+      } else if (nextRule === 'boost_pads') {
+        // Boost pads favor fast mid-map contests and corridor intercepts
+        if (bot.strategy.engageStance === 'ricochet' && Math.random() < 0.45) {
+          bot.strategy.engageStance = 'kite';
+        }
+        baseWeights.fireRate = Math.min(5, baseWeights.fireRate + 1);
+      }
+    }
+
+    // Select a Round Tactical Module when offered (R2+)
+    if (bot.offeredModules && bot.offeredModules.length > 0) {
+      if (diff === 'rookie') {
+        bot.selectedModule =
+          Math.random() < 0.5
+            ? bot.offeredModules[Math.floor(Math.random() * bot.offeredModules.length)]
+            : null;
+      } else {
+        let bestMod = bot.offeredModules[0];
+        let bestModScore = -Infinity;
+        for (const modId of bot.offeredModules) {
+          let s = 10 + Math.random() * 2;
+          if (modId === 'underdog_aegis' || modId === 'last_stand_surge' || modId === 'underdog_counter') {
+            s += 9; // Strong comeback priority when trailing
+          }
+          if (modId === 'overload_insulation' && nextRule === 'overload_zones') {
+            s += bot.strategy.primaryGoal === 'capture' ? 8 : 5;
+          }
+          if (modId === 'direct_calibrator' && nextRule === 'absorber_walls') {
+            s += bot.attributes.firepower >= 3 || bot.attributes.precision >= 3 ? 7 : 4;
+          }
+          if (modId === 'portal_phase_guard' && nextRule === 'one_way_portals') s += 6;
+          if (modId === 'fragile_breach' && nextRule === 'fragile_walls') s += 6;
+          if (modId === 'boost_stabilizer' && nextRule === 'boost_pads') s += 6;
+          if (modId === 'opening_aegis') s += hp <= 40 ? 7 : 5;
+          if (modId === 'emergency_repair') s += bot.attributes.armor >= 3 ? 6 : 4;
+          if (modId === 'pickup_radar') s += bot.strategy.primaryGoal === 'capture' ? 7 : 4;
+          if (modId === 'capture_siphon') s += bot.strategy.primaryGoal === 'capture' ? 7 : 3;
+          if (s > bestModScore) {
+            bestModScore = s;
+            bestMod = modId;
+          }
+        }
+        bot.selectedModule = bestMod;
       }
     }
 
@@ -1619,6 +1755,31 @@ export class RoomManager {
     }
   }
 
+  selectTacticalModule(socketId: string, moduleId: string | null, round?: number): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (round !== undefined && round !== room.round) return;
+
+    if (moduleId === null) {
+      player.selectedModule = null;
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
+
+    if (
+      !ALL_TACTICAL_MODULE_IDS.has(moduleId as TacticalModuleId) ||
+      !player.offeredModules?.includes(moduleId as TacticalModuleId)
+    ) {
+      this.broadcaster.sendError(socketId, '该战术模块不在本轮候选中');
+      return;
+    }
+
+    player.selectedModule = moduleId as TacticalModuleId;
+    this.sendRoomStateToPlayer(room, player);
+  }
+
   setReady(socketId: string, ready: boolean, round?: number, buildVersion?: number): void {
     const ctx = this.getContext(socketId);
     if (!ctx) return;
@@ -1726,23 +1887,28 @@ export class RoomManager {
     const maze = MAZE_BY_ID[activeArena.mazeId] ?? MAZES[0];
     room.currentMazeId = maze.id;
     room.phase = 'battle';
+    room.lastPrivateDigest.clear();
     room.phaseEndsAt = Date.now() + GAME_CONSTANTS.MAX_BATTLE_SEC * 1000;
 
     // Human tanks always use fixed high-baseline 'all_star' micro; room AI difficulty only governs bots
-    const participants: SimParticipant[] = room.players
-      .filter((p) => p.aliveInMatch)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        color:
-          room.config.mode === 'team' && p.teamId !== null
-            ? (TEAM_META[p.teamId]?.color ?? p.color)
-            : p.color,
-        teamId: p.teamId,
-        attributes: { ...p.attributes },
-        strategy: { ...p.strategy },
-        aiDifficulty: p.isBot ? room.config.aiDifficulty : 'all_star',
-      }));
+    const aliveList = room.players.filter((p) => p.aliveInMatch);
+    const minPts = Math.min(...aliveList.map((p) => p.totalPointsEarned));
+    const maxPts = Math.max(...aliveList.map((p) => p.totalPointsEarned));
+    const ptsSpan = Math.max(1, maxPts - minPts);
+    const participants: SimParticipant[] = aliveList.map((p) => ({
+      id: p.id,
+      name: p.name,
+      color:
+        room.config.mode === 'team' && p.teamId !== null
+          ? (TEAM_META[p.teamId]?.color ?? p.color)
+          : p.color,
+      teamId: p.teamId,
+      attributes: { ...p.attributes },
+      strategy: { ...p.strategy },
+      aiDifficulty: p.isBot ? room.config.aiDifficulty : 'all_star',
+      economyRankRatio: maxPts === minPts ? 0.5 : (p.totalPointsEarned - minPts) / ptsSpan,
+      tacticalModule: p.selectedModule ?? null,
+    }));
 
     // Determine if this battle is a guaranteed-final duel (both remaining sides die on 2nd-place loss)
     const lethalSecondLoss = computeRoundHpLoss(room.round, 2);
@@ -1833,30 +1999,25 @@ export class RoomManager {
           const baseSnap = room.postBattleBanner
             ? { ...rawSnap, postBattleBanner: room.postBattleBanner }
             : rawSnap;
-          let serializedBaseMsg: string | null = null;
-          for (const p of recipients) {
-            const sid = p.socketId!;
-            // Alive players with Tactics 9 (prophet_bounty) receive secret 3s spawn predictions ONLY when non-empty
-            const hasProphet = p.aliveInMatch && p.attributes.tactics >= 9;
-            const hints = hasProphet ? room.sim.getProphetHints(p.id) : undefined;
-            const selfDeathRecap = p.aliveInMatch ? room.sim.getDeathRecapFor(p.id) : undefined;
-            const selfIntentHint = p.aliveInMatch ? room.sim.getIntentHintFor(p.id) : undefined;
-            if ((hints && hints.length > 0) || selfDeathRecap || selfIntentHint) {
-              const snap: BattleSnapshot = {
-                ...baseSnap,
-                ...(hints && hints.length > 0 ? { prophetHints: hints } : {}),
-                ...(selfDeathRecap ? { selfDeathRecap } : {}),
-                ...(selfIntentHint ? { selfIntentHint } : {}),
-              };
-              this.broadcaster.sendBattleSnapshot(sid, snap);
-            } else if (this.broadcaster.sendRaw) {
-              if (serializedBaseMsg === null) {
-                serializedBaseMsg = JSON.stringify({ type: 'battle:snapshot', snapshot: baseSnap });
-              }
-              this.broadcaster.sendRaw(sid, serializedBaseMsg);
-            } else {
-              this.broadcaster.sendBattleSnapshot(sid, baseSnap);
+
+          // Serialize the shared 30Hz public snapshot ONCE for all human recipients
+          if (this.broadcaster.sendRaw) {
+            const serializedBaseMsg = JSON.stringify({
+              type: 'battle:snapshot',
+              snapshot: baseSnap,
+            });
+            for (const p of recipients) {
+              this.broadcaster.sendRaw(p.socketId!, serializedBaseMsg);
             }
+          } else {
+            for (const p of recipients) {
+              this.broadcaster.sendBattleSnapshot(p.socketId!, baseSnap);
+            }
+          }
+
+          // Push low-frequency private battle state ONLY when a player's private slice changes
+          for (const p of recipients) {
+            this.pushBattlePrivateForPlayer(room, p, false);
           }
         }
         room.sim.flushVfx();
@@ -1902,6 +2063,50 @@ export class RoomManager {
       archetypeTitle: generate2KArchetype(p.attributes),
       badges: getUnlockedBadges(p.attributes),
     };
+  }
+
+  private pushBattlePrivateForPlayer(room: Room, player: InternalPlayer, force: boolean): void {
+    if (!room.sim || !player.socketId || !player.connected) return;
+    if (!this.broadcaster.sendBattlePrivate) return;
+
+    const hasProphet = player.aliveInMatch && player.attributes.tactics >= 9;
+    const hints = hasProphet ? room.sim.getProphetHints(player.id) : undefined;
+    const selfDeathRecap = player.aliveInMatch ? room.sim.getDeathRecapFor(player.id) : undefined;
+    const selfIntentHint = player.aliveInMatch ? room.sim.getIntentHintFor(player.id) : undefined;
+    const pickupRadarHint = player.aliveInMatch
+      ? room.sim.getPickupRadarHintFor(player.id)
+      : undefined;
+    const modStatus = player.aliveInMatch ? room.sim.getActiveModuleStatusFor(player.id) : undefined;
+
+    const prophetSig =
+      hints && hints.length > 0
+        ? hints
+            .map((h) => `${h.kind}:${Math.round(h.x)},${Math.round(h.y)},${Math.round(h.inSec * 2)}`)
+            .join('|')
+        : '';
+    const radarSig = pickupRadarHint
+      ? `${pickupRadarHint.kind}:${Math.round(pickupRadarHint.x)},${Math.round(pickupRadarHint.y)},${Math.round(pickupRadarHint.inSec * 2)}`
+      : '';
+    const modSig = modStatus ? `${modStatus.moduleId ?? ''}:${modStatus.consumed ? 1 : 0}` : '';
+    const deathSig = selfDeathRecap ? `${selfDeathRecap.eliminatedAtSec}:${selfDeathRecap.cause}` : '';
+    const digest = `${room.round}|${selfIntentHint ?? ''}|${deathSig}|${prophetSig}|${radarSig}|${modSig}`;
+
+    if (!force && room.lastPrivateDigest.get(player.id) === digest) {
+      return;
+    }
+    room.lastPrivateDigest.set(player.id, digest);
+
+    const state: BattlePrivateState = {
+      round: room.round,
+      ...(hints && hints.length > 0 ? { prophetHints: hints } : {}),
+      ...(selfDeathRecap ? { selfDeathRecap } : {}),
+      ...(selfIntentHint ? { selfIntentHint } : {}),
+      ...(pickupRadarHint ? { pickupRadarHint } : {}),
+      ...(modStatus
+        ? { activeModule: modStatus.moduleId, activeModuleConsumed: modStatus.consumed }
+        : {}),
+    };
+    this.broadcaster.sendBattlePrivate(player.socketId, state);
   }
 
   private finishBattle(room: Room): void {
@@ -2074,9 +2279,10 @@ export class RoomManager {
           }
           teamInterestSample = Math.max(teamInterestSample, interestPts);
 
+          const basePts = getPacePreset(room.config.pace).baseRoundPoints;
           const st = res.perPlayerStats[m.id];
           const memberGained =
-            GAME_CONSTANTS.BASE_ROUND_POINTS +
+            basePts +
             interestPts +
             streakBonus +
             teamCapturePts +
@@ -2119,9 +2325,10 @@ export class RoomManager {
           });
         }
 
+        const teamBasePts = getPacePreset(room.config.pace).baseRoundPoints;
         const teamStreakBonus = computeStreakBonus(teamStreakCount);
         const teamSharedGained =
-          GAME_CONSTANTS.BASE_ROUND_POINTS + teamStreakBonus + teamCapturePts + teamKills;
+          teamBasePts + teamStreakBonus + teamCapturePts + teamKills;
 
         const highlights: string[] = [];
         if (teamBastion && rank === 1) highlights.push('不屈逆转');
@@ -2141,7 +2348,7 @@ export class RoomManager {
           hpLost,
           remainingHp: team.commanderHp,
           eliminatedNow,
-          pointsBase: GAME_CONSTANTS.BASE_ROUND_POINTS,
+          pointsBase: teamBasePts,
           pointsInterest: 0,
           pointsStreak: teamStreakBonus,
           pointsCapture: teamCapturePts,
@@ -2228,8 +2435,9 @@ export class RoomManager {
               : 0;
         const roundScore = computeRoundScore(st.kills, st.assists, st.capturePoints);
 
+        const ffaBasePts = getPacePreset(room.config.pace).baseRoundPoints;
         const totalGained =
-          GAME_CONSTANTS.BASE_ROUND_POINTS +
+          ffaBasePts +
           interestPts +
           streakBonus +
           st.capturePoints +
@@ -2261,7 +2469,7 @@ export class RoomManager {
           hpLost,
           remainingHp: p.commanderHp,
           eliminatedNow,
-          pointsBase: GAME_CONSTANTS.BASE_ROUND_POINTS,
+          pointsBase: ffaBasePts,
           pointsInterest: interestPts,
           pointsStreak: streakBonus,
           pointsCapture: st.capturePoints,
@@ -2385,8 +2593,11 @@ export class RoomManager {
     }
     for (const p of room.players) {
       p.skipSummaryReady = p.isBot || !p.connected;
+      p.offeredModules = undefined;
+      p.selectedModule = null;
+      p.isUnderdogOffer = false;
     }
-    const summaryMs = GAME_CONSTANTS.ROUND_END_SEC * 1000;
+    const summaryMs = getPacePreset(room.config.pace).roundEndSec * 1000;
     room.phaseEndsAt = Date.now() + summaryMs;
     this.broadcastRoomState(room);
 
@@ -2569,6 +2780,13 @@ export class RoomManager {
       reconnectToken: viewer.reconnectToken,
       buildVersion: viewer.buildVersion,
       lastAckOpId: viewer.lastAckOpId,
+      ...(viewer.offeredModules && viewer.offeredModules.length > 0
+        ? {
+            offeredModules: [...viewer.offeredModules],
+            selectedModule: viewer.selectedModule ?? null,
+            isUnderdogOffer: Boolean(viewer.isUnderdogOffer),
+          }
+        : {}),
     };
 
     return {
