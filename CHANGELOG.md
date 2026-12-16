@@ -4,6 +4,23 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **5+5+10 Shifting Arena Rules (`shared/src/arenaRules.ts`)**: Bound two tactical battlefield mechanics across the 20 deterministic mazes while preserving 10 classic pure-ricochet arenas:
+  - **Absorber Walls (5 maps: `#04/#07/#11/#17/#19`)**: Indigo energy-dampening interior walls absorb normal, homing, sniper, and HE shells cleanly without bouncing or triggering HE splash; Firepower 9 `Wall Breaker` still breaches them.
+  - **Overload Floor Zones (5 maps: `#02/#08/#13/#15/#18`)**: Dual high-value mid-map junctions charge when tanks dwell for `2.2s`, lock into an irreversible `1.0s` blast warning, deal `26` environmental damage (mitigated by shields and Armor 9 `Unyielding Bastion`, attributed as `hazard` with no killer bounty), and enter an `8.0s` cooldown.
+- **Public Next-Arena Preview (`ArenaPreviewCard`)**: Moved map selection forward into Round Summary and Prep (`RoomStatePayload.nextArena`) with anti-consecutive-rule shuffling and a blueprint SVG minimap showing walls and special mechanic anchors while keeping spawns, checkpoints, and opponent builds hidden.
+- **One-Click / Vote-Based Quick Rematch (`room:voteRematch`)**: Added `再来一局 (x/n)` rematch voting on `MatchEndView` (instant launch for solo+bot rooms) that resets points, attributes, and HP while preserving room config, teams, bots, and each human player's preferred `BrainStrategy`, jumping straight into Round 1 prep.
+
+### Changed
+- **Four-Stance AI Rework & Mobility 3 Smoothing**:
+  - Rebalanced `rush` (crossfire/reload discipline, close-quarters perpendicular flanking, faster close turret tracking & move-fire stability), `stealth` (real fire-discipline opportunity cost even without `Optical Camo`, 0-bounce scan cap), `ricochet` (verified non-absorber bank-shot corners, 2-bounce scan), and `kite` (tightened `118–185px` spacing band).
+  - Smoothed Mobility 3 (`Nimble Evade`) dodge lookahead/range/strength curve (`0.62s` / `166px` / `1.92` at Lv 3 scaling up through Lv 10), eliminating the abrupt bronze cliff while rewarding continued mobility investment.
+- **Unified Pathfinder & Geometry Pipeline**: Unified `MazePathfinder.estimatePathDistance()` and `findPathResult()` onto a single turn-penalized, hazard-aware A* edge-cost model with reusable scratch buffers and explicit reachability checks; synced `traceRicochetShot()`, analytical mirror-angle solving, and bullet-dodge reflection against absorber walls.
+- **Lightweight Bot Arena Adaptation**: `Pro` / `All-Star` / `HoF` bots now adapt round strategy and point weights in prep when facing Absorber Walls or Overload Zones.
+- **Scientific Balance & Economy Benchmarks**: Rebuilt `server/src/balanceBench.ts` (asserted equal tiered-cost budgets, explicit `all_star` micro, seeded PRNG, 20-map rotation, build × arena crossover matrix) and `server/src/econBench.ts` (driven by real `RoomManager` full matches).
+
 ## [1.1.1] - 2026-12-15
 
 ### Added
