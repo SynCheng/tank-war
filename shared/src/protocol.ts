@@ -1,9 +1,11 @@
 import type {
   AiPersonaId,
   Attributes,
+  BattleHornEvent,
   BattlePrivateState,
   BattleSnapshot,
   BrainStrategy,
+  CommanderOrderId,
   GameMode,
   GamePace,
   RoomConfig,
@@ -52,6 +54,7 @@ export type ClientMessage =
   | { type: 'room:start' }
   | { type: 'room:returnLobby' }
   | { type: 'room:voteRematch'; ready: boolean }
+  | { type: 'room:resetSeries' }
   | {
       type: 'prep:updateBuild';
       attributes: Attributes;
@@ -69,7 +72,10 @@ export type ClientMessage =
     }
   | { type: 'prep:setReady'; ready: boolean; round?: number; buildVersion?: number }
   | { type: 'prep:selectModule'; moduleId: TacticalModuleId | null; round?: number }
+  | { type: 'prep:setCommanderOrder'; orderId: CommanderOrderId; autoTrigger: boolean; round?: number }
   | { type: 'battle:draftStrategy'; strategy: BrainStrategy }
+  | { type: 'battle:triggerOrder' }
+  | { type: 'battle:honk'; doubleTap?: boolean }
   | { type: 'round:skipSummary'; round?: number }
   | { type: 'room:fastForwardBots' }
   | { type: 'ping'; ts?: number };
@@ -78,6 +84,7 @@ export type ServerMessage =
   | { type: 'room:state'; payload: RoomStatePayload }
   | { type: 'battle:snapshot'; snapshot: BattleSnapshot }
   | { type: 'battle:private'; state: BattlePrivateState }
+  | { type: 'battle:horn'; event: BattleHornEvent }
   | { type: 'room:error'; message: string }
   | { type: 'pong'; ts?: number };
 

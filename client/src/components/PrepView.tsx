@@ -7,6 +7,10 @@ import {
   type BadgeDef,
   BADGES,
   type BrainStrategy,
+  cloneCommanderOrderConfig,
+  COMMANDER_ORDER_META,
+  COMMANDER_ORDER_ORDER,
+  type CommanderOrderId,
   computeBuildPointCost,
   computeInterestPoints,
   computeTankStats,
@@ -71,6 +75,7 @@ interface PrepViewProps {
   onCommitRespec: (attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) => boolean;
   onSetReady: (ready: boolean, round: number, buildVersion: number) => boolean;
   onSelectModule?: (moduleId: TacticalModuleId | null, round: number) => boolean;
+  onSetCommanderOrder?: (orderId: CommanderOrderId, autoTrigger: boolean, round: number) => boolean;
   onFastForwardBots?: () => void;
 }
 
@@ -157,6 +162,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   onCommitRespec,
   onSetReady,
   onSelectModule,
+  onSetCommanderOrder,
   onFastForwardBots,
 }) => {
   const selfPub = room.players.find((p) => p.id === room.selfId);
@@ -767,6 +773,112 @@ export const PrepView: React.FC<PrepViewProps> = ({
           labelPrefix={`R${room.round} 即将开战`}
         />
       )}
+
+      {/* R1+ Commander Order Strip (1x per round tactical command; manual + optional smart auto-trigger) */}
+      {alive && (() => {
+        const orderCfg = cloneCommanderOrderConfig(selfPriv.commanderOrder);
+        const activeMeta = COMMANDER_ORDER_META[orderCfg.orderId];
+        const manualAllowed = room.config.allowManualCommanderOrder !== false;
+        return (
+          <div
+            className="tactical-module-strip"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '9px 14px',
+              borderRadius: 10,
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 132 }}>
+              <strong style={{ fontSize: 12.5, color: 'var(--text-main)' }}>本轮指挥官底牌</strong>
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: manualAllowed ? 'rgba(2, 132, 199, 0.12)' : 'rgba(100, 116, 139, 0.14)',
+                  color: manualAllowed ? '#0369a1' : 'var(--text-secondary)',
+                }}
+              >
+                {manualAllowed ? '每轮1次·Q键' : '仅自动模式'}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flex: 1 }}>
+              {COMMANDER_ORDER_ORDER.map((oid) => {
+                const meta = COMMANDER_ORDER_META[oid];
+                const selected = orderCfg.orderId === oid;
+                return (
+                  <button
+                    key={oid}
+                    type="button"
+                    disabled={!canEdit}
+                    onClick={() => {
+                      if (!canEdit || !onSetCommanderOrder) return;
+                      sfx.playUiTick(true);
+                      onSetCommanderOrder(oid, orderCfg.autoTrigger, room.round);
+                    }}
+                    title={`${meta.shortDesc}｜自动兜底：${meta.autoTriggerDesc}`}
+                    style={{
+                      flex: '1 1 160px',
+                      textAlign: 'left',
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      cursor: canEdit ? 'pointer' : 'not-allowed',
+                      background: selected ? `${meta.color}18` : 'var(--bg-muted, #f8fafc)',
+                      border: selected ? `2px solid ${meta.color}` : '1px solid var(--border)',
+                      transition: 'border-color 0.12s, background 0.12s',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <strong style={{ fontSize: 12.5, color: selected ? meta.color : 'var(--text-main)' }}>
+                        {selected ? '✓ ' : ''}
+                        {meta.name}
+                      </strong>
+                      <span style={{ fontSize: 10, fontWeight: 800, color: 'var(--text-muted)' }}>3s</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2, lineHeight: 1.3 }}>
+                      {meta.shortDesc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 11.5,
+                fontWeight: 700,
+                color: orderCfg.autoTrigger ? activeMeta.color : 'var(--text-muted)',
+                cursor: canEdit && manualAllowed ? 'pointer' : 'default',
+                padding: '5px 9px',
+                borderRadius: 6,
+                background: 'var(--bg-deep)',
+                border: '1px solid var(--border)',
+              }}
+              title={activeMeta.autoTriggerDesc}
+            >
+              <input
+                type="checkbox"
+                checked={manualAllowed ? orderCfg.autoTrigger : true}
+                disabled={!canEdit || !manualAllowed}
+                onChange={(e) => {
+                  if (!canEdit || !onSetCommanderOrder) return;
+                  sfx.playUiTick(e.target.checked);
+                  onSetCommanderOrder(orderCfg.orderId, e.target.checked, room.round);
+                }}
+              />
+              <span>危急自动兜底</span>
+            </label>
+          </div>
+        );
+      })()}
 
       {/* R2+ Unified Single-Slot Round Tactical Module Picker (2-pick-1; underdogs get 3rd slot) */}
       {alive && selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && (

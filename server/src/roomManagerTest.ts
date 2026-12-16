@@ -800,6 +800,134 @@ export function runRoomManagerTests(): void {
       rm.detachSocket('m_h2_re', true);
     }
 
+    // ------------------------------------------------------------------
+    // 10. v1.4.0 Commander Orders, Horn Rate-Limiting, Fun Awards & Session Series
+    // ------------------------------------------------------------------
+    {
+      const latestState = new Map<string, RoomStatePayload>();
+      const rawMessages: Array<{ socketId: string; raw: string }> = [];
+      const errors = new Map<string, string[]>();
+
+      const rm = new RoomManager({
+        sendRoomState(socketId, payload) {
+          latestState.set(socketId, payload);
+        },
+        sendBattleSnapshot() {},
+        sendBattlePrivate() {},
+        sendRaw(socketId, rawJson) {
+          rawMessages.push({ socketId, raw: rawJson });
+        },
+        sendError(socketId, msg) {
+          const list = errors.get(socketId) ?? [];
+          list.push(msg);
+          errors.set(socketId, list);
+        },
+      });
+
+      const created = rm.createRoom('v14_h', 'Host14');
+      assert(created);
+      const joined = rm.joinRoom(created.roomCode, 'v14_g', 'Guest14');
+      assert(joined);
+
+      // 10a. Lobby toggle allowManualCommanderOrder & prep selection
+      rm.updateConfig('v14_h', { allowManualCommanderOrder: true });
+      rm.startMatch('v14_h');
+      const prepH = latestState.get('v14_h')!;
+      assert.equal(
+        prepH.selfPrivate?.commanderOrder?.orderId,
+        'emergency_retreat',
+        'R1 must default to emergency_retreat',
+      );
+      rm.setCommanderOrder('v14_h', 'focus_fire', false, 1);
+      assert.equal(latestState.get('v14_h')!.selfPrivate?.commanderOrder?.orderId, 'focus_fire');
+      assert.equal(latestState.get('v14_h')!.selfPrivate?.commanderOrder?.autoTrigger, false);
+
+      // Enter battle & test manual order + horn rate-limiting
+      rm.setReady('v14_h', true, 1, latestState.get('v14_h')!.selfPrivate!.buildVersion);
+      rm.setReady('v14_g', true, 1, latestState.get('v14_g')!.selfPrivate!.buildVersion);
+      clock.advance(500);
+      assert.equal(latestState.get('v14_h')?.phase, 'battle');
+
+      rm.triggerCommanderOrder('v14_h');
+      const errsBefore = errors.get('v14_h')?.length ?? 0;
+      rm.triggerCommanderOrder('v14_h'); // second call in same round rejected
+      assert((errors.get('v14_h')?.length ?? 0) > errsBefore, 'Second order trigger in same round must error');
+
+      rawMessages.length = 0;
+      rm.triggerBattleHorn('v14_h', true);
+      const hornMsgs1 = rawMessages.filter((m) => m.raw.includes('"type":"battle:horn"'));
+      assert.equal(hornMsgs1.length, 2, 'Horn must broadcast 1x to each connected human');
+      assert(hornMsgs1[0].raw.includes('"variant":"double"'), 'Double tap while alive emits double horn');
+
+      // Immediate second horn within 1.5s cooldown must be silently rate-limited
+      rawMessages.length = 0;
+      rm.triggerBattleHorn('v14_h', false);
+      assert.equal(
+        rawMessages.filter((m) => m.raw.includes('"type":"battle:horn"')).length,
+        0,
+        'Horn within 1.5s cooldown must be dropped',
+      );
+
+      // 10b. Fun Awards + Session Series persistence across Rematch and ReturnToLobby + Host Reset
+      const internal = rm as unknown as {
+        rooms: Map<
+          string,
+          {
+            phase: string;
+            pendingMatchOver: boolean;
+            champion?: RoomStatePayload['champion'];
+            players: Array<{
+              id: string;
+              killsTotal: number;
+              capturesTotal: number;
+              wallsBrokenTotal: number;
+              lowHpClutchTotal: number;
+              multiBounceKillsTotal: number;
+            }>;
+          }
+        >;
+        advanceFromRoundEnd: (r: unknown) => void;
+      };
+      const roomObj = internal.rooms.get(created.roomCode)!;
+      roomObj.phase = 'round_end';
+      roomObj.pendingMatchOver = true;
+      roomObj.champion = { isTeam: false, id: created.playerId, name: 'Host14', color: '#E11D48' };
+      roomObj.players[0].killsTotal = 5;
+      roomObj.players[0].lowHpClutchTotal = 2;
+      roomObj.players[1].capturesTotal = 6;
+      roomObj.players[1].wallsBrokenTotal = 4;
+      internal.advanceFromRoundEnd(roomObj);
+
+      const end1 = latestState.get('v14_h')!;
+      assert.equal(end1.phase, 'match_end');
+      assert((end1.matchAwards?.length ?? 0) >= 2 && (end1.matchAwards?.length ?? 0) <= 3);
+      assert.equal(end1.series?.matchCount, 1);
+
+      // Rematch & finish a 2nd match -> seriesCount becomes 2, persists across returnToLobby, resets on host resetSeries
+      rm.voteRematch('v14_h', true);
+      rm.voteRematch('v14_g', true);
+      assert.equal(latestState.get('v14_h')?.phase, 'prep');
+      assert.equal(latestState.get('v14_h')?.series?.matchCount, 1, 'Series must persist into rematch');
+
+      roomObj.phase = 'round_end';
+      roomObj.pendingMatchOver = true;
+      roomObj.champion = { isTeam: false, id: joined.playerId, name: 'Guest14', color: '#2563EB' };
+      internal.advanceFromRoundEnd(roomObj);
+      assert.equal(latestState.get('v14_h')?.series?.matchCount, 2);
+
+      rm.returnToLobby('v14_h');
+      assert.equal(latestState.get('v14_h')?.phase, 'lobby');
+      assert.equal(latestState.get('v14_h')?.series?.matchCount, 2, 'Series must persist across returnToLobby');
+
+      rm.resetSeries('v14_g'); // non-host ignored
+      assert.equal(latestState.get('v14_h')?.series?.matchCount, 2);
+      rm.resetSeries('v14_h'); // host resets
+      assert.equal(latestState.get('v14_h')?.series, undefined, 'Host resetSeries must clear session series');
+
+      rm.detachSocket('v14_h', true);
+      rm.detachSocket('v14_g', true);
+    }
+
     console.log('All RoomManager P0, security & v2 economy regression tests passed!');
   } finally {
     clock.restore();

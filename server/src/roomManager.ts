@@ -9,10 +9,14 @@ import {
   type ArenaRuleId,
   ATTR_KEYS,
   type Attributes,
+  type BattleHornEvent,
   type BattlePrivateState,
   type BattleSnapshot,
   type BrainStrategy,
   buildArenaPreview,
+  cloneCommanderOrderConfig,
+  type CommanderOrderConfig,
+  type CommanderOrderId,
   computeBuildPointCost,
   computeInterestPoints,
   computeRoundHpLoss,
@@ -20,6 +24,7 @@ import {
   computeStreakBonus,
   countHofLines,
   DEFAULT_ATTRIBUTES,
+  DEFAULT_COMMANDER_ORDER,
   DEFAULT_STRATEGY,
   GAME_CONSTANTS,
   type GamePace,
@@ -30,11 +35,14 @@ import {
   getAttrLevelStepCost,
   getPacePreset,
   getUnlockedBadges,
+  type HornVariant,
   IDLE_ROOM_TIMEOUT_MS,
   isUnderdogForModules,
+  isValidCommanderOrderId,
   isValidRoomCode,
   MAZE_BY_ID,
   MAZES,
+  type MatchFunAward,
   normalizeRoomCode,
   type ObservedPublicClue,
   type PlayerPrivateState,
@@ -51,6 +59,8 @@ import {
   type RoundPlayerBreakdown,
   type RoundSummary,
   type SelfRoundAttribution,
+  type SeriesRecordEntry,
+  type SessionSeriesState,
   TANK_COLORS,
   type TacticalModuleId,
   TEAM_META,
@@ -93,6 +103,13 @@ interface InternalPlayer {
   assistsTotal: number;
   capturesTotal: number;
   damageTotal: number;
+  wallsBrokenTotal: number;
+  multiBounceKillsTotal: number;
+  selfSuicidesTotal: number;
+  lowHpClutchTotal: number;
+  zoneControlSecTotal: number;
+  runnerUpRoundsTotal: number;
+  hazardImpactTotal: number;
   eliminatedRound?: number;
   eliminatedOrder?: number;
   finalRank?: number;
@@ -101,6 +118,8 @@ interface InternalPlayer {
   offeredModules?: TacticalModuleId[];
   selectedModule?: TacticalModuleId | null;
   isUnderdogOffer?: boolean;
+  commanderOrder: CommanderOrderConfig;
+  lastHornAtMs: number;
 }
 
 interface InternalTeam {
@@ -130,6 +149,10 @@ interface Room {
   lastRoundSummary?: RoundSummary;
   recentPublicClues: ObservedPublicClue[];
   champion?: RoomStatePayload['champion'];
+  matchAwards?: MatchFunAward[];
+  seriesMatchCount: number;
+  seriesRecords: Map<string, SeriesRecordEntry>;
+  nextHornEventId: number;
   eliminationCounter: number;
   pendingMatchOver: boolean;
   phaseTimer: ReturnType<typeof setTimeout> | null;
@@ -145,6 +168,7 @@ export interface RoomBroadcaster {
   sendRoomState(socketId: string, payload: RoomStatePayload): void;
   sendBattleSnapshot(socketId: string, snapshot: BattleSnapshot): void;
   sendBattlePrivate?(socketId: string, state: BattlePrivateState): void;
+  sendBattleHorn?(socketId: string, event: BattleHornEvent): void;
   sendRaw?(socketId: string, rawJson: string): void;
   sendError(socketId: string, message: string): void;
   closeSocket?(socketId: string, code?: number, reason?: string): void;
@@ -239,6 +263,15 @@ export class RoomManager {
       assistsTotal: 0,
       capturesTotal: 0,
       damageTotal: 0,
+      wallsBrokenTotal: 0,
+      multiBounceKillsTotal: 0,
+      selfSuicidesTotal: 0,
+      lowHpClutchTotal: 0,
+      zoneControlSecTotal: 0,
+      runnerUpRoundsTotal: 0,
+      hazardImpactTotal: 0,
+      commanderOrder: cloneCommanderOrderConfig(DEFAULT_COMMANDER_ORDER),
+      lastHornAtMs: 0,
     };
   }
 
@@ -352,6 +385,7 @@ export class RoomManager {
         respecChestForTeam: false,
         teamCount: 2,
         aiDifficulty: GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY,
+        allowManualCommanderOrder: true,
       },
       players: [],
       teams: [],
@@ -359,6 +393,10 @@ export class RoomManager {
       sim: null,
       battleLingerRemaining: 0,
       recentPublicClues: [],
+      matchAwards: undefined,
+      seriesMatchCount: 0,
+      seriesRecords: new Map(),
+      nextHornEventId: 1,
       eliminationCounter: 0,
       pendingMatchOver: false,
       phaseTimer: null,
@@ -739,6 +777,9 @@ export class RoomManager {
     ) {
       room.config.aiDifficulty = partial.aiDifficulty as AiDifficulty;
     }
+    if (typeof partial.allowManualCommanderOrder === 'boolean') {
+      room.config.allowManualCommanderOrder = partial.allowManualCommanderOrder;
+    }
 
     this.syncTeams(room, prevTeamCount);
     this.armIdleTimer(room);
@@ -854,6 +895,7 @@ export class RoomManager {
     room.lastRoundSummary = undefined;
     room.recentPublicClues = [];
     room.champion = undefined;
+    room.matchAwards = undefined;
     room.eliminationCounter = 0;
     room.mazeDeck = shuffle(MAZES.map((m) => m.id));
     room.nextArena = undefined;
@@ -894,6 +936,13 @@ export class RoomManager {
       p.assistsTotal = 0;
       p.capturesTotal = 0;
       p.damageTotal = 0;
+      p.wallsBrokenTotal = 0;
+      p.multiBounceKillsTotal = 0;
+      p.selfSuicidesTotal = 0;
+      p.lowHpClutchTotal = 0;
+      p.zoneControlSecTotal = 0;
+      p.runnerUpRoundsTotal = 0;
+      p.hazardImpactTotal = 0;
       p.eliminatedRound = undefined;
       p.eliminatedOrder = undefined;
       p.finalRank = undefined;
@@ -902,7 +951,9 @@ export class RoomManager {
       p.offeredModules = undefined;
       p.selectedModule = null;
       p.isUnderdogOffer = false;
+      p.commanderOrder = cloneCommanderOrderConfig(p.commanderOrder);
     }
+    room.matchAwards = undefined;
 
     this.enterPrepPhase(room);
   }
@@ -930,6 +981,7 @@ export class RoomManager {
     room.lastRuleId = undefined;
     room.lastRoundSummary = undefined;
     room.champion = undefined;
+    room.matchAwards = undefined;
 
     // Remove players who left during match_end or are disconnected when returning to lobby
     room.players = room.players.filter((p) => p.isBot || (p.connected && !p.leftMatchEnd));
@@ -1005,6 +1057,7 @@ export class RoomManager {
     room.lastRoundSummary = undefined;
     room.recentPublicClues = [];
     room.champion = undefined;
+    room.matchAwards = undefined;
     room.eliminationCounter = 0;
     room.pendingMatchOver = false;
     room.mazeDeck = shuffle(MAZES.map((m) => m.id));
@@ -1054,6 +1107,13 @@ export class RoomManager {
       p.assistsTotal = 0;
       p.capturesTotal = 0;
       p.damageTotal = 0;
+      p.wallsBrokenTotal = 0;
+      p.multiBounceKillsTotal = 0;
+      p.selfSuicidesTotal = 0;
+      p.lowHpClutchTotal = 0;
+      p.zoneControlSecTotal = 0;
+      p.runnerUpRoundsTotal = 0;
+      p.hazardImpactTotal = 0;
       p.eliminatedRound = undefined;
       p.eliminatedOrder = undefined;
       p.finalRank = undefined;
@@ -1062,9 +1122,20 @@ export class RoomManager {
       p.offeredModules = undefined;
       p.selectedModule = null;
       p.isUnderdogOffer = false;
+      p.commanderOrder = cloneCommanderOrderConfig(p.commanderOrder);
     }
 
     this.enterPrepPhase(room);
+  }
+
+  resetSeries(socketId: string): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (!player.isHost) return;
+    room.seriesMatchCount = 0;
+    room.seriesRecords.clear();
+    this.broadcastRoomState(room);
   }
 
   private prepareNextArena(room: Room, forRound: number): ArenaPreview {
@@ -1466,6 +1537,32 @@ export class RoomManager {
       }
     }
 
+    // Configure symmetric Commander Order for Pro+ bots (Rookie leaves auto-trigger off)
+    if (diff === 'rookie') {
+      bot.commanderOrder = { orderId: 'emergency_retreat', autoTrigger: false };
+    } else {
+      let botOrder: CommanderOrderId = 'emergency_retreat';
+      if (nextRule === 'overload_zones' || hp <= 40) {
+        botOrder = 'emergency_retreat';
+      } else if (
+        bot.strategy.primaryGoal === 'capture' ||
+        bot.botPersona === 'checkpoint_rat' ||
+        bot.botPersona === 'turret_engineer'
+      ) {
+        botOrder = 'all_out_contest';
+      } else if (
+        bot.strategy.primaryGoal === 'hunt' ||
+        bot.botPersona === 'aggressive_shooter' ||
+        bot.botPersona === 'vampire_brawler' ||
+        bot.botPersona === 'sniper_precision'
+      ) {
+        botOrder = 'focus_fire';
+      } else {
+        botOrder = nextRule === 'boost_pads' ? 'all_out_contest' : 'emergency_retreat';
+      }
+      bot.commanderOrder = { orderId: botOrder, autoTrigger: true };
+    }
+
     // Short-cycle interest banking (unit=6, maxBank=18 -> +3/round):
     let reservePoints = 0;
     if (!isOpeningRound && diff === 'all_star') {
@@ -1780,6 +1877,110 @@ export class RoomManager {
     this.sendRoomStateToPlayer(room, player);
   }
 
+  setCommanderOrder(
+    socketId: string,
+    orderId: string,
+    autoTrigger: boolean,
+    round?: number,
+  ): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (round !== undefined && round !== room.round) return;
+    if (!isValidCommanderOrderId(orderId)) {
+      this.broadcaster.sendError(socketId, '指挥官底牌类型无效');
+      return;
+    }
+    player.commanderOrder = {
+      orderId,
+      autoTrigger: Boolean(autoTrigger),
+    };
+    this.sendRoomStateToPlayer(room, player);
+  }
+
+  triggerCommanderOrder(socketId: string): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'battle' || !room.sim) return;
+    if (room.config.allowManualCommanderOrder === false) {
+      this.broadcaster.sendError(socketId, '当前房间已设置为「仅自动触发」指挥官底牌');
+      return;
+    }
+    const res = room.sim.requestCommanderOrder(player.id);
+    if (!res.ok) {
+      if (res.reason) {
+        this.broadcaster.sendError(socketId, res.reason);
+      }
+      return;
+    }
+    this.pushBattlePrivateForPlayer(room, player, true);
+  }
+
+  triggerBattleHorn(socketId: string, doubleTap = false): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'battle' || !room.sim || !player.connected) return;
+
+    const now = Date.now();
+    const isSpectator = !player.aliveInMatch;
+    const cooldownMs = isSpectator
+      ? GAME_CONSTANTS.HORN_SPECTATOR_COOLDOWN_MS
+      : GAME_CONSTANTS.HORN_COOLDOWN_MS;
+    if (now - player.lastHornAtMs < cooldownMs) {
+      return;
+    }
+    player.lastHornAtMs = now;
+
+    const pos = room.sim.getTankPositionFor(player.id);
+    const ownerKey =
+      room.config.mode === 'team' && player.teamId !== null
+        ? `team_${player.teamId}`
+        : player.id;
+    const isRoundWinnerInLinger =
+      room.sim.finished &&
+      room.sim.result?.winnerOwnerKey === ownerKey &&
+      !isSpectator;
+
+    let variant: HornVariant = 'normal';
+    if (isRoundWinnerInLinger) {
+      variant = 'victory';
+    } else if (isSpectator || !pos || !pos.alive) {
+      variant = 'glitch';
+    } else if (doubleTap) {
+      variant = 'double';
+    }
+
+    const event: BattleHornEvent = {
+      id: room.nextHornEventId++,
+      playerId: player.id,
+      playerName: player.name,
+      color:
+        room.config.mode === 'team' && player.teamId !== null
+          ? (TEAM_META[player.teamId]?.color ?? player.color)
+          : player.color,
+      variant,
+      ...(pos ? { x: pos.x, y: pos.y } : {}),
+      ...(isSpectator ? { isSpectator: true } : {}),
+    };
+
+    const recipients = room.players.filter((p) => !p.isBot && p.socketId && p.connected);
+    if (recipients.length === 0) return;
+
+    if (this.broadcaster.sendRaw) {
+      const raw = JSON.stringify({ type: 'battle:horn', event });
+      for (const r of recipients) {
+        this.broadcaster.sendRaw(r.socketId!, raw);
+      }
+    } else if (this.broadcaster.sendBattleHorn) {
+      for (const r of recipients) {
+        this.broadcaster.sendBattleHorn(r.socketId!, event);
+      }
+    }
+  }
+
   setReady(socketId: string, ready: boolean, round?: number, buildVersion?: number): void {
     const ctx = this.getContext(socketId);
     if (!ctx) return;
@@ -1908,6 +2109,8 @@ export class RoomManager {
       aiDifficulty: p.isBot ? room.config.aiDifficulty : 'all_star',
       economyRankRatio: maxPts === minPts ? 0.5 : (p.totalPointsEarned - minPts) / ptsSpan,
       tacticalModule: p.selectedModule ?? null,
+      commanderOrder: cloneCommanderOrderConfig(p.commanderOrder),
+      allowManualOrder: !p.isBot && room.config.allowManualCommanderOrder !== false,
     }));
 
     // Determine if this battle is a guaranteed-final duel (both remaining sides die on 2nd-place loss)
@@ -2077,6 +2280,9 @@ export class RoomManager {
       ? room.sim.getPickupRadarHintFor(player.id)
       : undefined;
     const modStatus = player.aliveInMatch ? room.sim.getActiveModuleStatusFor(player.id) : undefined;
+    const orderState = player.aliveInMatch
+      ? room.sim.getCommanderOrderState(player.id)
+      : undefined;
 
     const prophetSig =
       hints && hints.length > 0
@@ -2088,8 +2294,11 @@ export class RoomManager {
       ? `${pickupRadarHint.kind}:${Math.round(pickupRadarHint.x)},${Math.round(pickupRadarHint.y)},${Math.round(pickupRadarHint.inSec * 2)}`
       : '';
     const modSig = modStatus ? `${modStatus.moduleId ?? ''}:${modStatus.consumed ? 1 : 0}` : '';
+    const orderSig = orderState
+      ? `${orderState.orderId}:${orderState.used ? 1 : 0}:${orderState.canManualTrigger ? 1 : 0}:${orderState.triggeredBy ?? ''}:${Math.ceil(orderState.activeRemainingSec * 2)}`
+      : '';
     const deathSig = selfDeathRecap ? `${selfDeathRecap.eliminatedAtSec}:${selfDeathRecap.cause}` : '';
-    const digest = `${room.round}|${selfIntentHint ?? ''}|${deathSig}|${prophetSig}|${radarSig}|${modSig}`;
+    const digest = `${room.round}|${selfIntentHint ?? ''}|${deathSig}|${prophetSig}|${radarSig}|${modSig}|${orderSig}`;
 
     if (!force && room.lastPrivateDigest.get(player.id) === digest) {
       return;
@@ -2105,6 +2314,7 @@ export class RoomManager {
       ...(modStatus
         ? { activeModule: modStatus.moduleId, activeModuleConsumed: modStatus.consumed }
         : {}),
+      ...(orderState ? { commanderOrder: orderState } : {}),
     };
     this.broadcaster.sendBattlePrivate(player.socketId, state);
   }
@@ -2239,6 +2449,13 @@ export class RoomManager {
           m.assistsTotal += st.assists;
           m.capturesTotal += st.captures;
           m.damageTotal += st.damageDealt;
+          m.wallsBrokenTotal += st.wallsBroken;
+          m.multiBounceKillsTotal += st.multiBounceKills;
+          if (st.selfKilled) m.selfSuicidesTotal++;
+          m.lowHpClutchTotal += st.lowHpClutchKills;
+          m.zoneControlSecTotal += st.zoneControlSec;
+          m.hazardImpactTotal += st.hazardImpact;
+          if (rank === 2) m.runnerUpRoundsTotal++;
           if (!room.config.respecChestForTeam && st.chests > 0) {
             m.respecCoupons += st.chests;
           }
@@ -2448,6 +2665,13 @@ export class RoomManager {
         p.assistsTotal += st.assists;
         p.capturesTotal += st.captures;
         p.damageTotal += st.damageDealt;
+        p.wallsBrokenTotal += st.wallsBroken;
+        p.multiBounceKillsTotal += st.multiBounceKills;
+        if (st.selfKilled) p.selfSuicidesTotal++;
+        p.lowHpClutchTotal += st.lowHpClutchKills;
+        p.zoneControlSecTotal += st.zoneControlSec;
+        p.hazardImpactTotal += st.hazardImpact;
+        if (rank === 2) p.runnerUpRoundsTotal++;
         p.respecCoupons += st.chests;
 
         const highlights: string[] = [];
@@ -2707,6 +2931,8 @@ export class RoomManager {
       room.phase = 'match_end';
       room.phaseEndsAt = 0;
       room.nextArena = undefined;
+      room.matchAwards = this.computeMatchAwards(room);
+      this.recordSeriesResult(room);
       for (const p of room.players) {
         p.rematchReady = false;
       }
@@ -2715,6 +2941,252 @@ export class RoomManager {
     } else {
       this.enterPrepPhase(room);
     }
+  }
+
+  private computeMatchAwards(room: Room): MatchFunAward[] {
+    const candidates: Array<{ priority: number; award: MatchFunAward }> = [];
+    const displayColor = (p: InternalPlayer): string =>
+      room.config.mode === 'team' && p.teamId !== null
+        ? (TEAM_META[p.teamId]?.color ?? p.color)
+        : p.color;
+
+    const pickMax = (
+      getter: (p: InternalPlayer) => number,
+      minThreshold: number,
+      filter?: (p: InternalPlayer) => boolean,
+    ): { player: InternalPlayer; value: number } | null => {
+      let best: InternalPlayer | null = null;
+      let bestVal = minThreshold - 1e-6;
+      for (const p of room.players) {
+        if (filter && !filter(p)) continue;
+        const v = getter(p);
+        if (v >= minThreshold && v > bestVal) {
+          bestVal = v;
+          best = p;
+        }
+      }
+      return best ? { player: best, value: bestVal } : null;
+    };
+
+    const miracle = pickMax((p) => p.lowHpClutchTotal, 1);
+    if (miracle) {
+      candidates.push({
+        priority: 100,
+        award: {
+          id: 'medical_miracle',
+          title: '医学奇迹',
+          subtitle: '残血或不屈绝境完成反杀',
+          playerId: miracle.player.id,
+          playerName: miracle.player.name,
+          color: displayColor(miracle.player),
+          metricText: `绝境反杀 ${miracle.value} 次`,
+        },
+      });
+    }
+
+    const suicide = pickMax((p) => p.selfSuicidesTotal, 1);
+    if (suicide) {
+      candidates.push({
+        priority: 95,
+        award: {
+          id: 'self_sabotage',
+          title: '我杀我自己',
+          subtitle: '反弹炮弹或高爆溅射乌龙出局',
+          playerId: suicide.player.id,
+          playerName: suicide.player.name,
+          color: displayColor(suicide.player),
+          metricText: `乌龙自毁 ${suicide.value} 次`,
+        },
+      });
+    }
+
+    const ricochet = pickMax((p) => p.multiBounceKillsTotal, 1);
+    if (ricochet) {
+      candidates.push({
+        priority: 90,
+        award: {
+          id: 'ricochet_phd',
+          title: '几何学博士',
+          subtitle: '全场最多多次折射击杀',
+          playerId: ricochet.player.id,
+          playerName: ricochet.player.name,
+          color: displayColor(ricochet.player),
+          metricText: `多跳折射杀 ${ricochet.value} 次`,
+        },
+      });
+    }
+
+    const hazard = pickMax((p) => p.hazardImpactTotal, 2);
+    if (hazard) {
+      candidates.push({
+        priority: 86,
+        award: {
+          id: 'hazard_mastermind',
+          title: '真正的幕后黑手',
+          subtitle: '借过载区或脆墙制造致命战果',
+          playerId: hazard.player.id,
+          playerName: hazard.player.name,
+          color: displayColor(hazard.player),
+          metricText: `机关战果 ${hazard.value} 次`,
+        },
+      });
+    }
+
+    const demo = pickMax((p) => p.wallsBrokenTotal, 3);
+    if (demo) {
+      candidates.push({
+        priority: 82,
+        award: {
+          id: 'demolition_chief',
+          title: '拆迁办主任',
+          subtitle: '全场破坏墙体段数最多',
+          playerId: demo.player.id,
+          playerName: demo.player.name,
+          color: displayColor(demo.player),
+          metricText: `累计拆墙 ${demo.value} 段`,
+        },
+      });
+    }
+
+    const puncher = pickMax((p) => p.capturesTotal, 4);
+    if (puncher) {
+      candidates.push({
+        priority: 78,
+        award: {
+          id: 'auto_puncher',
+          title: '全自动打卡机',
+          subtitle: '整场占领打卡点次数之最',
+          playerId: puncher.player.id,
+          playerName: puncher.player.name,
+          color: displayColor(puncher.player),
+          metricText: `累计打卡 ${puncher.value} 次`,
+        },
+      });
+    }
+
+    const alwaysSecond = pickMax(
+      (p) => p.runnerUpRoundsTotal,
+      3,
+      (p) => {
+        if (!room.champion) return true;
+        return room.champion.isTeam
+          ? `team_${p.teamId}` !== room.champion.id
+          : p.id !== room.champion.id;
+      },
+    );
+    if (alwaysSecond) {
+      candidates.push({
+        priority: 75,
+        award: {
+          id: 'always_second',
+          title: '就差一点',
+          subtitle: '多次斩获单轮第二却遗憾未夺冠',
+          playerId: alwaysSecond.player.id,
+          playerName: alwaysSecond.player.name,
+          color: displayColor(alwaysSecond.player),
+          metricText: `单轮亚军 ${alwaysSecond.value} 次`,
+        },
+      });
+    }
+
+    const landlord = pickMax((p) => p.zoneControlSecTotal, 12);
+    if (landlord) {
+      candidates.push({
+        priority: 70,
+        award: {
+          id: 'zone_landlord',
+          title: '迷宫房东',
+          subtitle: '占区读条驻留时间全场最长',
+          playerId: landlord.player.id,
+          playerName: landlord.player.name,
+          color: displayColor(landlord.player),
+          metricText: `累计控区 ${Math.round(landlord.value)}s`,
+        },
+      });
+    }
+
+    candidates.sort((a, b) => b.priority - a.priority);
+    const picked: MatchFunAward[] = [];
+    const awardedPlayers = new Set<string>();
+    // First pass: prefer distinct players so multiple participants get memorable awards
+    for (const c of candidates) {
+      if (picked.length >= 3) break;
+      if (awardedPlayers.has(c.award.playerId)) continue;
+      picked.push(c.award);
+      awardedPlayers.add(c.award.playerId);
+    }
+    // Second pass: fill up to 3 if fewer than 3 distinct winners qualified
+    for (const c of candidates) {
+      if (picked.length >= 3) break;
+      if (picked.some((a) => a.id === c.award.id)) continue;
+      picked.push(c.award);
+    }
+    return picked;
+  }
+
+  private recordSeriesResult(room: Room): void {
+    room.seriesMatchCount++;
+    const awardsByPlayer = new Map<string, number>();
+    for (const aw of room.matchAwards ?? []) {
+      awardsByPlayer.set(aw.playerId, (awardsByPlayer.get(aw.playerId) ?? 0) + 1);
+    }
+
+    if (room.config.mode === 'team') {
+      const activeTeamIds = new Set(
+        room.players.map((p) => p.teamId).filter((id): id is number => id !== null),
+      );
+      for (const tid of activeTeamIds) {
+        const team = room.teams.find((t) => t.teamId === tid);
+        if (!team) continue;
+        const key = `team_${tid}`;
+        const members = room.players.filter((p) => p.teamId === tid);
+        const teamKills = members.reduce((s, m) => s + m.killsTotal, 0);
+        const teamAwards = members.reduce((s, m) => s + (awardsByPlayer.get(m.id) ?? 0), 0);
+        const isWin = room.champion?.isTeam && room.champion.id === key ? 1 : 0;
+        const prev = room.seriesRecords.get(key);
+        room.seriesRecords.set(key, {
+          key,
+          name: team.name,
+          color: team.color,
+          isTeam: true,
+          wins: (prev?.wins ?? 0) + isWin,
+          matches: (prev?.matches ?? 0) + 1,
+          totalKills: (prev?.totalKills ?? 0) + teamKills,
+          awardsCount: (prev?.awardsCount ?? 0) + teamAwards,
+        });
+      }
+    } else {
+      for (const p of room.players) {
+        const key = p.id;
+        const isWin = !room.champion?.isTeam && room.champion?.id === p.id ? 1 : 0;
+        const prev = room.seriesRecords.get(key);
+        room.seriesRecords.set(key, {
+          key,
+          name: p.name,
+          color: p.color,
+          isTeam: false,
+          wins: (prev?.wins ?? 0) + isWin,
+          matches: (prev?.matches ?? 0) + 1,
+          totalKills: (prev?.totalKills ?? 0) + p.killsTotal,
+          awardsCount: (prev?.awardsCount ?? 0) + (awardsByPlayer.get(p.id) ?? 0),
+        });
+      }
+    }
+  }
+
+  private buildSeriesState(room: Room): SessionSeriesState | undefined {
+    if (room.seriesMatchCount <= 0) return undefined;
+    const leaderboard = Array.from(room.seriesRecords.values()).sort(
+      (a, b) =>
+        b.wins - a.wins ||
+        b.totalKills - a.totalKills ||
+        b.awardsCount - a.awardsCount ||
+        a.name.localeCompare(b.name),
+    );
+    return {
+      matchCount: room.seriesMatchCount,
+      leaderboard,
+    };
   }
 
   private buildPayloadFor(room: Room, viewer: InternalPlayer): RoomStatePayload {
@@ -2787,7 +3259,10 @@ export class RoomManager {
             isUnderdogOffer: Boolean(viewer.isUnderdogOffer),
           }
         : {}),
+      commanderOrder: cloneCommanderOrderConfig(viewer.commanderOrder),
     };
+
+    const series = this.buildSeriesState(room);
 
     return {
       roomCode: room.code,
@@ -2806,6 +3281,8 @@ export class RoomManager {
       nextArena: room.nextArena,
       lastRoundSummary: room.lastRoundSummary,
       champion: room.champion,
+      ...(room.matchAwards && room.matchAwards.length > 0 ? { matchAwards: room.matchAwards } : {}),
+      ...(series ? { series } : {}),
     };
   }
 

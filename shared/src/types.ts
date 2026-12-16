@@ -95,6 +95,7 @@ export interface RoomConfig {
   respecChestForTeam: boolean;
   teamCount: number; // 2, 3, or 4
   aiDifficulty: AiDifficulty;
+  allowManualCommanderOrder?: boolean;
 }
 
 export type RoomPhase = 'lobby' | 'prep' | 'battle' | 'round_end' | 'match_end';
@@ -149,6 +150,71 @@ export type TacticalModuleId =
   | 'underdog_aegis'
   | 'underdog_counter';
 
+export type CommanderOrderId = 'emergency_retreat' | 'all_out_contest' | 'focus_fire';
+
+export interface CommanderOrderConfig {
+  orderId: CommanderOrderId;
+  autoTrigger: boolean;
+}
+
+export interface CommanderOrderRuntimeSnap {
+  orderId: CommanderOrderId;
+  autoTrigger: boolean;
+  used: boolean;
+  activeRemainingSec: number;
+  triggeredBy?: 'manual' | 'auto';
+  canManualTrigger: boolean;
+}
+
+export type HornVariant = 'normal' | 'double' | 'glitch' | 'victory';
+
+export interface BattleHornEvent {
+  id: number;
+  playerId: string;
+  playerName: string;
+  color: string;
+  variant: HornVariant;
+  x?: number;
+  y?: number;
+  isSpectator?: boolean;
+}
+
+export type MatchFunAwardId =
+  | 'ricochet_phd'
+  | 'self_sabotage'
+  | 'demolition_chief'
+  | 'auto_puncher'
+  | 'medical_miracle'
+  | 'zone_landlord'
+  | 'always_second'
+  | 'hazard_mastermind';
+
+export interface MatchFunAward {
+  id: MatchFunAwardId;
+  title: string;
+  subtitle: string;
+  playerId: string;
+  playerName: string;
+  color: string;
+  metricText: string;
+}
+
+export interface SeriesRecordEntry {
+  key: string;
+  name: string;
+  color: string;
+  isTeam: boolean;
+  wins: number;
+  matches: number;
+  totalKills: number;
+  awardsCount: number;
+}
+
+export interface SessionSeriesState {
+  matchCount: number;
+  leaderboard: SeriesRecordEntry[];
+}
+
 export interface PlayerPrivateState {
   attributes: Attributes;
   lockedAttributes: Attributes;
@@ -166,6 +232,7 @@ export interface PlayerPrivateState {
   offeredModules?: TacticalModuleId[];
   selectedModule?: TacticalModuleId | null;
   isUnderdogOffer?: boolean;
+  commanderOrder?: CommanderOrderConfig;
 }
 
 export interface TeamPublicState {
@@ -235,6 +302,8 @@ export interface RoomStatePayload {
     name: string;
     color: string;
   };
+  matchAwards?: MatchFunAward[];
+  series?: SessionSeriesState;
 }
 
 export interface WallSegment {
@@ -380,6 +449,7 @@ export interface TankSnap {
   boosted?: boolean;
   pulseCoreArmed?: boolean;
   resupplyBuffActive?: boolean;
+  activeOrder?: CommanderOrderId;
 }
 
 export interface BulletSnap {
@@ -437,6 +507,7 @@ export interface TurretSnap {
   hp: number;
   maxHp: number;
   color: string;
+  lifeRatio?: number;
 }
 
 export interface GoldenWarningSnap {
@@ -518,7 +589,8 @@ export type VfxType =
   | 'fragile_crack'
   | 'portal_warp'
   | 'pickup_collect'
-  | 'pulse_clear';
+  | 'pulse_clear'
+  | 'commander_order';
 
 export interface VfxEvent {
   id: number;
@@ -557,7 +629,7 @@ export interface KillFeedItem {
   id: number;
   text: string;
   color: string;
-  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard' | 'pickup';
+  kind?: 'kill' | 'capture' | 'chest' | 'poison' | 'golden_spawn' | 'hazard' | 'pickup' | 'order';
   actorId?: string;
   targetId?: string;
   cause?: KillCause;
@@ -597,6 +669,7 @@ export interface BattlePrivateState {
   pickupRadarHint?: TacticalPickupWarningSnap;
   activeModule?: TacticalModuleId | null;
   activeModuleConsumed?: boolean;
+  commanderOrder?: CommanderOrderRuntimeSnap;
 }
 
 export interface BattleSnapshot {

@@ -1,12 +1,14 @@
 import { performance } from 'node:perf_hooks';
 import {
   AI_PERSONA_LIST,
+  COMMANDER_ORDER_ORDER,
   DEFAULT_ATTRIBUTES,
   getArenaRuleConfig,
   MAZES,
   TANK_COLORS,
 } from '@tank-war/shared';
 import { BattleSimulation, type SimParticipant } from './engine/simulation.js';
+import { RoomManager } from './roomManager.js';
 
 function pct(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -60,6 +62,11 @@ function runPerfBench() {
         aiDifficulty: 'all_star',
         economyRankRatio: i / 7,
         tacticalModule: i === 0 ? 'pickup_radar' : i === 1 ? 'opening_aegis' : 'last_stand_surge',
+        commanderOrder: {
+          orderId: COMMANDER_ORDER_ORDER[i % COMMANDER_ORDER_ORDER.length],
+          autoTrigger: true,
+        },
+        allowManualOrder: true,
       };
     });
 
@@ -83,7 +90,11 @@ function runPerfBench() {
         const death = sim.getDeathRecapFor(p.id)?.eliminatedAtSec ?? '';
         const radar = sim.getPickupRadarHintFor(p.id);
         const mod = sim.getActiveModuleStatusFor(p.id);
-        const digest = `${hint}|${death}|${radar ? `${radar.x},${Math.round(radar.inSec * 2)}` : ''}|${mod ? `${mod.moduleId}:${mod.consumed}` : ''}`;
+        const ord = sim.getCommanderOrderState(p.id);
+        const ordSig = ord
+          ? `${ord.orderId}:${ord.used ? 1 : 0}:${Math.ceil(ord.activeRemainingSec * 2)}`
+          : '';
+        const digest = `${hint}|${death}|${radar ? `${radar.x},${Math.round(radar.inSec * 2)}` : ''}|${mod ? `${mod.moduleId}:${mod.consumed}` : ''}|${ordSig}`;
         if (lastPrivDigest.get(p.id) !== digest) {
           lastPrivDigest.set(p.id, digest);
           privatePushCount++;
@@ -140,6 +151,37 @@ function runPerfBench() {
     `battle:private 差分推送率: ${(privatePushCount / Math.max(1, totalTicks * 8) * 100).toFixed(2)}% (对比 v1.1.1 个性化率 99.84%)`,
   );
   console.log(`疑似不可恢复卡死次数: ${stuckIncidents}`);
+
+  // Fast-Forward Bots synchronous stress benchmark (Report §10.6 Cloudflare DO budget check)
+  const ffTimes: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const rm = new RoomManager({
+      sendRoomState() {},
+      sendBattleSnapshot() {},
+      sendBattlePrivate() {},
+      sendRaw() {},
+      sendError() {},
+    });
+    const created = rm.createQuickSoloRoom(`ff_${i}`, 'SpecHost', 5, 'ffa', undefined, i % 2 === 0 ? 'classic' : 'turbo');
+    if (!created) continue;
+    rm.startMatch(`ff_${i}`);
+    // Mark human eliminated so fastForwardBots resolves the ENTIRE remaining 5-bot match synchronously
+    const internal = rm as unknown as {
+      rooms: Map<string, { players: Array<{ id: string; aliveInMatch: boolean; commanderHp: number }> }>;
+    };
+    const r = internal.rooms.get(created.roomCode)!;
+    r.players[0].aliveInMatch = false;
+    r.players[0].commanderHp = 0;
+
+    const t0 = performance.now();
+    rm.fastForwardBots(`ff_${i}`);
+    ffTimes.push(performance.now() - t0);
+    rm.detachSocket(`ff_${i}`, true);
+  }
+  ffTimes.sort((a, b) => a - b);
+  console.log(
+    `fastForwardBots() 整场同步快进 (${ffTimes.length}场, 5 Bot 全机关): avg=${avg(ffTimes).toFixed(1)}ms | max=${(ffTimes[ffTimes.length - 1] ?? 0).toFixed(1)}ms`,
+  );
 }
 
 runPerfBench();

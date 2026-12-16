@@ -414,6 +414,31 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 </div>
               </div>
 
+              <div>
+                <label className="field-label">战中指挥官底牌</label>
+                <div className="pill-group">
+                  <button
+                    className="capsule-btn"
+                    aria-pressed={room.config.allowManualCommanderOrder !== false}
+                    onClick={() => onUpdateConfig({ allowManualCommanderOrder: true })}
+                  >
+                    手动 + 自动兜底
+                  </button>
+                  <button
+                    className="capsule-btn"
+                    aria-pressed={room.config.allowManualCommanderOrder === false}
+                    onClick={() => onUpdateConfig({ allowManualCommanderOrder: false })}
+                  >
+                    仅自动触发（竞技）
+                  </button>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                  {room.config.allowManualCommanderOrder === false
+                    ? '每轮仅按整备期设定的条件自动触发 1 次，零手速差异'
+                    : '战中可随时按 Q / 按钮手动发动 1 次，未按时满足危急条件自动兜底'}
+                </div>
+              </div>
+
               {room.config.mode === 'team' && (
                 <div>
                   <label className="field-label">洗点宝箱归属</label>
@@ -453,6 +478,12 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   <span>AI 强度</span>
                   <strong>
                     {AI_DIFFICULTY_META[room.config.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY].name}
+                  </strong>
+                </div>
+                <div className="readonly-rule-cell">
+                  <span>指挥官底牌</span>
+                  <strong>
+                    {room.config.allowManualCommanderOrder === false ? '仅自动触发' : '手动 + 自动兜底'}
                   </strong>
                 </div>
                 {room.config.mode === 'team' && (

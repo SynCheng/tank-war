@@ -11,6 +11,12 @@ import {
   type BulletSubEvent,
   type CheckpointSnap,
   type ChestSnap,
+  cloneCommanderOrderConfig,
+  COMMANDER_ORDER_DURATION_SEC,
+  COMMANDER_ORDER_META,
+  type CommanderOrderConfig,
+  type CommanderOrderId,
+  type CommanderOrderRuntimeSnap,
   type ComputedTankStats,
   computeTankStats,
   type FinalKillTrace,
@@ -76,6 +82,8 @@ export interface SimParticipant {
   aiDifficulty?: AiDifficulty;
   economyRankRatio?: number;
   tacticalModule?: TacticalModuleId | null;
+  commanderOrder?: CommanderOrderConfig;
+  allowManualOrder?: boolean;
 }
 
 interface TankEntity {
@@ -134,6 +142,14 @@ interface TankEntity {
   tacticalModule: TacticalModuleId | null;
   tacticalModuleConsumed: boolean;
   lastStandSurgeTimer: number;
+  commanderOrderId: CommanderOrderId;
+  commanderAutoTrigger: boolean;
+  commanderAllowManual: boolean;
+  commanderOrderUsed: boolean;
+  commanderOrderTimer: number;
+  commanderOrderTriggeredBy?: 'manual' | 'auto';
+  commanderFocusTargetId: string | null;
+  pendingManualOrder: boolean;
   slowTimer: number;
   slowFactor: number; // e.g. 0.25 means -25% speed
   reloadSlowTimer: number;
@@ -170,6 +186,11 @@ interface TankEntity {
   damageDealt: number;
   wallsBroken: number;
   teamAssistCaptures: number;
+  multiBounceKillsThisRound: number;
+  lowHpClutchKillsThisRound: number;
+  zoneControlSecThisRound: number;
+  hazardImpactThisRound: number;
+  lastFragileBreakAt: number;
   selfKilled: boolean;
   deathCause?: KillCause;
   bastionTriggered: boolean;
@@ -266,6 +287,8 @@ interface TurretEntity {
   maxHp: number;
   fireCooldown: number;
   damage: number;
+  lifeRemaining: number;
+  maxLife: number;
 }
 
 interface CheckpointEntity {
@@ -308,6 +331,7 @@ interface OverloadZoneEntity {
   phase: OverloadZonePhase;
   dwellSec: number;
   timerSec: number;
+  lastTriggererId: string | null;
 }
 
 export interface BattleResult {
@@ -325,6 +349,10 @@ export interface BattleResult {
       damageDealt: number;
       wallsBroken: number;
       teamAssistCaptures: number;
+      multiBounceKills: number;
+      lowHpClutchKills: number;
+      zoneControlSec: number;
+      hazardImpact: number;
       selfKilled: boolean;
       deathCause?: KillCause;
       bastionTriggered: boolean;
@@ -448,6 +476,7 @@ export class BattleSimulation {
         phase: 'idle',
         dwellSec: 0,
         timerSec: 0,
+        lastTriggererId: null,
       });
     }
 
@@ -466,6 +495,7 @@ export class BattleSimulation {
       const stats = computeTankStats(p.attributes);
       const aiDifficulty: AiDifficulty = p.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY;
       const selectedMod: TacticalModuleId | null = p.tacticalModule ?? null;
+      const orderCfg = cloneCommanderOrderConfig(p.commanderOrder);
       const initTempShield =
         selectedMod === 'underdog_aegis' ? 26 : selectedMod === 'opening_aegis' ? 18 : 0;
       const initTempShieldSec =
@@ -521,6 +551,14 @@ export class BattleSimulation {
         tacticalModule: selectedMod,
         tacticalModuleConsumed: selectedMod === 'opening_aegis' || selectedMod === 'underdog_aegis',
         lastStandSurgeTimer: 0,
+        commanderOrderId: orderCfg.orderId,
+        commanderAutoTrigger: orderCfg.autoTrigger,
+        commanderAllowManual: p.allowManualOrder !== false,
+        commanderOrderUsed: false,
+        commanderOrderTimer: 0,
+        commanderOrderTriggeredBy: undefined,
+        commanderFocusTargetId: null,
+        pendingManualOrder: false,
         slowTimer: 0,
         slowFactor: 0,
         reloadSlowTimer: 0,
@@ -553,6 +591,11 @@ export class BattleSimulation {
         damageDealt: 0,
         wallsBroken: 0,
         teamAssistCaptures: 0,
+        multiBounceKillsThisRound: 0,
+        lowHpClutchKillsThisRound: 0,
+        zoneControlSecThisRound: 0,
+        hazardImpactThisRound: 0,
+        lastFragileBreakAt: -99,
         selfKilled: false,
         deathCause: undefined,
         bastionTriggered: false,
@@ -1134,6 +1177,12 @@ export class BattleSimulation {
         actorId: tank.id,
       });
     }
+    if (tank.commanderOrderTimer > 0) {
+      tank.commanderOrderTimer = Math.max(0, tank.commanderOrderTimer - dt);
+      if (tank.commanderOrderTimer <= 0) {
+        tank.commanderFocusTargetId = null;
+      }
+    }
     if (tank.pulseCoreTimer > 0) {
       tank.pulseCoreTimer = Math.max(0, tank.pulseCoreTimer - dt);
       if (tank.pulseCoreTimer > 0) {
@@ -1257,7 +1306,8 @@ export class BattleSimulation {
         tank.turretCooldown -= dt;
         const atJunction = this.pathfinder.getCellExitCount(tank.x, tank.y) >= 3;
         if (tank.turretCooldown <= 0 && (atJunction || tank.turretCooldown <= -1.8)) {
-          const maxHp = Math.round(60 * tank.stats.gadgetPowerMult);
+          const maxHp = Math.round(GAME_CONSTANTS.MINI_TURRET_BASE_HP * tank.stats.gadgetPowerMult);
+          const maxLife = GAME_CONSTANTS.MINI_TURRET_LIFETIME_SEC;
           this.turrets.push({
             id: this.nextEventId++,
             ownerId: tank.id,
@@ -1271,6 +1321,8 @@ export class BattleSimulation {
             maxHp,
             fireCooldown: 0.5,
             damage: 13 * tank.stats.gadgetPowerMult,
+            lifeRemaining: maxLife,
+            maxLife,
           });
           this.emitVfx('turret_deploy', tank.x, tank.y, {
             color: tank.color,
@@ -1278,7 +1330,7 @@ export class BattleSimulation {
             actorId: tank.id,
           });
           this.recordPublicClue(tank.id, '迷你哨戒');
-          tank.turretCooldown = 12.0 * tank.stats.gadgetCdMult;
+          tank.turretCooldown = 14.0 * tank.stats.gadgetCdMult;
         }
       }
     }
@@ -1639,6 +1691,142 @@ export class BattleSimulation {
     return best;
   }
 
+  requestCommanderOrder(playerId: string): { ok: boolean; reason?: string } {
+    if (this.finished) return { ok: false, reason: '本轮战斗已结束' };
+    const tank = this.tankById.get(playerId);
+    if (!tank) return { ok: false, reason: '未参与本轮战斗' };
+    if (!tank.alive) return { ok: false, reason: '战车已阵亡，无法下达指令' };
+    if (!tank.commanderAllowManual) {
+      return { ok: false, reason: '本房间已设为仅自动触发指挥官底牌' };
+    }
+    if (tank.commanderOrderUsed || tank.pendingManualOrder) {
+      return { ok: false, reason: '本轮指挥官底牌已使用' };
+    }
+    tank.pendingManualOrder = true;
+    // Apply smoothly in the next AI macro decision window (<= 80ms)
+    tank.macroTimer = Math.min(tank.macroTimer, 0.08);
+    return { ok: true };
+  }
+
+  getCommanderOrderState(playerId: string): CommanderOrderRuntimeSnap | undefined {
+    const tank = this.tankById.get(playerId);
+    if (!tank) return undefined;
+    return {
+      orderId: tank.commanderOrderId,
+      autoTrigger: tank.commanderAutoTrigger,
+      used: tank.commanderOrderUsed || tank.pendingManualOrder,
+      activeRemainingSec: Math.round(tank.commanderOrderTimer * 10) / 10,
+      triggeredBy: tank.commanderOrderTriggeredBy,
+      canManualTrigger:
+        !this.finished &&
+        tank.alive &&
+        tank.commanderAllowManual &&
+        !tank.commanderOrderUsed &&
+        !tank.pendingManualOrder,
+    };
+  }
+
+  getTankPositionFor(playerId: string): { x: number; y: number; alive: boolean } | undefined {
+    const tank = this.tankById.get(playerId);
+    if (!tank) return undefined;
+    return {
+      x: Math.round(tank.x * 10) / 10,
+      y: Math.round(tank.y * 10) / 10,
+      alive: tank.alive,
+    };
+  }
+
+  private shouldAutoTriggerCommanderOrder(
+    tank: TankEntity,
+    visibleEnemies: TankEntity[],
+    primaryEnemy: TankEntity | null,
+  ): boolean {
+    const hpRatio = tank.hp / Math.max(1, tank.maxHp);
+    if (tank.commanderOrderId === 'emergency_retreat') {
+      if (hpRatio <= 0.35 && visibleEnemies.length > 0) return true;
+      if (hpRatio <= 0.65 && this.overloadZones.length > 0) {
+        for (const oz of this.overloadZones) {
+          if (dist(tank.x, tank.y, oz.x, oz.y) <= oz.radius + tank.effectiveRadius * 0.5) {
+            if (
+              oz.phase === 'warning' ||
+              (oz.phase === 'charging' && OVERLOAD_ZONE_CONSTANTS.DWELL_SEC - oz.dwellSec <= 0.6)
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+
+    if (tank.commanderOrderId === 'all_out_contest') {
+      if (hpRatio <= 0.3) return false;
+      const activePickup = this.tacticalPickups.getActivePickup();
+      if (activePickup && dist(tank.x, tank.y, activePickup.x, activePickup.y) <= 260) {
+        return true;
+      }
+      for (const cp of this.checkpoints) {
+        if (cp.kind === 'golden' && dist(tank.x, tank.y, cp.x, cp.y) <= 220) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    if (tank.commanderOrderId === 'focus_fire') {
+      if (tank.ammo < 1 || !primaryEnemy) return false;
+      const d = dist(tank.x, tank.y, primaryEnemy.x, primaryEnemy.y);
+      if (d > 210) return false;
+      const enemyLowHp = primaryEnemy.hp / Math.max(1, primaryEnemy.maxHp) <= 0.45;
+      const enemyCapping = this.checkpoints.some(
+        (cp) => dist(primaryEnemy.x, primaryEnemy.y, cp.x, cp.y) <= cp.radius + 8,
+      );
+      return enemyLowHp || enemyCapping;
+    }
+
+    return false;
+  }
+
+  private activateCommanderOrder(
+    tank: TankEntity,
+    triggeredBy: 'manual' | 'auto',
+    visibleEnemies: TankEntity[],
+    primaryEnemy: TankEntity | null,
+  ): void {
+    tank.commanderOrderUsed = true;
+    tank.pendingManualOrder = false;
+    tank.commanderOrderTimer = COMMANDER_ORDER_DURATION_SEC;
+    tank.commanderOrderTriggeredBy = triggeredBy;
+
+    if (tank.commanderOrderId === 'focus_fire') {
+      let bestFocus: TankEntity | null = primaryEnemy;
+      if (!bestFocus && visibleEnemies.length > 0) {
+        bestFocus = [...visibleEnemies].sort(
+          (a, b) => a.hp / Math.max(1, a.maxHp) - b.hp / Math.max(1, b.maxHp),
+        )[0];
+      }
+      tank.commanderFocusTargetId = bestFocus ? bestFocus.id : null;
+    } else {
+      tank.commanderFocusTargetId = null;
+    }
+
+    const meta = COMMANDER_ORDER_META[tank.commanderOrderId];
+    this.emitVfx('commander_order', tank.x, tank.y, {
+      radius: 42,
+      color: meta.color,
+      text: `指令·${meta.name}`,
+      actorId: tank.id,
+    });
+    this.addFeed(
+      `${tank.name} ${triggeredBy === 'manual' ? '下达' : '自动启动'}【${meta.name}】`,
+      meta.color,
+      {
+        kind: 'order',
+        actorId: tank.id,
+      },
+    );
+  }
+
   private updateTankAI(tank: TankEntity, dt: number): void {
     const isLowHp = tank.hp / tank.maxHp < 0.3;
     const lowReaction = tank.strategy.lowHpReaction;
@@ -1646,7 +1834,17 @@ export class BattleSimulation {
     const stance = tank.strategy.engageStance;
 
     const { enemies: visibleEnemies, losCache } = this.getVisibleEnemies(tank);
-    const primaryEnemy = this.selectTargetEnemy(tank, visibleEnemies, losCache);
+    let primaryEnemy = this.selectTargetEnemy(tank, visibleEnemies, losCache);
+    if (tank.commanderOrderTimer > 0 && tank.commanderOrderId === 'focus_fire') {
+      const locked = tank.commanderFocusTargetId
+        ? visibleEnemies.find((e) => e.id === tank.commanderFocusTargetId) ?? null
+        : null;
+      if (locked) {
+        primaryEnemy = locked;
+      } else if (primaryEnemy) {
+        tank.commanderFocusTargetId = primaryEnemy.id;
+      }
+    }
     tank.targetEnemyId = primaryEnemy ? primaryEnemy.id : null;
 
     // Recent memory of a last-seen enemy (for tactical investigation without omniscient wallhack)
@@ -1666,6 +1864,28 @@ export class BattleSimulation {
     if (tank.macroTimer <= 0) {
       const baseMacro = AI_DIFFICULTY_META[tank.aiDifficulty].macroInterval;
       tank.macroTimer = baseMacro * (0.88 + Math.random() * 0.24);
+
+      if (!tank.commanderOrderUsed && !this.finished) {
+        if (tank.pendingManualOrder) {
+          this.activateCommanderOrder(tank, 'manual', visibleEnemies, primaryEnemy);
+        } else if (
+          tank.commanderAutoTrigger &&
+          this.elapsedSec >= 1.5 &&
+          this.shouldAutoTriggerCommanderOrder(tank, visibleEnemies, primaryEnemy)
+        ) {
+          this.activateCommanderOrder(tank, 'auto', visibleEnemies, primaryEnemy);
+        }
+      }
+
+      const activeOrder: CommanderOrderId | null =
+        tank.commanderOrderTimer > 0 ? tank.commanderOrderId : null;
+      if (activeOrder === 'focus_fire' && tank.commanderFocusTargetId) {
+        const locked = visibleEnemies.find((e) => e.id === tank.commanderFocusTargetId);
+        if (locked) {
+          primaryEnemy = locked;
+          tank.targetEnemyId = locked.id;
+        }
+      }
 
       interface MacroOption {
         pos: Vec2;
@@ -1734,12 +1954,15 @@ export class BattleSimulation {
         }
       }
 
+      const contestBoost = activeOrder === 'all_out_contest' ? 240 : 0;
+      const retreatPenalty = activeOrder === 'emergency_retreat' ? 240 : 0;
+
       // Active Checkpoints (maze path-distance & ETA-aware evaluation)
       const poisonShrinkRate = this.poisonMaxRadius / 30;
       for (const cp of this.checkpoints) {
         const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, cp.x, cp.y, riskWeight);
         if (!Number.isFinite(d)) continue;
-        let weight = cp.kind === 'golden' ? 430 : 285;
+        let weight = (cp.kind === 'golden' ? 430 : 285) + contestBoost - retreatPenalty;
         if (goal === 'capture') weight *= 1.55;
         else if (goal === 'treasure' && cp.kind === 'golden') weight *= 1.65;
         else if (goal === 'hunt') weight *= 0.65;
@@ -1836,7 +2059,7 @@ export class BattleSimulation {
         );
         if (Number.isFinite(d)) {
           const hpRatioNow = tank.hp / Math.max(1, tank.maxHp);
-          let weight = 460;
+          let weight = 460 + contestBoost - retreatPenalty;
           if (goal === 'capture' || goal === 'balanced') weight += 75;
           if (activePickup.kind === 'overload_shield' && hpRatioNow < 0.65) weight += 110;
           if (activePickup.kind === 'emergency_resupply' && tank.ammo <= 1) weight += 120;
@@ -1885,7 +2108,7 @@ export class BattleSimulation {
       for (const ch of this.chests) {
         const d = this.pathfinder.estimatePathDistance(tank.x, tank.y, ch.x, ch.y, riskWeight);
         if (!Number.isFinite(d)) continue;
-        let weight = 360;
+        let weight = 360 + (activeOrder === 'all_out_contest' ? 180 : 0) - retreatPenalty;
         if (goal === 'treasure') weight = 620;
         else if (goal === 'balanced') weight = 380;
         options.push({ pos: { x: ch.x, y: ch.y }, score: weight - d * 0.45, intent: '奔袭洗点宝箱' });
@@ -2042,6 +2265,40 @@ export class BattleSimulation {
         }
       }
 
+      // Commander Order macro override options (3s tactical window)
+      if (activeOrder === 'emergency_retreat') {
+        const threatRef =
+          primaryEnemy ??
+          (this.overloadZones.length > 0
+            ? [...this.overloadZones].sort(
+                (a, b) => dist(tank.x, tank.y, a.x, a.y) - dist(tank.x, tank.y, b.x, b.y),
+              )[0]
+            : null);
+        const retreatPos = threatRef
+          ? this.pickTacticalRetreatPos(tank, threatRef, true, 265)
+          : { x: this.poisonCenterX, y: this.poisonCenterY };
+        options.push({
+          pos: retreatPos,
+          score: 920,
+          intent: '指令·紧急撤离',
+        });
+      } else if (activeOrder === 'focus_fire' && primaryEnemy) {
+        const dFocus = this.pathfinder.estimatePathDistance(
+          tank.x,
+          tank.y,
+          primaryEnemy.x,
+          primaryEnemy.y,
+          riskWeight * 0.7,
+        );
+        if (Number.isFinite(dFocus)) {
+          options.push({
+            pos: { x: primaryEnemy.x, y: primaryEnemy.y },
+            score: 680 - dFocus * 0.16,
+            intent: `指令·集火 ${primaryEnemy.name}`,
+          });
+        }
+      }
+
       // Tactical patrol when no visible enemies or high-priority objectives
       if (
         !tank.patrolPos ||
@@ -2098,8 +2355,18 @@ export class BattleSimulation {
     primaryEnemy: TankEntity | null,
     dt: number,
   ): void {
-    // Fast path when no enemies are visible: align turret to hull without allocating ray targets
-    if (visibleEnemies.length === 0) {
+    // Find visible enemy mini-turrets within 240px so AI actively clears threatening turrets
+    const nearbyEnemyTurrets: TurretEntity[] = [];
+    for (const tr of this.turrets) {
+      if (tr.ownerId === tank.id) continue;
+      if (this.mode === 'team' && tr.teamId !== null && tr.teamId === tank.teamId) continue;
+      if (dist(tank.x, tank.y, tr.x, tr.y) <= 240) {
+        nearbyEnemyTurrets.push(tr);
+      }
+    }
+
+    // Fast path when no enemies or enemy turrets are visible: align turret to hull without allocating ray targets
+    if (visibleEnemies.length === 0 && nearbyEnemyTurrets.length === 0) {
       const turretTurnRate = tank.stats.turnSpeed * 2.1;
       const diff = angleDiff(tank.turretAngle, tank.angle);
       tank.turretAngle = normalizeAngle(
@@ -2323,6 +2590,33 @@ export class BattleSimulation {
       }
     }
 
+    // D) Enemy Mini-Turret Clearing: only clear enemy turrets when no enemy tank shot exists
+    // (prevents turrets from acting as an ammo-draining taunt decoy during live tank duels)
+    if (chosenAngle === null && nearbyEnemyTurrets.length > 0 && (tank.ammo >= 2 || visibleEnemies.length === 0)) {
+      for (const tr of nearbyEnemyTurrets) {
+        const dTr = dist(tank.x, tank.y, tr.x, tr.y);
+        if (dTr > 205) continue;
+        if (
+          !hasLineOfSight(
+            tank.x,
+            tank.y,
+            tr.x,
+            tr.y,
+            this.maze.walls,
+            this.destroyedWalls,
+            WALL_HALF,
+          )
+        ) {
+          continue;
+        }
+        const trPrio = 140 - dTr * 0.25;
+        if (trPrio > bestShotPriority) {
+          bestShotPriority = trPrio;
+          chosenAngle = Math.atan2(tr.y - tank.y, tr.x - tank.x);
+        }
+      }
+    }
+
     // Smoothly rotate turret toward chosenAngle (or body angle if no target)
     const desiredTurret =
       chosenAngle !== null
@@ -2349,7 +2643,9 @@ export class BattleSimulation {
     // fires freely in close self-defense, to finish low-HP foes, or to interrupt cappers,
     // while holding long-range or multi-enemy exposed shots.
     let stealthHold = false;
-    if (stance === 'stealth' && primaryEnemy) {
+    const focusFireActive =
+      tank.commanderOrderTimer > 0 && tank.commanderOrderId === 'focus_fire';
+    if (stance === 'stealth' && primaryEnemy && !focusFireActive) {
       const targetCapping = this.checkpoints.some(
         (cp) => dist(primaryEnemy.x, primaryEnemy.y, cp.x, cp.y) <= cp.radius + 8,
       );
@@ -3050,7 +3346,8 @@ export class BattleSimulation {
             !(this.mode === 'team' && b.teamId !== null && b.teamId === hitTank.teamId)
           ) {
             hitTank.orbitShieldReady = false;
-            hitTank.orbitShieldCooldown = 8.0 * hitTank.stats.gadgetCdMult;
+            hitTank.orbitShieldCooldown =
+              GAME_CONSTANTS.ORBIT_SHIELD_BASE_CD_SEC * hitTank.stats.gadgetCdMult;
             hitTank.badgeMetrics.orbitBlocks++;
             this.recordPublicClue(hitTank.id, '旋转能量盾');
             this.emitVfx('shield_block', hitTank.x, hitTank.y, {
@@ -3212,7 +3509,10 @@ export class BattleSimulation {
                 this.destroyedWalls.add(wallHit.wall.id);
                 this.pathfinder.openWall(wallHit.wall.id);
                 const shooter = this.tankById.get(b.ownerId);
-                if (shooter) shooter.wallsBroken++;
+                if (shooter) {
+                  shooter.wallsBroken++;
+                  shooter.lastFragileBreakAt = this.elapsedSec;
+                }
                 this.pendingBulletEvents.push({
                   bulletId: b.id,
                   subT: Math.round(wallSubT * 1000) / 1000,
@@ -3543,6 +3843,15 @@ export class BattleSimulation {
 
     // 2. Update mini sentry turrets (iterate over snapshot for defensive safety)
     for (const tr of [...this.turrets]) {
+      tr.lifeRemaining -= dt;
+      if (tr.lifeRemaining <= 0) {
+        const idx = this.turrets.findIndex((item) => item.id === tr.id);
+        if (idx >= 0) {
+          this.turrets.splice(idx, 1);
+          this.emitVfx('ricochet', tr.x, tr.y, { color: tr.color, text: '炮台到期' });
+        }
+        continue;
+      }
       if (tr.fireCooldown > 0) tr.fireCooldown = Math.max(0, tr.fireCooldown - dt);
       let nearestEnemy: TankEntity | null = null;
       let nearestDist = 215;
@@ -3881,6 +4190,15 @@ export class BattleSimulation {
         );
       } else if (attacker) {
         attacker.killsThisRound++;
+        if (bounces >= 2) {
+          attacker.multiBounceKillsThisRound++;
+        }
+        if (attacker.alive && (attacker.hp / Math.max(1, attacker.maxHp) <= 0.25 || attacker.bastionTriggered)) {
+          attacker.lowHpClutchKillsThisRound++;
+        }
+        if (this.elapsedSec - attacker.lastFragileBreakAt <= 4.0) {
+          attacker.hazardImpactThisRound++;
+        }
         if (attacker.bastionTriggered) {
           attacker.badgeMetrics.bastionPostKills++;
         }
@@ -4071,6 +4389,9 @@ export class BattleSimulation {
         const capSpeed =
           (fastestTank.stats.captureSpeedMult * teamBonus) / GAME_CONSTANTS.BASE_CAPTURE_TIME;
         cp.progress = Math.min(1, cp.progress + capSpeed * dt);
+        for (const tIn of tanksIn) {
+          tIn.zoneControlSecThisRound += dt;
+        }
         this.lastCombatOrCapSec = this.elapsedSec;
 
         if (cp.progress >= 1) {
@@ -4278,10 +4599,12 @@ export class BattleSimulation {
 
     for (const zone of this.overloadZones) {
       let occupied = false;
+      let occupierId: string | null = null;
       for (const tank of this.tanks) {
         if (!tank.alive) continue;
         if (dist(tank.x, tank.y, zone.x, zone.y) <= zone.radius) {
           occupied = true;
+          occupierId = tank.id;
           break;
         }
       }
@@ -4290,10 +4613,12 @@ export class BattleSimulation {
         if (occupied) {
           zone.phase = 'charging';
           zone.dwellSec = dt;
+          zone.lastTriggererId = occupierId;
         }
       } else if (zone.phase === 'charging') {
         if (occupied) {
           zone.dwellSec += dt;
+          if (occupierId) zone.lastTriggererId = occupierId;
           if (zone.dwellSec >= OVERLOAD_ZONE_CONSTANTS.DWELL_SEC) {
             zone.dwellSec = OVERLOAD_ZONE_CONSTANTS.DWELL_SEC;
             zone.phase = 'warning';
@@ -4303,6 +4628,7 @@ export class BattleSimulation {
           zone.dwellSec = Math.max(0, zone.dwellSec - dt * OVERLOAD_ZONE_CONSTANTS.DECAY_RATE);
           if (zone.dwellSec <= 0) {
             zone.phase = 'idle';
+            zone.lastTriggererId = null;
           }
         }
       } else if (zone.phase === 'warning') {
@@ -4315,9 +4641,13 @@ export class BattleSimulation {
             color: '#EA580C',
             text: `过载 -${OVERLOAD_ZONE_CONSTANTS.DAMAGE}`,
           });
+          const triggerer = zone.lastTriggererId ? this.tankById.get(zone.lastTriggererId) : undefined;
           for (const tank of this.tanks) {
             if (!tank.alive) continue;
             if (dist(tank.x, tank.y, zone.x, zone.y) <= zone.radius + tank.effectiveRadius * 0.45) {
+              if (triggerer && triggerer.id !== tank.id && !this.areAllies(triggerer, tank)) {
+                triggerer.hazardImpactThisRound++;
+              }
               let hazardDmg: number = OVERLOAD_ZONE_CONSTANTS.DAMAGE;
               if (tank.tacticalModule === 'overload_insulation' && !tank.tacticalModuleConsumed) {
                 tank.tacticalModuleConsumed = true;
@@ -4411,6 +4741,10 @@ export class BattleSimulation {
           damageDealt: Math.round(t.damageDealt),
           wallsBroken: t.wallsBroken,
           teamAssistCaptures: t.teamAssistCaptures,
+          multiBounceKills: t.multiBounceKillsThisRound,
+          lowHpClutchKills: t.lowHpClutchKillsThisRound,
+          zoneControlSec: Math.round(t.zoneControlSecThisRound * 10) / 10,
+          hazardImpact: t.hazardImpactThisRound,
           selfKilled: t.selfKilled,
           deathCause: t.deathCause,
           bastionTriggered: t.bastionTriggered,
@@ -4483,6 +4817,7 @@ export class BattleSimulation {
       ...(this.arenaEvents.isBoosted(t.id) ? { boosted: true } : {}),
       ...(t.pulseCoreTimer > 0 ? { pulseCoreArmed: true } : {}),
       ...(t.resupplyBuffTimer > 0 ? { resupplyBuffActive: true } : {}),
+      ...(t.alive && t.commanderOrderTimer > 0 ? { activeOrder: t.commanderOrderId } : {}),
     }));
 
     const bullets: BulletSnap[] = this.bullets.map((b) => ({
@@ -4545,6 +4880,7 @@ export class BattleSimulation {
             hp: Math.ceil(tr.hp),
             maxHp: tr.maxHp,
             color: tr.color,
+            lifeRatio: Math.round(clamp(tr.lifeRemaining / Math.max(1, tr.maxLife), 0, 1) * 100) / 100,
           }))
         : undefined;
 

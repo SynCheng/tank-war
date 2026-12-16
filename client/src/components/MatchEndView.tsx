@@ -1,7 +1,7 @@
 import { RulesButton } from './RulesButton';
 import React from 'react';
 import { BADGE_BY_ID, computeBuildPointCost, type RoomStatePayload } from '@tank-war/shared';
-import { CheckCircle2, LogOut, RotateCcw, Settings2 } from 'lucide-react';
+import { CheckCircle2, LogOut, RotateCcw, Settings2, Sparkles, Trophy } from 'lucide-react';
 import { BadgeIcon, MiniTankSvg, MvpCrownIcon } from './BlueprintIcons';
 import { BuildCard } from './BuildCard';
 
@@ -9,6 +9,7 @@ interface MatchEndViewProps {
   room: RoomStatePayload;
   onVoteRematch: (ready: boolean) => void;
   onReturnLobby: () => void;
+  onResetSeries?: () => void;
   onLeave: () => void;
 }
 
@@ -16,6 +17,7 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
   room,
   onVoteRematch,
   onReturnLobby,
+  onResetSeries,
   onLeave,
 }) => {
   const self = room.players.find((p) => p.id === room.selfId);
@@ -133,6 +135,122 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* End-of-Match Fun Awards (up to 3 verifiable non-economic titles) */}
+      {room.matchAwards && room.matchAwards.length > 0 && (
+        <div className="panel-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>
+            <div className="panel-title">
+              <Sparkles size={17} color="#d97706" /> 局末趣味颁奖
+            </div>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              纯荣誉记忆点 · 不影响排名与经济
+            </span>
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: 10,
+            }}
+          >
+            {room.matchAwards.map((aw) => (
+              <div
+                key={aw.id}
+                style={{
+                  border: '1px solid var(--border)',
+                  borderLeft: `4px solid ${aw.color}`,
+                  borderRadius: 6,
+                  padding: '10px 12px',
+                  background: 'var(--bg-deep)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontWeight: 900, fontSize: 14, color: 'var(--text-main)' }}>
+                    「{aw.title}」
+                  </span>
+                  <span
+                    className="mono-num"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 800,
+                      color: aw.color,
+                      background: 'var(--bg-surface)',
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    {aw.metricText}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 800, color: aw.color }}>
+                  <span className="color-dot" style={{ background: aw.color, width: 8, height: 8 }} />
+                  {aw.playerName}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{aw.subtitle}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Room Session Series Leaderboard (auto-expands on >= 2 consecutive matches) */}
+      {room.series && room.series.matchCount >= 2 && (
+        <div className="panel-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div className="panel-title">
+              <Trophy size={17} color="#2563eb" /> 好友房系列赛战绩（已战 {room.series.matchCount} 局）
+            </div>
+            {isHost && onResetSeries && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={onResetSeries}
+                title="清空本房间累计的系列赛战绩"
+              >
+                清零系列赛
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {room.series.leaderboard.map((entry, idx) => (
+              <div
+                key={entry.key}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '7px 10px',
+                  borderRadius: 5,
+                  background: idx === 0 ? 'rgba(245, 158, 11, 0.09)' : 'var(--bg-deep)',
+                  border: idx === 0 ? '1px solid rgba(217, 119, 6, 0.35)' : '1px solid var(--border)',
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 800 }}>
+                  <span className="mono-num" style={{ minWidth: 22, color: idx === 0 ? '#b45309' : 'var(--text-muted)' }}>
+                    #{idx + 1}
+                  </span>
+                  <span className="color-dot" style={{ background: entry.color, width: 9, height: 9 }} />
+                  <span style={{ color: entry.color }}>{entry.name}</span>
+                </div>
+                <div className="mono-num" style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
+                  <span>
+                    夺冠 <strong style={{ color: 'var(--text-main)' }}>{entry.wins}</strong>/{entry.matches}
+                  </span>
+                  <span>总击杀 {entry.totalKills}</span>
+                  <span>趣味奖 {entry.awardsCount}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="panel-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>

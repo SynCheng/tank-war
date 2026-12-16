@@ -3,4 +3,5 @@ export * from './config.js';
 export * from './mazes.js';
 export * from './arenaRules.js';
 export * from './tacticalModules.js';
+export * from './commanderOrders.js';
 export * from './protocol.js';

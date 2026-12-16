@@ -164,6 +164,10 @@ export function handleRawWsMessage(
       roomManager.voteRematch(socketId, Boolean(msg.ready));
       return;
     }
+    case 'room:resetSeries': {
+      roomManager.resetSeries(socketId);
+      return;
+    }
     case 'prep:updateBuild': {
       const round = typeof msg.round === 'number' && Number.isInteger(msg.round) ? msg.round : undefined;
       const opId = typeof msg.opId === 'string' && msg.opId.length <= 64 ? msg.opId : undefined;
@@ -213,10 +217,27 @@ export function handleRawWsMessage(
       roomManager.selectTacticalModule(socketId, moduleId, round);
       return;
     }
+    case 'prep:setCommanderOrder': {
+      const round = typeof msg.round === 'number' && Number.isInteger(msg.round) ? msg.round : undefined;
+      if (typeof msg.orderId !== 'string' || typeof msg.autoTrigger !== 'boolean') {
+        transport.send(socketId, { type: 'room:error', message: '指挥官底牌参数无效' });
+        return;
+      }
+      roomManager.setCommanderOrder(socketId, msg.orderId, msg.autoTrigger, round);
+      return;
+    }
     case 'battle:draftStrategy': {
       if (msg.strategy && typeof msg.strategy === 'object') {
         roomManager.setBattleDraftStrategy(socketId, msg.strategy);
       }
+      return;
+    }
+    case 'battle:triggerOrder': {
+      roomManager.triggerCommanderOrder(socketId);
+      return;
+    }
+    case 'battle:honk': {
+      roomManager.triggerBattleHorn(socketId, Boolean(msg.doubleTap));
       return;
     }
     case 'round:skipSummary': {

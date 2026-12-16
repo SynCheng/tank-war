@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type {
   Attributes,
   BrainStrategy,
+  CommanderOrderId,
   GamePace,
   RoomConfig,
   RoomStatePayload,
@@ -296,6 +297,9 @@ export default function App() {
           onSelectModule={(moduleId: TacticalModuleId | null, round: number) =>
             client.send({ type: 'prep:selectModule', moduleId, round })
           }
+          onSetCommanderOrder={(orderId: CommanderOrderId, autoTrigger: boolean, round: number) =>
+            client.send({ type: 'prep:setCommanderOrder', orderId, autoTrigger, round })
+          }
           onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
         />
       )}
@@ -333,6 +337,8 @@ export default function App() {
           onDraftStrategy={(strategy: BrainStrategy) =>
             client.send({ type: 'battle:draftStrategy', strategy })
           }
+          onTriggerCommanderOrder={() => client.send({ type: 'battle:triggerOrder' })}
+          onHonk={(doubleTap?: boolean) => client.send({ type: 'battle:honk', doubleTap })}
           onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
         />
       )}
@@ -359,6 +365,7 @@ export default function App() {
           room={room}
           onVoteRematch={(ready: boolean) => client.send({ type: 'room:voteRematch', ready })}
           onReturnLobby={() => client.send({ type: 'room:returnLobby' })}
+          onResetSeries={() => client.send({ type: 'room:resetSeries' })}
           onLeave={handleLeave}
         />
       )}

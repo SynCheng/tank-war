@@ -157,6 +157,13 @@ export const GAME_CONSTANTS = {
   RESPEC_CHEST_SPAWN_MAX: 16,
   RESPEC_CHEST_RADIUS: 16,
   POISON_START_SEC: 38,
+
+  // Engineering & social tuning (v1.4.0)
+  ORBIT_SHIELD_BASE_CD_SEC: 11.0,
+  MINI_TURRET_BASE_HP: 40,
+  MINI_TURRET_LIFETIME_SEC: 16.0,
+  HORN_COOLDOWN_MS: 1500,
+  HORN_SPECTATOR_COOLDOWN_MS: 4000,
 } as const;
 
 export const ATTR_KEYS: AttrKey[] = [
@@ -509,8 +516,8 @@ export const BADGES: BadgeDef[] = [
     threshold: 6,
     tier: 'silver',
     name: '旋转能量盾',
-    shortDesc: '每 8 秒生成全向能量盾格挡 1 发敌弹',
-    desc: '每 8 秒（受工程冷却缩减）生成 1 面全向绕身旋转能量盾，自动格挡 1 发来袭敌方炮弹（穿透狙击弹破盾并保留 50% 基础伤害）。',
+    shortDesc: '每 11 秒生成全向能量盾格挡 1 发敌弹',
+    desc: '每 11 秒（受工程冷却缩减）生成 1 面全向绕身旋转能量盾，自动格挡 1 发来袭敌方炮弹（穿透狙击弹破盾并保留 50% 基础伤害）。',
   },
   {
     id: 'mini_turret',
@@ -518,8 +525,8 @@ export const BADGES: BadgeDef[] = [
     threshold: 9,
     tier: 'hof',
     name: '迷你哨戒炮',
-    shortDesc: '路口部署 1 座自动迷你炮台协助封路补刀',
-    desc: '自动在经过的路口部署 1 座迷你哨戒炮协助封路与补刀（被摧毁后可冷却重建，击杀计入主人）。',
+    shortDesc: '路口部署 1 座持续 16 秒的自动哨戒炮协助封路补刀',
+    desc: '自动在经过的路口部署 1 座持续 16 秒的迷你哨戒炮协助封路与补刀（可被敌方集火拆毁，到期或被毁后可冷却重建，击杀计入主人）。',
   },
   // 10. Sustain
   {
@@ -993,8 +1000,8 @@ export function computeTankStats(attrs: Attributes): ComputedTankStats {
     aimSpreadMult: Math.max(0.25, 1 - precision * 0.07),
     hitSlowPct: emp * 0.025,
     debuffResist: Math.min(0.6, emp * 0.05),
-    gadgetCdMult: Math.max(0.4, 1 - engineering * 0.06),
-    gadgetPowerMult: 1 + engineering * 0.1,
+    gadgetCdMult: Math.max(0.65, 1 - engineering * 0.035),
+    gadgetPowerMult: 1 + engineering * 0.06,
     engineeringDamageResistPct: Math.min(0.08, engineering * 0.008),
     lifestealPct: sustain * 0.03,
     poisonResistPct: Math.min(0.5, sustain * 0.03),

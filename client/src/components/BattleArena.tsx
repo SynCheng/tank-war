@@ -1,7 +1,10 @@
 import React, { useEffect, useRef } from 'react';
 import {
+  type BattleHornEvent,
   type BattlePrivateState,
   type BattleSnapshot,
+  COMMANDER_ORDER_META,
+  type CommanderOrderId,
   GAME_CONSTANTS,
   MAZE_BY_ID,
   type TankSnap,
@@ -181,6 +184,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
   const hpTrailRef = useRef<Map<string, number>>(new Map());
   const hitstopUntilRef = useRef<number>(0);
   const battlePrivateRef = useRef<BattlePrivateState | null>(null);
+  const hornJiggleRef = useRef<Map<string, number>>(new Map());
+  const spectatorHornsRef = useRef<Array<{ id: number; name: string; color: string; life: number }>>([]);
 
   const clearTransientVfx = () => {
     particlesRef.current.length = 0;
@@ -190,6 +195,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     wallBreachesRef.current.length = 0;
     seenDestroyedWallsRef.current.clear();
     hpTrailRef.current.clear();
+    hornJiggleRef.current.clear();
+    spectatorHornsRef.current.length = 0;
     hitstopUntilRef.current = 0;
     poisonWarnPlayedRef.current = false;
     shakeRef.current = { mag: 0, time: 0, maxTime: 0.1 };
@@ -283,9 +290,61 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         battlePrivateRef.current = state;
       }
     });
+    const unsubHorn = client.subscribeBattleHorn((ev: BattleHornEvent) => {
+      const isSelf = ev.playerId === selfIdRef.current;
+      sfx.playHorn(ev.variant, isSelf);
+      const label =
+        ev.variant === 'victory'
+          ? '鸣笛致胜!'
+          : ev.variant === 'double'
+            ? '嘀嘀!'
+            : ev.variant === 'glitch'
+              ? '哔滋...'
+              : '滴滴!';
+      if (typeof ev.x === 'number' && typeof ev.y === 'number') {
+        hornJiggleRef.current.set(ev.playerId, performance.now() + 200);
+        ringsRef.current.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.variant === 'victory' ? 48 : 34,
+          color: ev.color,
+          life: 0.38,
+          maxLife: 0.38,
+        });
+        if (ev.variant === 'double' || ev.variant === 'victory') {
+          ringsRef.current.push({
+            x: ev.x,
+            y: ev.y,
+            maxRadius: 24,
+            color: '#F59E0B',
+            life: 0.24,
+            maxLife: 0.24,
+          });
+        }
+        floatsRef.current.push({
+          x: ev.x,
+          y: ev.y - 24,
+          text: label,
+          color: ev.color,
+          life: 0.95,
+          maxLife: 0.95,
+        });
+      } else {
+        spectatorHornsRef.current.push({
+          id: ev.id,
+          name: ev.playerName,
+          color: ev.color,
+          life: 1.6,
+        });
+        if (spectatorHornsRef.current.length > 3) {
+          spectatorHornsRef.current.shift();
+        }
+      }
+    });
     return () => {
       unsubSnap();
       unsubPrivate();
+      unsubHorn();
     };
   }, []);
 
@@ -562,6 +621,24 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
             maxLife: 0.28,
           });
         }
+        break;
+      }
+      case 'commander_order': {
+        const ordId: CommanderOrderId =
+          ev.text?.includes('争夺')
+            ? 'all_out_contest'
+            : ev.text?.includes('集火') || ev.text?.includes('集中')
+              ? 'focus_fire'
+              : 'emergency_retreat';
+        sfx.playCommanderOrder(ordId, isPriority);
+        rings.push({
+          x: ev.x,
+          y: ev.y,
+          maxRadius: ev.radius || 44,
+          color: ev.color || '#0284C7',
+          life: 0.42,
+          maxLife: 0.42,
+        });
         break;
       }
       case 'wall_break': {
@@ -1442,10 +1519,17 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           ctx.fill();
           ctx.restore();
 
-          // Mini HP bar
+          // Mini HP bar + subtle battery lifetime arc (16s lifetime)
           const bw = 24;
           const ratio = Math.max(0, Math.min(1, tr.hp / Math.max(1, tr.maxHp)));
           ctx.save();
+          if (typeof tr.lifeRatio === 'number') {
+            ctx.strokeStyle = tr.lifeRatio < 0.25 ? 'rgba(239, 68, 68, 0.8)' : 'rgba(248, 250, 252, 0.65)';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(tr.x, tr.y, 12.2, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0, Math.min(1, tr.lifeRatio)));
+            ctx.stroke();
+          }
           ctx.fillStyle = 'rgba(24,24,27,0.75)';
           ctx.fillRect(tr.x - bw / 2 - 1, tr.y - 17, bw + 2, 4);
           ctx.fillStyle = tr.color;
@@ -1775,10 +1859,19 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           Boolean(t.teleported) ||
           (pt !== undefined && Math.hypot(t.x - pt.x, t.y - pt.y) > 56);
         const renderTank = jumped && interpAlpha < 0.5 && pt ? { ...syncedTank, x: pt.x, y: pt.y, angle: pt.angle } : syncedTank;
+        const jiggleUntil = hornJiggleRef.current.get(t.id) ?? 0;
+        const finalRenderTank =
+          jiggleUntil > now
+            ? {
+                ...renderTank,
+                x: renderTank.x + Math.sin(now * 0.08) * 1.8,
+                y: renderTank.y + Math.cos(now * 0.09) * 1.8,
+              }
+            : renderTank;
         const renderPrev = jumped ? undefined : pt;
         drawTank(
           ctx,
-          renderTank,
+          finalRenderTank,
           renderPrev,
           jumped ? 1 : interpAlpha,
           isSelfTank,
@@ -1789,6 +1882,38 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           now,
           nextTrail,
         );
+      }
+
+      // 7b. Eliminated Spectator Horn Corner Bubbles
+      if (spectatorHornsRef.current.length > 0) {
+        ctx.save();
+        let by = 22;
+        for (let i = spectatorHornsRef.current.length - 1; i >= 0; i--) {
+          const sh = spectatorHornsRef.current[i];
+          sh.life -= dt;
+          if (sh.life <= 0) {
+            spectatorHornsRef.current.splice(i, 1);
+            continue;
+          }
+          const alpha = Math.min(1, sh.life * 2);
+          ctx.globalAlpha = alpha;
+          const txt = `🎺 观众 ${sh.name}：哔滋...`;
+          ctx.font = 'bold 11px system-ui, sans-serif';
+          const tw = ctx.measureText(txt).width + 14;
+          const bx = snap.width - tw - 12;
+          ctx.fillStyle = 'rgba(24, 24, 27, 0.82)';
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, 20, 5);
+          ctx.fill();
+          ctx.strokeStyle = sh.color;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.fillStyle = '#F8FAFC';
+          ctx.textAlign = 'left';
+          ctx.fillText(txt, bx + 7, by + 13.5);
+          by += 24;
+        }
+        ctx.restore();
       }
 
       // 8. Poison Gas Overlay + 5s Border Tick Warning
@@ -2026,6 +2151,29 @@ function drawTank(
     ctx.beginPath();
     ctx.arc(x, y, t.radius + 4.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 1.5);
     ctx.stroke();
+    ctx.restore();
+  }
+  if (t.activeOrder) {
+    const orderMeta = COMMANDER_ORDER_META[t.activeOrder];
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.015);
+    ctx.save();
+    ctx.strokeStyle = orderMeta.color;
+    ctx.lineWidth = 2.2;
+    ctx.globalAlpha = 0.72 + 0.25 * pulse;
+    ctx.beginPath();
+    ctx.arc(x, y, t.radius + 9 + pulse * 2.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 0.94;
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    const badgeTxt = `指令·${orderMeta.shortLabel}`;
+    const bw = ctx.measureText(badgeTxt).width + 8;
+    ctx.fillStyle = orderMeta.color;
+    ctx.beginPath();
+    ctx.roundRect(x - bw / 2, y - t.radius - 31, bw, 14, 3);
+    ctx.fill();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.fillText(badgeTxt, x, y - t.radius - 21);
     ctx.restore();
   }
 

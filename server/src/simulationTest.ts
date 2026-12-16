@@ -1079,5 +1079,155 @@ export function runSimulationTests(): void {
     assert.equal(repT.hp, 62, 'emergency_repair must heal +22 HP when <55% HP and out of combat');
   }
 
+  // ------------------------------------------------------------------
+  // 14. v1.4.0 Commander Orders (manual + smart auto), Turret 16s Expiry & AI Turret Clearing
+  // ------------------------------------------------------------------
+  {
+    const classicMaze = MAZE_BY_ID[1];
+    // 14a. Manual Commander Order trigger, 1x cap, auto-only block, and TankSnap.activeOrder visibility
+    const simCmd = new BattleSimulation(1, 'ffa', classicMaze, [
+      {
+        ...makeParticipant('manual_p', { armor: 3 }),
+        commanderOrder: { orderId: 'all_out_contest', autoTrigger: false },
+        allowManualOrder: true,
+      },
+      {
+        ...makeParticipant('auto_only_p', { armor: 3 }),
+        commanderOrder: { orderId: 'emergency_retreat', autoTrigger: true },
+        allowManualOrder: false,
+      },
+    ]);
+    assert.equal(
+      simCmd.requestCommanderOrder('auto_only_p').ok,
+      false,
+      'allowManualOrder=false must reject manual commander order',
+    );
+    assert.equal(
+      simCmd.requestCommanderOrder('manual_p').ok,
+      true,
+      'First manual commander order must succeed',
+    );
+    assert.equal(
+      simCmd.requestCommanderOrder('manual_p').ok,
+      false,
+      'Duplicate manual commander order in same round must be rejected',
+    );
+    for (let i = 0; i < 6; i++) {
+      simCmd.step(1 / 30);
+    }
+    const stManual = simCmd.getCommanderOrderState('manual_p')!;
+    assert.equal(stManual.used, true);
+    assert.equal(stManual.triggeredBy, 'manual');
+    assert(stManual.activeRemainingSec > 2.0, 'Commander order must stay active for ~3s');
+    const snapCmd = simCmd.buildSnapshot();
+    assert.equal(
+      snapCmd.tanks.find((t) => t.id === 'manual_p')?.activeOrder,
+      'all_out_contest',
+      'Active commander order must be publicly visible on TankSnap',
+    );
+
+    // 14b. Smart auto-trigger for emergency_retreat when HP <= 35% & enemy visible
+    const sc = simCmd as unknown as AnySim;
+    const autoTank = sc.tanks.find((t) => t.id === 'auto_only_p')!;
+    const manualTank = sc.tanks.find((t) => t.id === 'manual_p')!;
+    autoTank.x = 160;
+    autoTank.y = 96;
+    manualTank.x = 220;
+    manualTank.y = 96;
+    autoTank.hp = Math.floor(autoTank.maxHp * 0.3);
+    for (let i = 0; i < 60; i++) {
+      simCmd.step(1 / 30);
+      if (simCmd.getCommanderOrderState('auto_only_p')?.used) break;
+    }
+    const stAuto = simCmd.getCommanderOrderState('auto_only_p')!;
+    assert.equal(stAuto.used, true, 'Smart auto-trigger must fire when low HP with visible threat');
+    assert.equal(stAuto.triggeredBy, 'auto');
+
+    // 14c. Mini-Turret 48 base HP, 16s battery expiry, and AI turret clearing
+    const simTr = new BattleSimulation(4, 'ffa', classicMaze, [
+      makeParticipant('eng', { engineering: 9 }),
+      makeParticipant('hunter', { firepower: 6 }),
+    ]);
+    const st = simTr as unknown as AnySim & {
+      turrets: Array<{
+        id: number;
+        ownerId: string;
+        teamId: number | null;
+        color: string;
+        x: number;
+        y: number;
+        radius: number;
+        turretAngle: number;
+        hp: number;
+        maxHp: number;
+        fireCooldown: number;
+        damage: number;
+        lifeRemaining: number;
+        maxLife: number;
+      }>;
+      updateMinesAndTurrets: (dt: number) => void;
+    };
+    const engTank = st.tanks.find((t) => t.id === 'eng')!;
+    const hunterTank = st.tanks.find((t) => t.id === 'hunter')!;
+    // Place enemy turret right in front of hunter inside the same open cell with clear LOS; move eng far away
+    engTank.x = classicMaze.width - 32;
+    engTank.y = classicMaze.height - 32;
+    hunterTank.x = 32;
+    hunterTank.y = 32;
+    hunterTank.angle = 0;
+    hunterTank.fireCooldown = 0;
+    st.turrets = [
+      {
+        id: 777,
+        ownerId: 'eng',
+        teamId: null,
+        color: '#E11D48',
+        x: 56,
+        y: 32,
+        radius: 11,
+        turretAngle: Math.PI,
+        hp: 30,
+        maxHp: 30,
+        fireCooldown: 9.0,
+        damage: 10,
+        lifeRemaining: GAME_CONSTANTS.MINI_TURRET_LIFETIME_SEC,
+        maxLife: GAME_CONSTANTS.MINI_TURRET_LIFETIME_SEC,
+      },
+    ];
+    let turretDestroyedByAi = false;
+    for (let i = 0; i < 120; i++) {
+      simTr.step(1 / 30);
+      if (st.turrets.every((tr) => tr.id !== 777)) {
+        turretDestroyedByAi = true;
+        break;
+      }
+    }
+    assert.equal(turretDestroyedByAi, true, 'AI hunter must actively aim at and destroy nearby enemy mini turret');
+
+    // Verify 16s battery lifetime expiration
+    st.turrets = [
+      {
+        id: 778,
+        ownerId: 'eng',
+        teamId: null,
+        color: '#E11D48',
+        x: 32,
+        y: 32,
+        radius: 11,
+        turretAngle: 0,
+        hp: 80,
+        maxHp: 80,
+        fireCooldown: 9.0,
+        damage: 10,
+        lifeRemaining: 0.5,
+        maxLife: GAME_CONSTANTS.MINI_TURRET_LIFETIME_SEC,
+      },
+    ];
+    for (let i = 0; i < 20; i++) {
+      st.updateMinesAndTurrets(1 / 30);
+    }
+    assert.equal(st.turrets.length, 0, 'Mini turret must despawn cleanly when battery lifetime reaches 0');
+  }
+
   console.log('All BattleSimulation engine, 10-attr & corner-spawn regression tests passed!');
 }

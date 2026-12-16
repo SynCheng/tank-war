@@ -6,6 +6,7 @@ import {
   type BattlePrivateState,
   type BattleSnapshot,
   type BrainStrategy,
+  COMMANDER_ORDER_META,
   type KillCause,
   type RoomStatePayload,
   STRATEGY_META,
@@ -19,6 +20,8 @@ import {
   Eye,
   Flame,
   Map as MapIcon,
+  Megaphone,
+  Radio,
   ShieldAlert,
   Swords,
   Trophy,
@@ -39,6 +42,8 @@ interface BattleViewProps {
   watchTargetIds?: string[];
   onSelectWatchTarget?: (tank: { id: string; name: string; color: string; captures: number; kills: number }) => void;
   onDraftStrategy?: (strategy: BrainStrategy) => void;
+  onTriggerCommanderOrder?: () => void;
+  onHonk?: (doubleTap?: boolean) => void;
   onFastForwardBots?: () => void;
 }
 
@@ -485,9 +490,12 @@ export const BattleView: React.FC<BattleViewProps> = ({
   watchTargetIds = [],
   onSelectWatchTarget,
   onDraftStrategy,
+  onTriggerCommanderOrder,
+  onHonk,
   onFastForwardBots,
 }) => {
   const [muted, setMuted] = useState(() => sfx.isMuted());
+  const [hornMuted, setHornMuted] = useState(() => sfx.isHornMuted());
   const [focusedTankId, setFocusedTankId] = useState<string | null>(null);
   const [hudSnap, setHudSnap] = useState<BattleSnapshot | null>(null);
   const [privateState, setPrivateState] = useState<BattlePrivateState | null>(null);
@@ -495,6 +503,7 @@ export const BattleView: React.FC<BattleViewProps> = ({
   const [showPerf, setShowPerf] = useState<boolean>(false);
   const [dismissedDeathTip, setDismissedDeathTip] = useState<boolean>(false);
   const seenFeedIdsRef = useRef<Set<number>>(new Set());
+  const hornTapTimerRef = useRef<number | null>(null);
   const perfRef = useRef<BattlePerfStats>({
     fps: 60,
     wsAvgMs: 0,
@@ -545,6 +554,44 @@ export const BattleView: React.FC<BattleViewProps> = ({
 
   const handleToggleMute = useCallback(() => {
     setMuted(sfx.toggleMute());
+  }, []);
+
+  const handleToggleHornMute = useCallback(() => {
+    setHornMuted(sfx.toggleHornMute());
+  }, []);
+
+  const handleTriggerHorn = useCallback(() => {
+    if (!onHonk) return;
+    const selfLive = hudSnap?.tanks.find((t) => t.id === room.selfId)?.alive;
+    const inLinger = Boolean(hudSnap?.postBattleBanner);
+    // Double-tap horn applies only when alive mid-battle; dead/spectator/victory sends immediately
+    if (!selfLive || inLinger) {
+      if (hornTapTimerRef.current !== null) {
+        window.clearTimeout(hornTapTimerRef.current);
+        hornTapTimerRef.current = null;
+      }
+      onHonk(false);
+      return;
+    }
+    if (hornTapTimerRef.current !== null) {
+      window.clearTimeout(hornTapTimerRef.current);
+      hornTapTimerRef.current = null;
+      onHonk(true);
+      return;
+    }
+    hornTapTimerRef.current = window.setTimeout(() => {
+      hornTapTimerRef.current = null;
+      onHonk(false);
+    }, 210);
+  }, [onHonk, hudSnap?.tanks, hudSnap?.postBattleBanner, room.selfId]);
+
+  useEffect(() => {
+    return () => {
+      if (hornTapTimerRef.current !== null) {
+        window.clearTimeout(hornTapTimerRef.current);
+        hornTapTimerRef.current = null;
+      }
+    };
   }, []);
 
   const handleHudSnapshot = useCallback((snap: BattleSnapshot) => {
@@ -617,7 +664,19 @@ export const BattleView: React.FC<BattleViewProps> = ({
 
   const activeDraftStrat = room.pendingDraftStrategy ?? room.selfPrivate?.strategy;
 
-  // Keyboard shortcuts: F2 perf, M mute, 1-8 focus fixed seat slot, 0 focus self, Esc clear focus
+  const activeOrderState = privateState?.commanderOrder ?? (
+    room.selfPrivate?.commanderOrder && selfAliveInMatch
+      ? {
+          orderId: room.selfPrivate.commanderOrder.orderId,
+          autoTrigger: room.selfPrivate.commanderOrder.autoTrigger,
+          used: false,
+          activeRemainingSec: 0,
+          canManualTrigger: room.config.allowManualCommanderOrder !== false,
+        }
+      : undefined
+  );
+
+  // Keyboard shortcuts: F2 perf, M mute, Q commander order, H horn, 1-8 focus seat, 0 self, Esc clear
   useEffect(() => {
     if (modalBlocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -625,12 +684,21 @@ export const BattleView: React.FC<BattleViewProps> = ({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
+      const lower = e.key.toLowerCase();
       if (e.key === 'F2') {
         e.preventDefault();
         setShowPerf((prev) => !prev);
-      } else if (e.key.toLowerCase() === 'm') {
+      } else if (lower === 'm') {
         e.preventDefault();
         setMuted(sfx.toggleMute());
+      } else if (lower === 'q') {
+        if (activeOrderState?.canManualTrigger && onTriggerCommanderOrder) {
+          e.preventDefault();
+          onTriggerCommanderOrder();
+        }
+      } else if (lower === 'h') {
+        e.preventDefault();
+        handleTriggerHorn();
       } else if (e.key === 'Escape') {
         setFocusedTankId(null);
       } else if (e.key === '0') {
@@ -646,7 +714,15 @@ export const BattleView: React.FC<BattleViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalBlocked, sortedAliveTanks, room.selfId, room.players]);
+  }, [
+    modalBlocked,
+    sortedAliveTanks,
+    room.selfId,
+    room.players,
+    activeOrderState?.canManualTrigger,
+    onTriggerCommanderOrder,
+    handleTriggerHorn,
+  ]);
 
   const activeIntentHint = privateState?.selfIntentHint ?? hudSnap?.selfIntentHint;
   const activeDeathRecap = privateState?.selfDeathRecap ?? hudSnap?.selfDeathRecap;
@@ -834,6 +910,65 @@ export const BattleView: React.FC<BattleViewProps> = ({
                   : `距缩毒 ${hudSnap.poison.warningSec}s`}
             </span>
           )}
+
+          {activeOrderState && selfAliveInMatch && (() => {
+            const meta = COMMANDER_ORDER_META[activeOrderState.orderId];
+            const isActive = activeOrderState.activeRemainingSec > 0;
+            const isAutoOnly = room.config.allowManualCommanderOrder === false;
+            const canClick = activeOrderState.canManualTrigger && Boolean(onTriggerCommanderOrder);
+            return (
+              <button
+                type="button"
+                className={`btn btn-sm ${isActive || canClick ? 'btn-primary' : 'btn-secondary'}`}
+                disabled={!canClick}
+                onClick={() => onTriggerCommanderOrder?.()}
+                style={{
+                  background: isActive
+                    ? meta.color
+                    : canClick
+                      ? meta.color
+                      : undefined,
+                  borderColor: isActive || canClick ? meta.color : undefined,
+                  color: isActive || canClick ? '#ffffff' : undefined,
+                  opacity: activeOrderState.used && !isActive ? 0.65 : 1,
+                }}
+                title={`${meta.shortDesc}${activeOrderState.autoTrigger ? `｜自动兜底：${meta.autoTriggerDesc}` : ''}`}
+              >
+                <Radio size={14} />
+                {isActive
+                  ? `${meta.name} ${activeOrderState.activeRemainingSec.toFixed(1)}s`
+                  : activeOrderState.used
+                    ? `${meta.name}·已用${activeOrderState.triggeredBy === 'auto' ? '(自动)' : ''}`
+                    : isAutoOnly
+                      ? `${meta.name}·自动待命`
+                      : `发动·${meta.name}`}
+                {canClick && <span className="kbd-hint">Q</span>}
+              </button>
+            );
+          })()}
+
+          {onHonk && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleTriggerHorn}
+              title="战车鸣笛：单击普通鸣笛，连按两次调皮双响 (H)"
+            >
+              <Megaphone size={14} />
+              鸣笛
+              <span className="kbd-hint">H</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={handleToggleHornMute}
+            title={hornMuted ? '取消鸣笛静音' : '仅静音鸣笛音效（保留战斗音效）'}
+            style={{ opacity: hornMuted ? 0.6 : 1 }}
+          >
+            {hornMuted ? '禁笛' : '笛开'}
+          </button>
 
           <button
             type="button"

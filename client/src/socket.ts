@@ -1,4 +1,5 @@
 import {
+  type BattleHornEvent,
   type BattlePrivateState,
   type BattleSnapshot,
   type ClientMessage,
@@ -20,6 +21,7 @@ export type ConnectionStatus =
   | 'disconnected';
 export type BattleSnapshotListener = (snapshot: BattleSnapshot, receivedAt: number) => void;
 export type BattlePrivateListener = (state: BattlePrivateState) => void;
+export type BattleHornListener = (event: BattleHornEvent) => void;
 
 export interface TankClientListeners {
   onRoomState?: (payload: RoomStatePayload) => void;
@@ -52,6 +54,7 @@ export class TankClient {
   private listeners: TankClientListeners = {};
   private battleListeners = new Set<BattleSnapshotListener>();
   private battlePrivateListeners = new Set<BattlePrivateListener>();
+  private battleHornListeners = new Set<BattleHornListener>();
   private latestBattlePrivate: BattlePrivateState | null = null;
   private pendingSnapshots: Array<{ snapshot: BattleSnapshot; receivedAt: number }> = [];
   private status: ConnectionStatus = 'idle';
@@ -109,6 +112,13 @@ export class TankClient {
     }
     return () => {
       this.battlePrivateListeners.delete(listener);
+    };
+  }
+
+  subscribeBattleHorn(listener: BattleHornListener): () => void {
+    this.battleHornListeners.add(listener);
+    return () => {
+      this.battleHornListeners.delete(listener);
     };
   }
 
@@ -382,6 +392,10 @@ export class TankClient {
         this.latestBattlePrivate = msg.state;
         for (const listener of this.battlePrivateListeners) {
           listener(msg.state);
+        }
+      } else if (msg.type === 'battle:horn') {
+        for (const listener of this.battleHornListeners) {
+          listener(msg.event);
         }
       } else if (msg.type === 'room:error') {
         receivedRoomError = true;

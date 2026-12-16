@@ -1,15 +1,22 @@
-import type { VfxEvent, VfxType } from '@tank-war/shared';
+import type { CommanderOrderId, HornVariant, VfxEvent, VfxType } from '@tank-war/shared';
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuf: AudioBuffer | null = null;
   private muted =
     typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_muted') === '1';
+  private hornMuted =
+    typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_horn_muted') === '1';
+  private activeHornVoices = 0;
   private lastPlayed = new Map<string, number>();
   private duckUntilMs = 0;
 
   isMuted(): boolean {
     return this.muted;
+  }
+
+  isHornMuted(): boolean {
+    return this.hornMuted;
   }
 
   toggleMute(): boolean {
@@ -20,6 +27,16 @@ class SoundEngine {
       // ignore storage errors
     }
     return this.muted;
+  }
+
+  toggleHornMute(): boolean {
+    this.hornMuted = !this.hornMuted;
+    try {
+      window.localStorage?.setItem('tankwar_horn_muted', this.hornMuted ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    return this.hornMuted;
   }
 
   private ensureCtx(): AudioContext | null {
@@ -462,6 +479,88 @@ class SoundEngine {
       sub.connect(sGain).connect(ctx.destination);
       sub.start(stampAt);
       sub.stop(stampAt + 0.26);
+    }
+  }
+
+  playCommanderOrder(orderId: CommanderOrderId, priority = true): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.throttle(`order_${orderId}`, 140, priority)) return;
+    const notes =
+      orderId === 'emergency_retreat'
+        ? [587.33, 440, 659.25]
+        : orderId === 'all_out_contest'
+          ? [523.25, 659.25, 880]
+          : [440, 554.37, 739.99];
+    this.playChime(ctx, notes, 0.045, priority ? 0.11 : 0.06);
+  }
+
+  playHorn(variant: HornVariant, priority = false): void {
+    if (this.hornMuted) return;
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    if (this.activeHornVoices >= 2) return;
+
+    const nowMs = performance.now();
+    // Never mask urgent hazard / kill cues
+    const ducked = nowMs < this.duckUntilMs;
+    const vol = (priority ? 0.095 : 0.068) * (ducked ? 0.35 : 1.0);
+    const t = ctx.currentTime;
+    this.activeHornVoices++;
+
+    const releaseVoice = (delayMs: number) => {
+      window.setTimeout(() => {
+        this.activeHornVoices = Math.max(0, this.activeHornVoices - 1);
+      }, delayMs);
+    };
+
+    const playBlast = (startAt: number, dur: number, f1: number, f2: number, level: number) => {
+      const o1 = ctx.createOscillator();
+      const o2 = ctx.createOscillator();
+      const g = ctx.createGain();
+      o1.type = 'sawtooth';
+      o2.type = 'triangle';
+      o1.frequency.setValueAtTime(f1, startAt);
+      o2.frequency.setValueAtTime(f2, startAt);
+      g.gain.setValueAtTime(0.001, startAt);
+      g.gain.linearRampToValueAtTime(level, startAt + 0.015);
+      g.gain.setValueAtTime(level, startAt + Math.max(0.02, dur - 0.025));
+      g.gain.exponentialRampToValueAtTime(0.001, startAt + dur);
+      o1.connect(g);
+      o2.connect(g);
+      g.connect(ctx.destination);
+      o1.start(startAt);
+      o2.start(startAt);
+      o1.stop(startAt + dur + 0.01);
+      o2.stop(startAt + dur + 0.01);
+    };
+
+    if (variant === 'normal') {
+      playBlast(t, 0.145, 370, 466.16, vol);
+      releaseVoice(170);
+    } else if (variant === 'double') {
+      playBlast(t, 0.085, 415.3, 523.25, vol);
+      playBlast(t + 0.115, 0.11, 440, 554.37, vol * 1.05);
+      releaseVoice(250);
+    } else if (variant === 'glitch') {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(340, t);
+      osc.frequency.exponentialRampToValueAtTime(165, t + 0.1);
+      osc.frequency.setValueAtTime(240, t + 0.11);
+      osc.frequency.exponentialRampToValueAtTime(95, t + 0.24);
+      g.gain.setValueAtTime(vol * 0.9, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+      osc.connect(g).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.26);
+      releaseVoice(280);
+    } else {
+      // victory fanfare horn
+      playBlast(t, 0.095, 523.25, 659.25, vol);
+      playBlast(t + 0.11, 0.095, 659.25, 783.99, vol);
+      playBlast(t + 0.22, 0.19, 783.99, 1046.5, vol * 1.12);
+      releaseVoice(440);
     }
   }
 }
