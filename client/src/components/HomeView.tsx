@@ -1,16 +1,37 @@
 import React, { useRef, useState } from 'react';
 import {
   type GamePace,
+  type ProfileSyncPayload,
   ROOM_CODE_LENGTH,
   ROOM_PRESET_META,
   ROOM_PRESET_ORDER,
   type RoomPresetId,
 } from '@tank-war/shared';
-import { ArrowRight, ChevronRight, Crosshair, Dices, LogIn, Pause, Play, Plus, Shuffle, UserRound, Zap } from 'lucide-react';
+import {
+  ArrowRight,
+  ChevronRight,
+  Cloud,
+  Crosshair,
+  Dices,
+  LogIn,
+  Pause,
+  Play,
+  Plus,
+  Shuffle,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
 import { HomeSimCanvas } from './HomeSimCanvas';
+import { PosterAvatar } from './PosterAvatar';
+import type { AccountSyncState } from './AccountPanel';
 
 interface HomeViewProps {
   initialRoomCode: string;
+  profile: ProfileSyncPayload | null;
+  syncState: AccountSyncState;
+  equippedPosterId: string;
+  onOpenAccount: () => void;
+  onOpenCollection: () => void;
   onCreateRoom: (name: string) => void;
   onQuickSolo: (
     name: string,
@@ -104,6 +125,11 @@ const FormationIcon = ({ players, team }: { players: number; team: boolean }) =>
 
 export const HomeView: React.FC<HomeViewProps> = ({
   initialRoomCode,
+  profile,
+  syncState,
+  equippedPosterId,
+  onOpenAccount,
+  onOpenCollection,
   onCreateRoom,
   onQuickSolo,
   onJoinRoom,
@@ -275,16 +301,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <span className="hud-bracket hud-bracket-br" aria-hidden="true" />
 
           <div className="home-console-surface">
-            {/* Identity Bar */}
+            {/* Identity Bar + Account & Collection Shortcuts */}
             <div className="home-identity-block">
               <div className="home-field-row">
                 <label className="home-field-label" htmlFor="commander-name-input">
                   指挥官昵称
                 </label>
-                <span className="home-field-code">CALLSIGN</span>
+                <div className="home-identity-chips">
+                  <button
+                    type="button"
+                    className={`home-account-chip ${profile?.kind === 'registered' ? 'synced' : ''}`}
+                    onClick={onOpenAccount}
+                  >
+                    <Cloud size={12} />
+                    {profile?.kind === 'registered'
+                      ? syncState === 'synced'
+                        ? `已同步 · ${profile.username}`
+                        : '同步中…'
+                      : '游客 · 登录 / 注册'}
+                  </button>
+                  <button
+                    type="button"
+                    className="home-collection-chip"
+                    onClick={onOpenCollection}
+                  >
+                    <Sparkles size={12} /> 收藏
+                  </button>
+                </div>
               </div>
               <div className="home-name-input-group">
-                <UserRound size={18} aria-hidden="true" />
+                <button
+                  type="button"
+                  className="home-avatar-trigger"
+                  onClick={onOpenCollection}
+                  title="点击更换海报与棋盘"
+                  aria-label="更换海报与棋盘"
+                >
+                  <PosterAvatar
+                    posterId={equippedPosterId}
+                    name={name}
+                    color="#d9440d"
+                    size={30}
+                  />
+                </button>
                 <input
                   id="commander-name-input"
                   className="home-name-input"

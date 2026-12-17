@@ -4,6 +4,10 @@ import {
   ROOM_CODE_CHARS,
   ROOM_CODE_LENGTH,
 } from '@tank-war/shared';
+import { AccountService } from '../../server/src/account/accountService.js';
+import { handleAccountApiRequest } from '../../server/src/account/httpHandler.js';
+import { createMailer } from '../../server/src/account/mailer.js';
+import { D1SqlExecutor } from './d1Store.js';
 import { type Env, TankRoomDO } from './tankRoomDO.js';
 
 export { TankRoomDO };
@@ -38,7 +42,31 @@ export default {
           ok: true,
           service: 'tank-war-worker',
           runtime: 'cloudflare-workers',
+          cloudAccountEnabled: Boolean(env.DB),
         });
+      }
+
+      if (
+        url.pathname === '/api/me' ||
+        url.pathname.startsWith('/api/auth/') ||
+        url.pathname.startsWith('/api/cosmetics/')
+      ) {
+        if (!env.DB) {
+          return jsonResponse(
+            { ok: false, message: '云存档数据库暂未绑定，请稍后重试或使用游客模式游玩' },
+            503,
+          );
+        }
+        const service = new AccountService(new D1SqlExecutor(env.DB), {
+          redeemCodeSha256: env.REDEEM_CODE_SHA256,
+          mailer: createMailer({
+            resendApiKey: env.RESEND_API_KEY,
+            fromAddress: env.MAILER_FROM,
+          }),
+        });
+        const clientIp = request.headers.get('CF-Connecting-IP') || 'edge';
+        const res = await handleAccountApiRequest(request, service, clientIp);
+        if (res) return res;
       }
 
       if (url.pathname === '/api/rooms' && request.method === 'POST') {

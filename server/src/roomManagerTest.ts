@@ -110,29 +110,32 @@ class FakeClock {
   }
 }
 
-function createHarness() {
+function createHarness(opts?: { launchAnimMs?: number }) {
   const latestState = new Map<string, RoomStatePayload>();
   const errors = new Map<string, string[]>();
   const closed = new Map<string, Array<{ code?: number; reason?: string }>>();
 
-  const rm = new RoomManager({
-    sendRoomState(socketId, payload) {
-      latestState.set(socketId, payload);
+  const rm = new RoomManager(
+    {
+      sendRoomState(socketId, payload) {
+        latestState.set(socketId, payload);
+      },
+      sendBattleSnapshot() {
+        // no-op for state machine tests
+      },
+      sendError(socketId, message) {
+        const list = errors.get(socketId) ?? [];
+        list.push(message);
+        errors.set(socketId, list);
+      },
+      closeSocket(socketId, code, reason) {
+        const list = closed.get(socketId) ?? [];
+        list.push({ code, reason });
+        closed.set(socketId, list);
+      },
     },
-    sendBattleSnapshot() {
-      // no-op for state machine tests
-    },
-    sendError(socketId, message) {
-      const list = errors.get(socketId) ?? [];
-      list.push(message);
-      errors.set(socketId, list);
-    },
-    closeSocket(socketId, code, reason) {
-      const list = closed.get(socketId) ?? [];
-      list.push({ code, reason });
-      closed.set(socketId, list);
-    },
-  });
+    { launchAnimMs: opts?.launchAnimMs ?? 0 },
+  );
 
   const rateTracker = new SocketRateTracker();
   const transport = {
@@ -159,58 +162,84 @@ export function runRoomManagerTests(): void {
   const clock = new FakeClock();
   clock.install();
   try {
-    // 1. P0-01: Unready & build edit cancel early 450ms battle start, hard deadline stays intact
+    // 1. v2.0 3-second locked fast-start rule (14s -> clamped to 3s & locked; 1.6s -> NOT extended)
     {
       const { rm, latestState } = createHarness();
       const created = rm.createQuickSoloRoom('s1', 'Alice', 1, 'ffa');
       assert(created);
       rm.startMatch('s1');
       assert.equal(latestState.get('s1')?.phase, 'prep');
+      assert.ok((latestState.get('s1')?.roundSpawns?.length ?? 0) === 2, 'Pre-assigned spawns must be published in prep');
 
-      // Ready -> wait 200ms -> unready -> wait 400ms (total 600ms > 450ms) => must still be prep!
+      // Advance to 14s remaining, then ready -> must clamp to 3s & lock fast-start
+      clock.advance((GAME_CONSTANTS.DEFAULT_PREP_SEC - 14) * 1000);
+      const readyAt = clock.now;
       rm.setReady('s1', true);
-      clock.advance(200);
+      const stAfterReady = latestState.get('s1')!;
+      assert.equal(stAfterReady.phase, 'prep');
+      assert.equal(stAfterReady.prepFastStartLocked, true, 'Fast-start must lock ready once all humans ready');
+      assert.equal(stAfterReady.phaseEndsAt - readyAt, 3000, '14s remaining must clamp to 3000ms');
+
+      // Attempting unready or build edit during locked 3s window must be ignored
       rm.setReady('s1', false);
-      clock.advance(400);
-      assert.equal(latestState.get('s1')?.phase, 'prep', 'Unready must cancel 450ms countdown');
+      rm.updateBuild('s1', { ...DEFAULT_ATTRIBUTES(), firepower: 6 }, DEFAULT_STRATEGY());
+      assert.equal(latestState.get('s1')?.players.find((p) => p.id === created.playerId)?.ready, true);
 
-      // Ready -> edit build at 200ms => auto-unreadied & countdown cancelled
-      rm.setReady('s1', true);
-      clock.advance(200);
-      const attrs = { ...DEFAULT_ATTRIBUTES(), firepower: 6, armor: 3 };
-      rm.updateBuild('s1', attrs, DEFAULT_STRATEGY());
-      clock.advance(400);
-      assert.equal(latestState.get('s1')?.phase, 'prep', 'Editing build must cancel 450ms countdown');
-      assert.equal(
-        latestState.get('s1')?.players.find((p) => p.id === created.playerId)?.ready,
-        false,
-      );
-
-      // Hard deadline (25s total) must still fire cleanly
-      clock.advance(GAME_CONSTANTS.DEFAULT_PREP_SEC * 1000);
-      assert.equal(latestState.get('s1')?.phase, 'battle', 'Hard prep deadline must trigger battle');
+      clock.advance(2999);
+      assert.equal(latestState.get('s1')?.phase, 'prep', 'Must stay in prep until full 3s elapses');
+      clock.advance(1);
+      assert.equal(latestState.get('s1')?.phase, 'battle', 'Must enter battle exactly at 3s');
       rm.detachSocket('s1', true);
+
+      // 1b. When <= 1.6s remaining, readying MUST NOT extend deadline
+      const h2 = createHarness();
+      const c2 = h2.rm.createQuickSoloRoom('s2', 'Bob', 1, 'ffa');
+      assert(c2);
+      h2.rm.startMatch('s2');
+      const origDeadline = h2.latestState.get('s2')!.phaseEndsAt;
+      clock.advance(GAME_CONSTANTS.DEFAULT_PREP_SEC * 1000 - 1600);
+      h2.rm.setReady('s2', true);
+      assert.equal(h2.latestState.get('s2')!.phaseEndsAt, origDeadline, '1.6s remaining must NOT be extended to 3s');
+      clock.advance(1600);
+      assert.equal(h2.latestState.get('s2')?.phase, 'battle');
+      h2.rm.detachSocket('s2', true);
+
+      // 1c. Two-step lobby + poster launch animation (1500ms) + rosterReady gate
+      const h3 = createHarness({ launchAnimMs: 1500 });
+      const c3 = h3.rm.createRoom('host1', 'Host');
+      assert(c3);
+      assert.equal(h3.latestState.get('host1')?.lobbyStep, 'settings');
+      const j3 = h3.rm.joinRoom(c3.roomCode, 'guest1', 'Guest');
+      assert(j3);
+      h3.rm.setLobbyStep('host1', 'roster');
+      assert.equal(h3.latestState.get('host1')?.lobbyStep, 'roster');
+      h3.rm.startMatch('host1');
+      assert.equal(h3.latestState.get('host1')?.phase, 'lobby');
+      h3.rm.setRosterReady('guest1', true);
+      h3.rm.setPlayerCosmetics('guest1', 'ai_gemini', 'board_twin_observatory');
+      assert.equal(h3.latestState.get('guest1')?.players.find((p) => p.id === j3.playerId)?.rosterReady, true);
+      h3.rm.startMatch('host1');
+      assert.equal(h3.latestState.get('host1')?.phase, 'launching');
+      clock.advance(1500);
+      assert.equal(h3.latestState.get('host1')?.phase, 'prep');
+      h3.rm.detachSocket('host1', true);
+      h3.rm.detachSocket('guest1', true);
     }
 
-    // 2. P0-01 + P1-01: Respec inside 450ms window cancels countdown + duplicate opId does not double-deduct
+    // 2. P1-01: Duplicate respec opId does not double-deduct coupon
     {
       const { rm, latestState } = createHarness();
       const created = rm.createQuickSoloRoom('s1', 'RespecTester', 1, 'ffa');
       assert(created);
       rm.startMatch('s1');
 
-      // Give 2 coupons via internal test inspection (not exposed publicly)
       const internalRoom = (rm as unknown as { rooms: Map<string, { players: Array<{ id: string; respecCoupons: number }> }> }).rooms.get(created.roomCode)!;
       internalRoom.players[0].respecCoupons = 2;
 
       rm.updateBuild('s1', { ...DEFAULT_ATTRIBUTES(), armor: 10 }, DEFAULT_STRATEGY());
-      rm.setReady('s1', true);
-      clock.advance(200);
       rm.useRespecCoupon('s1', 1, 'op-respec-1');
-      // Duplicate opId must be idempotent
       rm.useRespecCoupon('s1', 1, 'op-respec-1');
-      clock.advance(400);
-      assert.equal(latestState.get('s1')?.phase, 'prep', 'Respec inside 450ms must cancel battle start');
+      assert.equal(latestState.get('s1')?.phase, 'prep');
       assert.equal(latestState.get('s1')?.selfPrivate?.respecCoupons, 1, 'Duplicate opId must deduct only 1 coupon');
       rm.detachSocket('s1', true);
     }
@@ -387,7 +416,7 @@ export function runRoomManagerTests(): void {
       const { rm } = createHarness();
       const created = rm.createRoom('bot_check', 'Host');
       assert(created);
-      rm.updateConfig('bot_check', { aiDifficulty: 'pro' });
+      rm.updateConfig('bot_check', { aiDifficulty: 'medium' });
       for (let i = 0; i < 5; i++) rm.addBot('bot_check');
       rm.startMatch('bot_check');
 
@@ -415,7 +444,7 @@ export function runRoomManagerTests(): void {
       const { rm: rmHof } = createHarness();
       const createdHof = rmHof.createRoom('hof_host', 'HoFHost');
       assert(createdHof);
-      rmHof.updateConfig('hof_host', { aiDifficulty: 'hof' });
+      rmHof.updateConfig('hof_host', { aiDifficulty: 'xhigh' });
       rmHof.addBot('hof_host');
       rmHof.startMatch('hof_host');
       const hofRoom = (rmHof as unknown as { rooms: Map<string, { players: Array<{ isBot: boolean; attributes: Record<string, number>; totalPointsEarned: number }> }> }).rooms.get(createdHof.roomCode)!;
@@ -472,11 +501,11 @@ export function runRoomManagerTests(): void {
       assert(created);
       for (let i = 0; i < 7; i++) rm.addBot('s4t');
       rm.updateConfig('s4t', { mode: 'team' }); // default 2 teams -> 4/4
-      rm.updateConfig('s4t', { teamCount: 4, prepDurationSec: 45, aiDifficulty: 'hof' });
+      rm.updateConfig('s4t', { teamCount: 4, prepDurationSec: 45, aiDifficulty: 'ultra' });
       const stLobby = latestState.get('s4t')!;
       assert.equal(stLobby.config.teamCount, 4);
       assert.equal(stLobby.config.prepDurationSec, 45);
-      assert.equal(stLobby.config.aiDifficulty, 'hof');
+      assert.equal(stLobby.config.aiDifficulty, 'ultra');
       assert.equal(stLobby.teams.length, 4);
       assert.equal(stLobby.players.length, 8);
       for (let tid = 0; tid < 4; tid++) {
@@ -493,7 +522,7 @@ export function runRoomManagerTests(): void {
       assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 2);
 
       rm.setReady('s4t', true);
-      clock.advance(500);
+      clock.advance(3100);
       assert.equal(latestState.get('s4t')?.phase, 'battle');
       assert.equal(latestState.get('s4t')?.selfPrivate?.lockedInterestPoints, 2);
 
@@ -633,7 +662,7 @@ export function runRoomManagerTests(): void {
       // Both ready -> enters battle on the EXACT announced mazeId
       rm.setReady('rm_host', true, 1, latestState.get('rm_host')!.selfPrivate!.buildVersion);
       rm.setReady('rm_guest_2', true, 1, latestState.get('rm_guest_2')!.selfPrivate!.buildVersion);
-      clock.advance(500);
+      clock.advance(3100);
       const battleState = latestState.get('rm_host')!;
       assert.equal(battleState.phase, 'battle');
       assert.equal(
@@ -705,25 +734,28 @@ export function runRoomManagerTests(): void {
       const privateSends: Array<{ socketId: string; state: BattlePrivateState }> = [];
       const errors = new Map<string, string[]>();
 
-      const rm = new RoomManager({
-        sendRoomState(socketId, payload) {
-          latestState.set(socketId, payload);
+      const rm = new RoomManager(
+        {
+          sendRoomState(socketId, payload) {
+            latestState.set(socketId, payload);
+          },
+          sendBattleSnapshot() {
+            throw new Error('Should use sendRaw for shared 30Hz public snapshot when sendRaw is provided');
+          },
+          sendBattlePrivate(socketId, state) {
+            privateSends.push({ socketId, state });
+          },
+          sendRaw(socketId, rawJson) {
+            rawSends.push({ socketId, raw: rawJson });
+          },
+          sendError(socketId, msg) {
+            const list = errors.get(socketId) ?? [];
+            list.push(msg);
+            errors.set(socketId, list);
+          },
         },
-        sendBattleSnapshot() {
-          throw new Error('Should use sendRaw for shared 30Hz public snapshot when sendRaw is provided');
-        },
-        sendBattlePrivate(socketId, state) {
-          privateSends.push({ socketId, state });
-        },
-        sendRaw(socketId, rawJson) {
-          rawSends.push({ socketId, raw: rawJson });
-        },
-        sendError(socketId, msg) {
-          const list = errors.get(socketId) ?? [];
-          list.push(msg);
-          errors.set(socketId, list);
-        },
-      });
+        { launchAnimMs: 0 },
+      );
 
       // 9a. Quick Solo Turbo Mode starts with 60 HP, 15 opening points, NO modules on R1
       const solo = rm.createQuickSoloRoom('t_host', 'TurboHost', 3, 'ffa', undefined, 'turbo');
@@ -744,7 +776,7 @@ export function runRoomManagerTests(): void {
       rm.startMatch('m_h1');
       rm.setReady('m_h1', true, 1, latestState.get('m_h1')!.selfPrivate!.buildVersion);
       rm.setReady('m_h2', true, 1, latestState.get('m_h2')!.selfPrivate!.buildVersion);
-      clock.advance(550);
+      clock.advance(3100);
       assert.equal(latestState.get('m_h1')?.phase, 'battle');
 
       rawSends.length = 0;
@@ -808,21 +840,24 @@ export function runRoomManagerTests(): void {
       const rawMessages: Array<{ socketId: string; raw: string }> = [];
       const errors = new Map<string, string[]>();
 
-      const rm = new RoomManager({
-        sendRoomState(socketId, payload) {
-          latestState.set(socketId, payload);
+      const rm = new RoomManager(
+        {
+          sendRoomState(socketId, payload) {
+            latestState.set(socketId, payload);
+          },
+          sendBattleSnapshot() {},
+          sendBattlePrivate() {},
+          sendRaw(socketId, rawJson) {
+            rawMessages.push({ socketId, raw: rawJson });
+          },
+          sendError(socketId, msg) {
+            const list = errors.get(socketId) ?? [];
+            list.push(msg);
+            errors.set(socketId, list);
+          },
         },
-        sendBattleSnapshot() {},
-        sendBattlePrivate() {},
-        sendRaw(socketId, rawJson) {
-          rawMessages.push({ socketId, raw: rawJson });
-        },
-        sendError(socketId, msg) {
-          const list = errors.get(socketId) ?? [];
-          list.push(msg);
-          errors.set(socketId, list);
-        },
-      });
+        { launchAnimMs: 0 },
+      );
 
       const created = rm.createRoom('v14_h', 'Host14');
       assert(created);
@@ -845,7 +880,7 @@ export function runRoomManagerTests(): void {
       // Enter battle & test manual order + horn rate-limiting
       rm.setReady('v14_h', true, 1, latestState.get('v14_h')!.selfPrivate!.buildVersion);
       rm.setReady('v14_g', true, 1, latestState.get('v14_g')!.selfPrivate!.buildVersion);
-      clock.advance(500);
+      clock.advance(3100);
       assert.equal(latestState.get('v14_h')?.phase, 'battle');
 
       rm.triggerCommanderOrder('v14_h');

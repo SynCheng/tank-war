@@ -303,5 +303,5 @@ function runRealRoomManagerBench(
 
 const MATCHES = Number(process.env.ECON_MATCHES || 36);
 const SEED = Number(process.env.ECON_SEED || 20261216);
-runRealRoomManagerBench(MATCHES, 'all_star', 'classic', SEED);
-runRealRoomManagerBench(MATCHES, 'all_star', 'turbo', SEED + 50000);
+runRealRoomManagerBench(MATCHES, 'high', 'classic', SEED);
+runRealRoomManagerBench(MATCHES, 'high', 'turbo', SEED + 50000);

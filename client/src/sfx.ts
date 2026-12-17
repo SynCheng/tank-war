@@ -7,6 +7,16 @@ class SoundEngine {
     typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_muted') === '1';
   private hornMuted =
     typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_horn_muted') === '1';
+  private bellVolume: number = (() => {
+    try {
+      if (typeof window === 'undefined') return 0.75;
+      const raw = window.localStorage?.getItem('tankwar_bell_vol');
+      const n = raw !== null ? Number(raw) : 0.75;
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0.75;
+    } catch {
+      return 0.75;
+    }
+  })();
   private activeHornVoices = 0;
   private lastPlayed = new Map<string, number>();
   private duckUntilMs = 0;
@@ -17,6 +27,57 @@ class SoundEngine {
 
   isHornMuted(): boolean {
     return this.hornMuted;
+  }
+
+  getBellVolume(): number {
+    return this.bellVolume;
+  }
+
+  setBellVolume(vol: number): number {
+    this.bellVolume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 0.75));
+    try {
+      window.localStorage?.setItem('tankwar_bell_vol', String(this.bellVolume));
+    } catch {
+      // ignore
+    }
+    return this.bellVolume;
+  }
+
+  /**
+   * Section 3.1: Crisp metallic bell strike for final 3, 2, 1 prep seconds.
+   * Seconds 3 & 2 share the same pitch; second 1 is slightly brighter with longer resonance.
+   */
+  playPrepBell(second: 3 | 2 | 1): void {
+    const ctx = this.ensureCtx();
+    if (!ctx || this.bellVolume <= 0.01) return;
+    const t = ctx.currentTime;
+    const isFinal = second === 1;
+    const baseFreq = isFinal ? 987.77 : 783.99; // B5 for final, G5 for 3 & 2
+    const partials = isFinal
+      ? [
+          { mult: 1.0, gain: 0.22, decay: 0.62 },
+          { mult: 2.01, gain: 0.11, decay: 0.36 },
+          { mult: 2.98, gain: 0.06, decay: 0.2 },
+        ]
+      : [
+          { mult: 1.0, gain: 0.18, decay: 0.38 },
+          { mult: 2.02, gain: 0.09, decay: 0.22 },
+          { mult: 3.01, gain: 0.05, decay: 0.14 },
+        ];
+
+    for (const p of partials) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq * p.mult, t);
+      const peak = p.gain * this.bellVolume;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(peak, t + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + p.decay);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + p.decay + 0.02);
+    }
   }
 
   toggleMute(): boolean {

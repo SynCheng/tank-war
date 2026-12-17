@@ -8,6 +8,7 @@ import type {
   CommanderOrderId,
   GameMode,
   GamePace,
+  LobbyStep,
   PartyMutatorId,
   RoomConfig,
   RoomPresetId,
@@ -39,7 +40,7 @@ export function isValidRoomCode(raw: string): boolean {
 }
 
 export type ClientMessage =
-  | { type: 'room:create'; name: string }
+  | { type: 'room:create'; name: string; posterId?: string; boardId?: string }
   | {
       type: 'room:quickSolo';
       name: string;
@@ -48,6 +49,9 @@ export type ClientMessage =
       pace?: GamePace;
       preset?: RoomPresetId;
       mutators?: PartyMutatorId[];
+      posterId?: string;
+      boardId?: string;
+      autoStart?: boolean;
     }
   | {
       type: 'room:join';
@@ -55,9 +59,15 @@ export type ClientMessage =
       name: string;
       reconnectPlayerId?: string;
       reconnectToken?: string;
+      posterId?: string;
+      boardId?: string;
     }
   | { type: 'room:leave' }
   | { type: 'room:updateConfig'; partial: Partial<RoomConfig> }
+  | { type: 'room:setLobbyStep'; step: LobbyStep }
+  | { type: 'room:setRosterReady'; ready: boolean }
+  | { type: 'room:balanceTeams' }
+  | { type: 'room:setCosmetics'; posterId?: string; boardId?: string }
   | { type: 'room:addBot'; personaId?: AiPersonaId }
   | { type: 'room:removeBot'; botId: string }
   | { type: 'room:setTeam'; targetId: string; teamId: number }

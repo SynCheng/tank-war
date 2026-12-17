@@ -16,3 +16,9 @@ Tank War.png
 docs/reviews/
 TankWar-*.md
 tankwar-optimization-guide.md
+
+# Local SQLite database files
+server/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

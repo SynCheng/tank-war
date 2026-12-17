@@ -60,7 +60,7 @@ function runPerfBench() {
           engineering: i % 2 === 1 ? 6 : 3,
         },
         strategy: { ...per.strategy },
-        aiDifficulty: 'all_star',
+        aiDifficulty: 'ultra',
         economyRankRatio: i / 7,
         tacticalModule: i === 0 ? 'pickup_radar' : i === 1 ? 'opening_aegis' : 'last_stand_surge',
         commanderOrder: {

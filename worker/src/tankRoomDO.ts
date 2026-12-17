@@ -5,54 +5,84 @@ import {
   type ServerMessage,
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
+import { AccountService } from '../../server/src/account/accountService.js';
+import { extractSessionTokenFromCookie } from '../../server/src/account/httpHandler.js';
+import { createMailer } from '../../server/src/account/mailer.js';
 import { RoomManager } from '../../server/src/roomManager.js';
 import {
   handleRawWsMessage,
   SocketRateTracker,
   type WsTransportHooks,
 } from '../../server/src/wsDispatcher.js';
+import { D1SqlExecutor } from './d1Store.js';
 
 export interface Env {
   TANK_ROOMS: DurableObjectNamespace<TankRoomDO>;
   ASSETS?: Fetcher;
+  DB?: D1Database;
+  REDEEM_CODE_SHA256?: string;
+  RESEND_API_KEY?: string;
+  MAILER_FROM?: string;
 }
 
 export class TankRoomDO extends DurableObject<Env> {
   private readonly sockets = new Map<string, WebSocket>();
+  private readonly socketProfiles = new Map<string, string>();
   private readonly authTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly rateTracker = new SocketRateTracker();
   private readonly roomManager: RoomManager;
   private readonly transport: WsTransportHooks;
+  private readonly accountService: AccountService | null;
   private static readonly HANDSHAKE_TIMEOUT_MS = 15_000;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+
+    this.accountService = env.DB
+      ? new AccountService(new D1SqlExecutor(env.DB), {
+          redeemCodeSha256: env.REDEEM_CODE_SHA256,
+          mailer: createMailer({
+            resendApiKey: env.RESEND_API_KEY,
+            fromAddress: env.MAILER_FROM,
+          }),
+        })
+      : null;
 
     this.transport = {
       send: (socketId, msg) => this.sendToSocket(socketId, msg),
       close: (socketId, code, reason) => this.closeSocket(socketId, code, reason),
     };
 
-    this.roomManager = new RoomManager({
-      sendRoomState: (socketId, payload) => {
-        this.sendToSocket(socketId, { type: 'room:state', payload });
+    this.roomManager = new RoomManager(
+      {
+        sendRoomState: (socketId, payload) => {
+          this.sendToSocket(socketId, { type: 'room:state', payload });
+        },
+        sendBattleSnapshot: (socketId, snapshot) => {
+          this.sendToSocket(socketId, { type: 'battle:snapshot', snapshot });
+        },
+        sendBattlePrivate: (socketId, state) => {
+          this.sendToSocket(socketId, { type: 'battle:private', state });
+        },
+        sendRaw: (socketId, rawJson) => {
+          this.sendRawToSocket(socketId, rawJson);
+        },
+        sendError: (socketId, message) => {
+          this.sendToSocket(socketId, { type: 'room:error', message });
+        },
+        closeSocket: (socketId, code, reason) => {
+          this.closeSocket(socketId, code, reason);
+        },
       },
-      sendBattleSnapshot: (socketId, snapshot) => {
-        this.sendToSocket(socketId, { type: 'battle:snapshot', snapshot });
+      {
+        onMatchSettled: (events) => {
+          if (!this.accountService) return;
+          void this.accountService.applyMatchRewards(events).catch((err) => {
+            console.error('[TankRoomDO] applyMatchRewards failed:', err);
+          });
+        },
       },
-      sendBattlePrivate: (socketId, state) => {
-        this.sendToSocket(socketId, { type: 'battle:private', state });
-      },
-      sendRaw: (socketId, rawJson) => {
-        this.sendRawToSocket(socketId, rawJson);
-      },
-      sendError: (socketId, message) => {
-        this.sendToSocket(socketId, { type: 'room:error', message });
-      },
-      closeSocket: (socketId, code, reason) => {
-        this.closeSocket(socketId, code, reason);
-      },
-    });
+    );
   }
 
   isOccupied(roomCode: string): boolean {
@@ -69,7 +99,6 @@ export class TankRoomDO extends DurableObject<Env> {
     try {
       ws.send(rawJson);
     } catch {
-      // Defer cleanup so sending errors inside a broadcast loop never re-enter broadcastRoomState
       queueMicrotask(() => this.cleanupSocket(socketId));
     }
   }
@@ -96,6 +125,7 @@ export class TankRoomDO extends DurableObject<Env> {
     this.clearAuthTimer(socketId);
     if (!this.sockets.has(socketId)) return;
     this.sockets.delete(socketId);
+    this.socketProfiles.delete(socketId);
     this.rateTracker.delete(socketId);
     this.roomManager.detachSocket(socketId, false);
   }
@@ -116,12 +146,20 @@ export class TankRoomDO extends DurableObject<Env> {
       return new Response('Invalid room code', { status: 400 });
     }
 
+    const sessionToken = extractSessionTokenFromCookie(request.headers.get('Cookie'));
+    const resolvedProfileId = this.accountService
+      ? await this.accountService.resolveProfileIdFromToken(sessionToken).catch(() => null)
+      : null;
+
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
     server.accept();
     const socketId = crypto.randomUUID();
     this.sockets.set(socketId, server);
+    if (resolvedProfileId) {
+      this.socketProfiles.set(socketId, resolvedProfileId);
+    }
 
     this.authTimers.set(
       socketId,
@@ -146,6 +184,7 @@ export class TankRoomDO extends DurableObject<Env> {
         socketId,
         rawText,
         roomCode,
+        this.socketProfiles.get(socketId),
       );
       if (this.roomManager.isSocketBound(socketId)) {
         this.clearAuthTimer(socketId);

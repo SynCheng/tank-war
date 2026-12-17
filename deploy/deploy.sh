@@ -39,7 +39,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
   fi
 fi
 
-echo "==> [1/5] 检查运行环境 (git / node >= 20 / npm)"
+echo "==> [1/5] 检查运行环境 (git / node >= 22 / npm)"
 for cmd in git node npm; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "[ERROR] 未找到命令: $cmd，请先安装。" >&2
@@ -49,8 +49,8 @@ done
 
 NODE_BIN="$(command -v node)"
 NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
-if [[ "$NODE_MAJOR" -lt 20 ]]; then
-  echo "[ERROR] Node.js 版本过低（当前 $("$NODE_BIN" -v)），需要 Node.js >= 20。" >&2
+if [[ "$NODE_MAJOR" -lt 22 ]]; then
+  echo "[ERROR] Node.js 版本过低（当前 $("$NODE_BIN" -v)），需要 Node.js >= 22（用于原生 node:sqlite）。" >&2
   exit 1
 fi
 echo "    Node: $("$NODE_BIN" -v) ($NODE_BIN)"
@@ -107,6 +107,7 @@ User=${RUN_USER}
 WorkingDirectory=${APP_DIR}
 Environment=NODE_ENV=production
 Environment=PORT=${PORT}
+EnvironmentFile=-/etc/tank-war.env
 ExecStart=${NODE_BIN} ${APP_DIR}/server/dist/index.js
 Restart=always
 RestartSec=3

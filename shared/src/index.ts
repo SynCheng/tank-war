@@ -5,4 +5,7 @@ export * from './arenaRules.js';
 export * from './tacticalModules.js';
 export * from './commanderOrders.js';
 export * from './partyMutators.js';
+export * from './rulebookData.js';
+export * from './cosmetics.js';
+export * from './accountTypes.js';
 export * from './protocol.js';

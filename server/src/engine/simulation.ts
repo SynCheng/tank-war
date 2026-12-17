@@ -31,6 +31,7 @@ import {
   type KillFeedItem,
   type MazeDef,
   type MineSnap,
+  normalizeAiDifficulty,
   type ObservedPublicClue,
   OVERLOAD_ZONE_CONSTANTS,
   type OverloadZonePhase,
@@ -188,10 +189,15 @@ interface TankEntity {
   capturePointsThisRound: number;
   chestsThisRound: number;
   damageDealt: number;
+  damageTakenHp: number;
+  damageBlockedShield: number;
+  damageTakenByCause: Partial<Record<KillCause, number>>;
   wallsBroken: number;
   teamAssistCaptures: number;
   multiBounceKillsThisRound: number;
+  tripleRicochetKillsThisRound: number;
   lowHpClutchKillsThisRound: number;
+  decisiveClutch10PctThisRound: boolean;
   zoneControlSecThisRound: number;
   hazardImpactThisRound: number;
   lastFragileBreakAt: number;
@@ -351,10 +357,15 @@ export interface BattleResult {
       capturePoints: number;
       chests: number;
       damageDealt: number;
+      damageTakenHp: number;
+      damageBlockedShield: number;
+      damageTakenByCause: Partial<Record<KillCause, number>>;
       wallsBroken: number;
       teamAssistCaptures: number;
       multiBounceKills: number;
+      tripleRicochetKills: number;
       lowHpClutchKills: number;
+      decisiveClutch10Pct: boolean;
       zoneControlSec: number;
       hazardImpact: number;
       selfKilled: boolean;
@@ -369,6 +380,87 @@ export interface BattleResult {
   tacticalPickupCollectorId?: string;
   tacticalPickupKind?: TacticalPickupKind;
   highlight?: RoundHighlightMeta;
+}
+
+export function assignParticipantSpawns(
+  maze: MazeDef,
+  mode: GameMode,
+  participants: ReadonlyArray<{ id: string; teamId: number | null }>,
+): SpawnPoint[] {
+  const shuffleIdx = (arr: number[]): number[] => {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  };
+
+  const makeCellSpawn = (r: number, c: number): SpawnPoint => {
+    const x = (c + 0.5) * maze.cellSize;
+    const y = (r + 0.5) * maze.cellSize;
+    const angle = Math.atan2(maze.height / 2 - y, maze.width / 2 - x);
+    return { x, y, angle };
+  };
+
+  if (mode !== 'team') {
+    const pool =
+      participants.length <= 4 && maze.spawns.length >= 4
+        ? maze.spawns.slice(0, 4)
+        : maze.spawns;
+    const order = shuffleIdx(pool.map((_, i) => i));
+    return participants.map((_, idx) => pool[order[idx % order.length]]);
+  }
+
+  const corners: Array<{ r: number; c: number }> = [
+    { r: 0, c: 0 },
+    { r: 0, c: maze.cols - 1 },
+    { r: maze.rows - 1, c: 0 },
+    { r: maze.rows - 1, c: maze.cols - 1 },
+  ];
+
+  const teamGroups = new Map<number, number[]>();
+  participants.forEach((p, idx) => {
+    const tid = p.teamId ?? idx;
+    const list = teamGroups.get(tid) ?? [];
+    list.push(idx);
+    teamGroups.set(tid, list);
+  });
+
+  const teamIds = Array.from(teamGroups.keys());
+  let chosenCornerOrder: number[];
+  if (teamIds.length === 2) {
+    const pair = Math.random() < 0.5 ? [0, 3] : [1, 2];
+    chosenCornerOrder = Math.random() < 0.5 ? pair : [pair[1], pair[0]];
+  } else {
+    chosenCornerOrder = shuffleIdx([0, 1, 2, 3]);
+  }
+
+  const usedCells = new Set<string>();
+  const result: SpawnPoint[] = new Array(participants.length);
+
+  teamIds.forEach((tid, tIdx) => {
+    const memberIndices = teamGroups.get(tid)!;
+    const corner = corners[chosenCornerOrder[tIdx % corners.length]];
+
+    const candidates: Array<{ r: number; c: number; d: number }> = [];
+    for (let r = 0; r < maze.rows; r++) {
+      for (let c = 0; c < maze.cols; c++) {
+        const dr = r - corner.r;
+        const dc = c - corner.c;
+        candidates.push({ r, c, d: Math.hypot(dr, dc) });
+      }
+    }
+    candidates.sort((a, b) => a.d - b.d);
+
+    for (const pIdx of memberIndices) {
+      const picked = candidates.find((cell) => !usedCells.has(`${cell.r}_${cell.c}`)) ?? candidates[0];
+      usedCells.add(`${picked.r}_${picked.c}`);
+      result[pIdx] = makeCellSpawn(picked.r, picked.c);
+    }
+  });
+
+  return result;
 }
 
 const WALL_HALF = GAME_CONSTANTS.WALL_THICKNESS / 2;
@@ -447,6 +539,7 @@ export class BattleSimulation {
       isGuaranteedFinalDuel?: boolean;
       mutators?: readonly PartyMutatorId[];
       bountyTargetId?: string | null;
+      preassignedSpawns?: ReadonlyMap<string, SpawnPoint>;
     },
   ) {
     this.round = round;
@@ -514,15 +607,18 @@ export class BattleSimulation {
     this.poisonMaxRadius = Math.hypot(maze.width / 2, maze.height / 2) + 24;
     this.poisonCurrentRadius = this.poisonMaxRadius;
 
-    // Assign spawn points:
-    // - Team mode: each team spawns clustered in a distinct map corner (diagonal corners for 2 teams)
-    // - FFA mode: <=4 players prefer the 4 corners for maximum separation; 5~8 use all 8 perimeter spawns
-    const assignedSpawns = this.assignParticipantSpawns(maze, mode, participants);
+    // Assign spawn points (reusing pre-announced prep spawns whenever provided so prep == battle frame 0)
+    const fallbackSpawns = assignParticipantSpawns(maze, mode, participants);
+    const assignedSpawns = participants.map(
+      (p, idx) => options?.preassignedSpawns?.get(p.id) ?? fallbackSpawns[idx],
+    );
 
     participants.forEach((p, idx) => {
       const sp = assignedSpawns[idx];
       const stats = computeTankStats(p.attributes);
-      const aiDifficulty: AiDifficulty = p.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY;
+      const aiDifficulty: AiDifficulty = normalizeAiDifficulty(
+        p.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY,
+      );
       const selectedMod: TacticalModuleId | null = p.tacticalModule ?? null;
       const orderCfg = cloneCommanderOrderConfig(p.commanderOrder);
       const initTempShield =
@@ -618,10 +714,15 @@ export class BattleSimulation {
         capturePointsThisRound: 0,
         chestsThisRound: 0,
         damageDealt: 0,
+        damageTakenHp: 0,
+        damageBlockedShield: 0,
+        damageTakenByCause: {},
         wallsBroken: 0,
         teamAssistCaptures: 0,
         multiBounceKillsThisRound: 0,
+        tripleRicochetKillsThisRound: 0,
         lowHpClutchKillsThisRound: 0,
+        decisiveClutch10PctThisRound: false,
         zoneControlSecThisRound: 0,
         hazardImpactThisRound: 0,
         lastFragileBreakAt: -99,
@@ -674,92 +775,6 @@ export class BattleSimulation {
       this.scheduledSpawns.push({ kind: 'chest', x: pos.x, y: pos.y, spawnAt: chestAt });
       this.chestScheduled = true;
     }
-  }
-
-  private assignParticipantSpawns(
-    maze: MazeDef,
-    mode: GameMode,
-    participants: SimParticipant[],
-  ): SpawnPoint[] {
-    const shuffleIdx = (arr: number[]): number[] => {
-      const copy = [...arr];
-      for (let i = copy.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [copy[i], copy[j]] = [copy[j], copy[i]];
-      }
-      return copy;
-    };
-
-    const makeCellSpawn = (r: number, c: number): SpawnPoint => {
-      const x = (c + 0.5) * maze.cellSize;
-      const y = (r + 0.5) * maze.cellSize;
-      const angle = Math.atan2(maze.height / 2 - y, maze.width / 2 - x);
-      return { x, y, angle };
-    };
-
-    if (mode !== 'team') {
-      // FFA: when <= 4 players, prefer the 4 corner spawns for maximum initial separation
-      const pool =
-        participants.length <= 4 && maze.spawns.length >= 4
-          ? maze.spawns.slice(0, 4)
-          : maze.spawns;
-      const order = shuffleIdx(pool.map((_, i) => i));
-      return participants.map((_, idx) => pool[order[idx % order.length]]);
-    }
-
-    // Team mode: assign each team to a distinct corner cluster so teammates start together
-    // and never spawn surrounded by enemies!
-    const corners: Array<{ r: number; c: number }> = [
-      { r: 0, c: 0 }, // 0: Top-Left
-      { r: 0, c: maze.cols - 1 }, // 1: Top-Right
-      { r: maze.rows - 1, c: 0 }, // 2: Bottom-Left
-      { r: maze.rows - 1, c: maze.cols - 1 }, // 3: Bottom-Right
-    ];
-
-    const teamGroups = new Map<number, number[]>();
-    participants.forEach((p, idx) => {
-      const tid = p.teamId ?? idx;
-      const list = teamGroups.get(tid) ?? [];
-      list.push(idx);
-      teamGroups.set(tid, list);
-    });
-
-    const teamIds = Array.from(teamGroups.keys());
-    let chosenCornerOrder: number[];
-    if (teamIds.length === 2) {
-      // 2 teams always spawn on diagonally opposite corners
-      const pair = Math.random() < 0.5 ? [0, 3] : [1, 2];
-      chosenCornerOrder = Math.random() < 0.5 ? pair : [pair[1], pair[0]];
-    } else {
-      chosenCornerOrder = shuffleIdx([0, 1, 2, 3]);
-    }
-
-    const usedCells = new Set<string>();
-    const result: SpawnPoint[] = new Array(participants.length);
-
-    teamIds.forEach((tid, tIdx) => {
-      const memberIndices = teamGroups.get(tid)!;
-      const corner = corners[chosenCornerOrder[tIdx % corners.length]];
-
-      // Sort all grid cells by proximity to this team's corner anchor
-      const candidates: Array<{ r: number; c: number; d: number }> = [];
-      for (let r = 0; r < maze.rows; r++) {
-        for (let c = 0; c < maze.cols; c++) {
-          const dr = r - corner.r;
-          const dc = c - corner.c;
-          candidates.push({ r, c, d: Math.hypot(dr, dc) });
-        }
-      }
-      candidates.sort((a, b) => a.d - b.d);
-
-      for (const pIdx of memberIndices) {
-        const picked = candidates.find((cell) => !usedCells.has(`${cell.r}_${cell.c}`)) ?? candidates[0];
-        usedCells.add(`${picked.r}_${picked.c}`);
-        result[pIdx] = makeCellSpawn(picked.r, picked.c);
-      }
-    });
-
-    return result;
   }
 
   private ownerKeyOf(tank: TankEntity): string {
@@ -1726,9 +1741,37 @@ export class BattleSimulation {
       if (hasLos) {
         score += 120;
       }
-      // Kite stance counterplay: de-prioritize invulnerable Bastion shells when another target exists
-      if (e.invulnTimer > 0 && tank.strategy.engageStance === 'kite') {
-        score -= 260;
+      // Kite stance & ultra counterplay: de-prioritize invulnerable Bastion shells when another target exists
+      if (e.invulnTimer > 0 && (tank.strategy.engageStance === 'kite' || tank.aiDifficulty === 'ultra')) {
+        score -= tank.aiDifficulty === 'ultra' ? 280 : 260;
+      }
+      // Ultra situational judgment (public info only):
+      if (tank.aiDifficulty === 'ultra') {
+        const activeCanisters = this.arenaEvents.getCanistersSnap();
+        if (activeCanisters && activeCanisters.some((c) => dist(e.x, e.y, c.x, c.y) <= 88)) {
+          score += 135;
+        }
+        if (
+          this.overloadZones.some(
+            (oz) =>
+              (oz.phase === 'charging' || oz.phase === 'warning') &&
+              dist(e.x, e.y, oz.x, oz.y) <= oz.radius + 12,
+          )
+        ) {
+          score += 110;
+        }
+        if (this.mode === 'team' && enemies.length > 1 && e.hp / e.maxHp < 0.45) {
+          const allyCloserPursuing = this.tanks.some(
+            (ally) =>
+              ally.alive &&
+              ally.id !== tank.id &&
+              this.areAllies(tank, ally) &&
+              dist(ally.x, ally.y, e.x, e.y) < Math.min(115, d - 18),
+          );
+          if (allyCloserPursuing) {
+            score -= 145;
+          }
+        }
       }
       if (score > bestScore) {
         bestScore = score;
@@ -2379,6 +2422,49 @@ export class BattleSimulation {
         }
       }
 
+      // Ultra bounded consequence evaluator (top 6 candidates, public map & visible enemies only)
+      if (tank.aiDifficulty === 'ultra' && options.length > 1) {
+        options.sort((a, b) => b.score - a.score);
+        const evalCount = Math.min(6, options.length);
+        const canistersSnap = this.arenaEvents.getCanistersSnap();
+        const hpRatioNow = tank.hp / Math.max(1, tank.maxHp);
+        for (let i = 0; i < evalCount; i++) {
+          const opt = options[i];
+          if (canistersSnap) {
+            for (const c of canistersSnap) {
+              const dc = dist(opt.pos.x, opt.pos.y, c.x, c.y);
+              if (dc <= 92) {
+                opt.score -= c.state === 'primed' ? 260 : hpRatioNow < 0.5 ? 110 : 55;
+              }
+            }
+          }
+          for (const oz of this.overloadZones) {
+            if (oz.phase === 'warning' || oz.phase === 'charging') {
+              if (dist(opt.pos.x, opt.pos.y, oz.x, oz.y) <= oz.radius + 18) {
+                opt.score -= oz.phase === 'warning' ? 240 : hpRatioNow < 0.55 ? 105 : 40;
+              }
+            }
+          }
+          if (this.poisonActive && hpRatioNow < 0.45) {
+            const dCenter = dist(opt.pos.x, opt.pos.y, this.poisonCenterX, this.poisonCenterY);
+            if (dCenter > this.poisonCurrentRadius - 48) {
+              opt.score -= 180;
+            }
+          }
+          if (visibleEnemies.length > 0 && opt.intent?.includes('打卡')) {
+            const myDist = dist(tank.x, tank.y, opt.pos.x, opt.pos.y);
+            const enemyMin = Math.min(
+              ...visibleEnemies.map((e) => dist(e.x, e.y, opt.pos.x, opt.pos.y)),
+            );
+            if (myDist + 35 < enemyMin) {
+              opt.score += 85;
+            } else if (hpRatioNow < 0.35 && enemyMin + 40 < myDist) {
+              opt.score -= 95;
+            }
+          }
+        }
+      }
+
       const pathOpts = this.getPortalPathOptions(tank);
       options.sort((a, b) => b.score - a.score);
       // Pick highest-scoring reachable option so unreachable targets cleanly fall back
@@ -2445,11 +2531,11 @@ export class BattleSimulation {
           ? 1
           : 0
         : canGeo
-          ? Math.min(tank.stats.maxBounces, tank.aiDifficulty === 'rookie' ? 1 : 3)
+          ? Math.min(tank.stats.maxBounces, tank.aiDifficulty === 'low' ? 1 : 3)
           : stance === 'ricochet'
             ? Math.min(
                 tank.stats.maxBounces,
-                tank.aiDifficulty === 'rookie' ? 0 : Math.max(diffCfg.maxRicochetScan, 2),
+                tank.aiDifficulty === 'low' ? 0 : Math.max(diffCfg.maxRicochetScan, 2),
               )
             : Math.min(tank.stats.maxBounces, Math.min(diffCfg.maxRicochetScan, 1));
 
@@ -2897,7 +2983,13 @@ export class BattleSimulation {
     const hasNimble = tank.stats.badges.has('nimble_evade');
     const mob = tank.attributes.mobility;
     const awarenessMult =
-      tank.aiDifficulty === 'rookie' ? 0.62 : tank.aiDifficulty === 'hof' ? 1.18 : 1.0;
+      tank.aiDifficulty === 'low'
+        ? 0.62
+        : tank.aiDifficulty === 'ultra'
+          ? 1.24
+          : tank.aiDifficulty === 'xhigh'
+            ? 1.18
+            : 1.0;
     // Smoothed Mobility 3 dodge milestone: avoids the abrupt 0.36s -> 0.72s cliff while continuing to reward Mob 4..10
     const lookahead =
       (hasNimble ? 0.62 + Math.max(0, mob - 3) * 0.02 : 0.36 + mob * 0.03) * awarenessMult;
@@ -4125,32 +4217,50 @@ export class BattleSimulation {
       dmg -= ovAbs;
     }
 
-    const effectiveDmg = Math.min(target.hp, dmg);
+    const prevHp = target.hp;
+    const willTriggerBastion =
+      !isPoison &&
+      target.hp - dmg <= 0 &&
+      target.stats.badges.has('unyielding_bastion') &&
+      !target.bastionUsed;
+    const effectiveDmg = willTriggerBastion
+      ? Math.max(0, prevHp - 1)
+      : Math.min(prevHp, dmg);
     const totalShownDmg = effectiveDmg + absorbed;
     const attacker = attackerId ? this.tankById.get(attackerId) : null;
 
+    const logCause: KillCause = isPoison
+      ? 'poison'
+      : isHazard
+        ? 'hazard'
+        : isCanister
+          ? 'canister'
+          : attacker && attacker.id === target.id
+            ? source.kind === 'splash'
+              ? 'self_splash'
+              : 'self_ricochet'
+            : source.kind === 'mine'
+              ? 'mine'
+              : source.kind === 'turret'
+                ? 'turret'
+                : source.kind === 'sniper'
+                  ? 'sniper'
+                  : source.kind === 'splash'
+                    ? 'splash'
+                    : (source.bounces ?? 0) >= 1
+                      ? 'ricochet'
+                      : 'direct';
+
+    if (effectiveDmg > 0) {
+      target.damageTakenHp += effectiveDmg;
+      target.damageTakenByCause[logCause] =
+        (target.damageTakenByCause[logCause] ?? 0) + effectiveDmg;
+    }
+    if (absorbed > 0) {
+      target.damageBlockedShield += absorbed;
+    }
+
     if (totalShownDmg >= 0.5) {
-      const logCause: KillCause = isPoison
-        ? 'poison'
-        : isHazard
-          ? 'hazard'
-          : isCanister
-            ? 'canister'
-            : attacker && attacker.id === target.id
-              ? source.kind === 'splash'
-                ? 'self_splash'
-                : 'self_ricochet'
-              : source.kind === 'mine'
-                ? 'mine'
-                : source.kind === 'turret'
-                  ? 'turret'
-                  : source.kind === 'sniper'
-                    ? 'sniper'
-                    : source.kind === 'splash'
-                      ? 'splash'
-                      : (source.bounces ?? 0) >= 1
-                        ? 'ricochet'
-                        : 'direct';
       target.damageLog.push({
         time: this.elapsedSec,
         sourceId: isPoison
@@ -4385,8 +4495,21 @@ export class BattleSimulation {
         if (bounces >= 2) {
           attacker.multiBounceKillsThisRound++;
         }
+        if (bounces >= 3) {
+          attacker.tripleRicochetKillsThisRound++;
+        }
         if (attacker.alive && (attacker.hp / Math.max(1, attacker.maxHp) <= 0.25 || attacker.bastionTriggered)) {
           attacker.lowHpClutchKillsThisRound++;
+        }
+        // Check decisive final kill with <= 10% remaining HP while still alive
+        if (attacker.alive && attacker.hp / Math.max(1, attacker.maxHp) <= 0.1) {
+          const aliveOwnersNow = new Set<string>();
+          for (const tk of this.tanks) {
+            if (tk.alive) aliveOwnersNow.add(this.ownerKeyOf(tk));
+          }
+          if (aliveOwnersNow.size <= 1) {
+            attacker.decisiveClutch10PctThisRound = true;
+          }
         }
         if (this.elapsedSec - attacker.lastFragileBreakAt <= 4.0) {
           attacker.hazardImpactThisRound++;
@@ -5111,6 +5234,12 @@ export class BattleSimulation {
 
       const perPlayerStats: BattleResult['perPlayerStats'] = {};
       for (const t of this.tanks) {
+        const roundedCause: Partial<Record<KillCause, number>> = {};
+        for (const [k, v] of Object.entries(t.damageTakenByCause)) {
+          if (typeof v === 'number' && v >= 0.5) {
+            roundedCause[k as KillCause] = Math.round(v);
+          }
+        }
         perPlayerStats[t.id] = {
           kills: t.killsThisRound,
           assists: t.assistsThisRound,
@@ -5118,10 +5247,15 @@ export class BattleSimulation {
           capturePoints: t.capturePointsThisRound,
           chests: t.chestsThisRound,
           damageDealt: Math.round(t.damageDealt),
+          damageTakenHp: Math.round(t.damageTakenHp),
+          damageBlockedShield: Math.round(t.damageBlockedShield),
+          damageTakenByCause: roundedCause,
           wallsBroken: t.wallsBroken,
           teamAssistCaptures: t.teamAssistCaptures,
           multiBounceKills: t.multiBounceKillsThisRound,
+          tripleRicochetKills: t.tripleRicochetKillsThisRound,
           lowHpClutchKills: t.lowHpClutchKillsThisRound,
+          decisiveClutch10Pct: t.decisiveClutch10PctThisRound,
           zoneControlSec: Math.round(t.zoneControlSecThisRound * 10) / 10,
           hazardImpact: t.hazardImpactThisRound,
           selfKilled: t.selfKilled,

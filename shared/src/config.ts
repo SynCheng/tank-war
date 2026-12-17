@@ -85,7 +85,7 @@ export const PACE_PRESETS: Record<GamePace, PacePreset> = {
     baseRoundPoints: 2,
     r1PrepSec: 25,
     defaultPrepSec: 25,
-    roundEndSec: 8,
+    roundEndSec: 4,
     summary: '100 HP · 开局 12 点 · 保底 +2/轮 · 标准 10–15 分钟深构筑对局',
   },
   turbo: {
@@ -97,7 +97,7 @@ export const PACE_PRESETS: Record<GamePace, PacePreset> = {
     baseRoundPoints: 3,
     r1PrepSec: 20,
     defaultPrepSec: 15,
-    roundEndSec: 5,
+    roundEndSec: 3,
     summary: '60 HP · 开局 15 点 · 保底 +3/轮 · 整备 20s/15s · 6–8 轮（5–8 分钟）成紫章',
   },
 };
@@ -120,8 +120,10 @@ export const GAME_CONSTANTS = {
   SVP_BONUS_POINTS: 1,
   MAX_ATTR_LEVEL: 10,
   DEFAULT_PREP_SEC: 25,
-  DEFAULT_AI_DIFFICULTY: 'pro' as AiDifficulty,
-  ROUND_END_SEC: 8,
+  DEFAULT_AI_DIFFICULTY: 'medium' as AiDifficulty,
+  ROUND_END_SEC: 4,
+  LAUNCH_ANIM_MS: 1500,
+  PREP_FAST_START_MS: 3000,
   BATTLE_END_LINGER_SEC: 2.8,
   MAX_BATTLE_SEC: 80,
   EMPTY_ROOM_GRACE_MS: 25000,
@@ -658,6 +660,7 @@ export interface AiDifficultyConfig {
   id: AiDifficulty;
   name: string;
   en: string;
+  desc: string;
   macroInterval: number; // s between macro pathing updates
   aimErrorDeg: number; // base angular jitter (deg)
   dodgeScale: number; // multiplier on bullet dodge awareness
@@ -666,13 +669,23 @@ export interface AiDifficultyConfig {
   interruptCapBonus: number; // extra targeting priority on capping enemies
 }
 
-export const AI_DIFFICULTY_ORDER: AiDifficulty[] = ['rookie', 'pro', 'all_star', 'hof'];
+export const AI_DIFFICULTY_ORDER: AiDifficulty[] = ['low', 'medium', 'high', 'xhigh', 'ultra'];
+
+export function normalizeAiDifficulty(raw: unknown): AiDifficulty {
+  if (raw === 'low' || raw === 'rookie') return 'low';
+  if (raw === 'medium' || raw === 'pro') return 'medium';
+  if (raw === 'high' || raw === 'all_star') return 'high';
+  if (raw === 'xhigh' || raw === 'hof') return 'xhigh';
+  if (raw === 'ultra') return 'ultra';
+  return 'medium';
+}
 
 export const AI_DIFFICULTY_META: Record<AiDifficulty, AiDifficultyConfig> = {
-  rookie: {
-    id: 'rookie',
-    name: '新秀',
-    en: 'ROOKIE',
+  low: {
+    id: 'low',
+    name: 'low',
+    en: 'LOW',
+    desc: '反应较慢，瞄准误差大。',
     macroInterval: 0.45,
     aimErrorDeg: 8.0,
     dodgeScale: 0.35,
@@ -680,10 +693,11 @@ export const AI_DIFFICULTY_META: Record<AiDifficulty, AiDifficultyConfig> = {
     leadAimFactor: 0.15,
     interruptCapBonus: 0,
   },
-  pro: {
-    id: 'pro',
-    name: '职业',
-    en: 'PRO',
+  medium: {
+    id: 'medium',
+    name: 'medium',
+    en: 'MEDIUM',
+    desc: '会预判移动，尝试一次反弹。',
     macroInterval: 0.25,
     aimErrorDeg: 3.5,
     dodgeScale: 0.85,
@@ -691,10 +705,11 @@ export const AI_DIFFICULTY_META: Record<AiDifficulty, AiDifficultyConfig> = {
     leadAimFactor: 0.5,
     interruptCapBonus: 60,
   },
-  all_star: {
-    id: 'all_star',
-    name: '全明星',
-    en: 'ALL-STAR',
+  high: {
+    id: 'high',
+    name: 'high',
+    en: 'HIGH',
+    desc: '更积极躲弹，能找两次反弹路线。',
     macroInterval: 0.15,
     aimErrorDeg: 1.0,
     dodgeScale: 1.15,
@@ -702,16 +717,29 @@ export const AI_DIFFICULTY_META: Record<AiDifficulty, AiDifficultyConfig> = {
     leadAimFactor: 0.78,
     interruptCapBonus: 140,
   },
-  hof: {
-    id: 'hof',
-    name: '名人堂',
-    en: 'HALL OF FAME',
+  xhigh: {
+    id: 'xhigh',
+    name: 'xhigh',
+    en: 'XHIGH',
+    desc: '快速修正目标，擅长复杂跳弹。',
     macroInterval: 0.09,
     aimErrorDeg: 0.0,
     dodgeScale: 1.38,
     maxRicochetScan: 3,
     leadAimFactor: 0.96,
     interruptCapBonus: 260,
+  },
+  ultra: {
+    id: 'ultra',
+    name: 'ultra',
+    en: 'ULTRA',
+    desc: '同时比较抢点、保命和截击，预判行动后果。',
+    macroInterval: 0.075,
+    aimErrorDeg: 0.0,
+    dodgeScale: 1.5,
+    maxRicochetScan: 3,
+    leadAimFactor: 1.0,
+    interruptCapBonus: 340,
   },
 };
 

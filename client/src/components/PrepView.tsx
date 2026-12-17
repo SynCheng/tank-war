@@ -77,6 +77,8 @@ interface PrepViewProps {
   onSelectModule?: (moduleId: TacticalModuleId | null, round: number) => boolean;
   onSetCommanderOrder?: (orderId: CommanderOrderId, autoTrigger: boolean, round: number) => boolean;
   onFastForwardBots?: () => void;
+  drawerMode?: boolean;
+  onPreviewPointsAfterSpend?: (remaining: number | null) => void;
 }
 
 const PrepCountdown: React.FC<{
@@ -86,7 +88,6 @@ const PrepCountdown: React.FC<{
   available: number;
 }> = React.memo(({ phaseEndsAt, alive, isReady, available }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const lastBeepSecRef = useRef<number>(-1);
 
   useEffect(() => {
     setNowMs(Date.now());
@@ -96,18 +97,10 @@ const PrepCountdown: React.FC<{
 
   const secsLeft = Math.max(0, Math.ceil((phaseEndsAt - nowMs) / 1000));
 
-  useEffect(() => {
-    if (!alive || isReady) return;
-    if (secsLeft > 0 && secsLeft <= 5 && secsLeft !== lastBeepSecRef.current) {
-      lastBeepSecRef.current = secsLeft;
-      sfx.playCountdownTick(secsLeft <= 3);
-    }
-  }, [secsLeft, alive, isReady]);
-
   return (
     <div className="timer-box" title={secsLeft <= 5 && available > 0 ? `还剩 ${available} 点，可留到下轮` : undefined}>
-      <Clock size={15} color={secsLeft <= 5 ? '#dc2626' : '#d9440d'} />
-      <span className={`timer-num ${secsLeft <= 5 ? 'urgent' : ''}`}>{secsLeft}s</span>
+      <Clock size={15} color={secsLeft <= 3 ? '#dc2626' : '#d9440d'} />
+      <span className={`timer-num ${secsLeft <= 3 ? 'urgent' : ''}`}>{secsLeft}s</span>
       {alive && !isReady && secsLeft <= 5 && available > 0 && (
         <span className="timer-hint">余 {available} 点可留用</span>
       )}
@@ -164,6 +157,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
   onSelectModule,
   onSetCommanderOrder,
   onFastForwardBots,
+  drawerMode = false,
+  onPreviewPointsAfterSpend,
 }) => {
   const selfPub = room.players.find((p) => p.id === room.selfId);
   const selfPriv = room.selfPrivate!;
@@ -214,7 +209,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const isConnected = connStatus === 'connected';
   const alive = Boolean(selfPub?.aliveInMatch);
   const isReady = Boolean(selfPub?.ready);
-  const canEdit = alive && isConnected && pendingRespecOpId === null;
+  const fastStartLocked = Boolean(room.prepFastStartLocked);
+  const canEdit = alive && isConnected && pendingRespecOpId === null && !fastStartLocked;
 
   const isCoarsePointer = useMemo(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;

@@ -185,7 +185,7 @@ export class TankClient {
     }
   }
 
-  async createRoom(name: string): Promise<void> {
+  async createRoom(name: string, cosmetics?: { posterId?: string; boardId?: string }): Promise<void> {
     const action = ++this.actionToken;
     this.manualClose = false;
     this.reconnectAttempt = 0;
@@ -197,7 +197,12 @@ export class TankClient {
       return;
     }
     this.session = { roomCode, name };
-    this.openSocket(roomCode, { type: 'room:create', name });
+    this.openSocket(roomCode, {
+      type: 'room:create',
+      name,
+      posterId: cosmetics?.posterId,
+      boardId: cosmetics?.boardId,
+    });
   }
 
   async quickSolo(
@@ -206,6 +211,7 @@ export class TankClient {
     mode: GameMode,
     pace: GamePace = 'classic',
     preset?: RoomPresetId,
+    cosmetics?: { posterId?: string; boardId?: string },
   ): Promise<void> {
     const action = ++this.actionToken;
     this.manualClose = false;
@@ -218,7 +224,17 @@ export class TankClient {
       return;
     }
     this.session = { roomCode, name };
-    this.openSocket(roomCode, { type: 'room:quickSolo', name, botCount, mode, pace, preset });
+    this.openSocket(roomCode, {
+      type: 'room:quickSolo',
+      name,
+      botCount,
+      mode,
+      pace,
+      preset,
+      posterId: cosmetics?.posterId,
+      boardId: cosmetics?.boardId,
+      autoStart: true,
+    });
   }
 
   joinRoom(
@@ -226,6 +242,7 @@ export class TankClient {
     name: string,
     reconnectPlayerId?: string,
     reconnectToken?: string,
+    cosmetics?: { posterId?: string; boardId?: string },
   ): void {
     const roomCode = normalizeRoomCode(rawRoomCode);
     if (!isValidRoomCode(roomCode)) {
@@ -243,6 +260,8 @@ export class TankClient {
       name,
       reconnectPlayerId,
       reconnectToken,
+      posterId: cosmetics?.posterId,
+      boardId: cosmetics?.boardId,
     });
   }
 

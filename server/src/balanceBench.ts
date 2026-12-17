@@ -345,8 +345,8 @@ assertEqualBudget('Late39', LATE_39_BUILDS, 39);
 const GAMES = Number(process.env.BENCH_GAMES || 240);
 const SEED = Number(process.env.BENCH_SEED || 20261216);
 
-runBatch('1. 同构筑四人 FFA 姿态对照 (甲6火3 = 12点)', STANCE_MIRROR_12, Math.max(240, GAMES), 2, 'all_star', SEED + 1);
-const earlyRes = runBatch('2. 真实 12 点开局构筑对照 (统一打卡拉扯脑)', EARLY_12_BUILDS, GAMES, 1, 'all_star', SEED + 2);
+runBatch('1. 同构筑四人 FFA 姿态对照 (甲6火3 = 12点)', STANCE_MIRROR_12, Math.max(240, GAMES), 2, 'high', SEED + 1);
+const earlyRes = runBatch('2. 真实 12 点开局构筑对照 (统一打卡拉扯脑)', EARLY_12_BUILDS, GAMES, 1, 'high', SEED + 2);
 printArenaMatrix('12点开局', EARLY_12_BUILDS, earlyRes);
-const lateRes = runBatch('3. 真实 39 点后期流派对照 (各配本命大脑)', LATE_39_BUILDS, GAMES, 6, 'all_star', SEED + 3);
+const lateRes = runBatch('3. 真实 39 点后期流派对照 (各配本命大脑)', LATE_39_BUILDS, GAMES, 6, 'high', SEED + 3);
 printArenaMatrix('39点后期', LATE_39_BUILDS, lateRes);

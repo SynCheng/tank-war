@@ -86,7 +86,8 @@ export type PartyMutatorId =
   | 'one_life'
   | 'tactical_night';
 
-export type AiDifficulty = 'rookie' | 'pro' | 'all_star' | 'hof';
+export type LegacyAiDifficulty = 'rookie' | 'pro' | 'all_star' | 'hof';
+export type AiDifficulty = 'low' | 'medium' | 'high' | 'xhigh' | 'ultra';
 
 export type AiPersonaId =
   | 'aggressive_shooter'
@@ -112,7 +113,9 @@ export interface RoomConfig {
   allowManualCommanderOrder?: boolean;
 }
 
-export type RoomPhase = 'lobby' | 'prep' | 'battle' | 'round_end' | 'match_end';
+export type LobbyStep = 'settings' | 'roster';
+
+export type RoomPhase = 'lobby' | 'launching' | 'prep' | 'battle' | 'round_end' | 'match_end';
 
 export interface RevealedBuild {
   attributes: Attributes;
@@ -133,6 +136,9 @@ export interface PlayerPublicState {
   commanderHp: number;
   aliveInMatch: boolean;
   ready: boolean;
+  rosterReady?: boolean;
+  posterId?: string;
+  boardId?: string;
   skipSummaryReady?: boolean;
   rematchReady?: boolean;
   respecCoupons: number;
@@ -323,9 +329,25 @@ export interface RoundHighlightMeta {
   tracePoints?: Array<{ x: number; y: number }>;
 }
 
+export interface RoundSpawnAnchor {
+  playerId: string;
+  name: string;
+  color: string;
+  teamId: number | null;
+  posterId: string;
+  x: number;
+  y: number;
+  angle: number;
+  isBot: boolean;
+  aliveInMatch: boolean;
+}
+
 export interface RoomStatePayload {
   roomCode: string;
+  matchId?: string;
   phase: RoomPhase;
+  lobbyStep?: LobbyStep;
+  prepFastStartLocked?: boolean;
   round: number;
   phaseEndsAt: number; // epoch ms
   config: RoomConfig;
@@ -338,9 +360,11 @@ export interface RoomStatePayload {
   pendingDraftStrategy?: BrainStrategy;
   currentMazeId?: number;
   nextArena?: ArenaPreview;
+  roundSpawns?: RoundSpawnAnchor[];
   activeBounty?: BountyInfo;
   mirrorOpeningLocked?: boolean;
   lastRoundSummary?: RoundSummary;
+  roundHistory?: RoundSummary[];
   champion?: {
     isTeam: boolean;
     id: string;
@@ -790,6 +814,9 @@ export interface RoundPlayerBreakdown {
   capturePoints: number;
   chestsEarned?: number;
   damageDealt: number;
+  damageTakenHp?: number;
+  damageBlockedShield?: number;
+  damageTakenByCause?: Partial<Record<KillCause, number>>;
   roundScore: number;
   pointsInterest: number;
   pointsStreak: number;
@@ -823,6 +850,9 @@ export interface RoundPlacementEntry {
   capturesThisRound: number;
   chestsThisRound: number;
   damageDealt: number;
+  damageTakenHp?: number;
+  damageBlockedShield?: number;
+  damageTakenByCause?: Partial<Record<KillCause, number>>;
   wallsBroken: number;
   teamAssistCaptures?: number;
   roundScore?: number;

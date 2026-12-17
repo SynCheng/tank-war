@@ -47,6 +47,7 @@ export function handleRawWsMessage(
   socketId: string,
   rawText: string,
   routeRoomCode?: string,
+  profileId?: string,
 ): void {
   if (utf8Encoder.encode(rawText).byteLength > WS_MAX_MESSAGE_BYTES) {
     transport.send(socketId, { type: 'room:error', message: '消息过大，已拒绝处理' });
@@ -78,7 +79,11 @@ export function handleRawWsMessage(
     }
     case 'room:create': {
       const name = typeof msg.name === 'string' && msg.name.trim() ? msg.name : '指挥官';
-      const created = roomManager.createRoom(socketId, name, routeRoomCode);
+      const created = roomManager.createRoom(socketId, name, routeRoomCode, {
+        posterId: typeof msg.posterId === 'string' ? msg.posterId : undefined,
+        boardId: typeof msg.boardId === 'string' ? msg.boardId : undefined,
+        profileId,
+      });
       if (!created) {
         transport.close(socketId, WS_CLOSE_CODES.NORMAL, 'Create failed');
       }
@@ -104,6 +109,12 @@ export function handleRawWsMessage(
         pace,
         preset,
         mutators,
+        {
+          posterId: typeof msg.posterId === 'string' ? msg.posterId : undefined,
+          boardId: typeof msg.boardId === 'string' ? msg.boardId : undefined,
+          profileId,
+          autoStart: Boolean(msg.autoStart),
+        },
       );
       if (!created) {
         transport.close(socketId, WS_CLOSE_CODES.NORMAL, 'Create failed');
@@ -120,7 +131,11 @@ export function handleRawWsMessage(
       const reconnectId = typeof msg.reconnectPlayerId === 'string' ? msg.reconnectPlayerId : undefined;
       const reconnectToken =
         typeof msg.reconnectToken === 'string' ? msg.reconnectToken : undefined;
-      const joined = roomManager.joinRoom(targetCode, socketId, name, reconnectId, reconnectToken);
+      const joined = roomManager.joinRoom(targetCode, socketId, name, reconnectId, reconnectToken, {
+        posterId: typeof msg.posterId === 'string' ? msg.posterId : undefined,
+        boardId: typeof msg.boardId === 'string' ? msg.boardId : undefined,
+        profileId,
+      });
       if (!joined) {
         const roomExists = roomManager.hasRoom(targetCode);
         transport.close(
@@ -139,6 +154,28 @@ export function handleRawWsMessage(
       if (msg.partial && typeof msg.partial === 'object') {
         roomManager.updateConfig(socketId, msg.partial);
       }
+      return;
+    }
+    case 'room:setLobbyStep': {
+      if (msg.step === 'settings' || msg.step === 'roster') {
+        roomManager.setLobbyStep(socketId, msg.step);
+      }
+      return;
+    }
+    case 'room:setRosterReady': {
+      roomManager.setRosterReady(socketId, Boolean(msg.ready));
+      return;
+    }
+    case 'room:balanceTeams': {
+      roomManager.balanceTeams(socketId);
+      return;
+    }
+    case 'room:setCosmetics': {
+      roomManager.setPlayerCosmetics(
+        socketId,
+        typeof msg.posterId === 'string' ? msg.posterId : undefined,
+        typeof msg.boardId === 'string' ? msg.boardId : undefined,
+      );
       return;
     }
     case 'room:addBot': {

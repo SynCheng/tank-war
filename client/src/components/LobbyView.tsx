@@ -1,80 +1,124 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AI_DIFFICULTY_META,
-  AI_DIFFICULTY_ORDER,
+  BOARD_CATALOG,
+  DEFAULT_BOARD_ID,
+  DEFAULT_POSTER_ID,
   detectRoomPreset,
   GAME_CONSTANTS,
+  getBoardOrDefault,
   getMutatorConflictReason,
+  getPosterOrDefault,
+  getUnlockProgressText,
+  type LobbyStep,
   MAX_ACTIVE_MUTATORS,
   PACE_PRESETS,
   PARTY_MUTATOR_META,
   PARTY_MUTATOR_ORDER,
   type PartyMutatorId,
+  type PlayerPublicState,
+  POSTER_CATALOG,
+  type ProgressStatsSnapshot,
   ROOM_PRESET_META,
   ROOM_PRESET_ORDER,
   type RoomConfig,
   type RoomStatePayload,
   TEAM_META,
 } from '@tank-war/shared';
-import { Bot, Check, Copy, Crown, LogOut, Play, Settings, Trash2, Users } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Bot,
+  Check,
+  Copy,
+  Crown,
+  Image as ImageIcon,
+  Lock,
+  LogOut,
+  Play,
+  Settings,
+  Shuffle,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
 import { RulesButton } from './RulesButton';
-import { MiniTankSvg } from './BlueprintIcons';
+import { AiStrengthSelector } from './AiStrengthSelector';
 
-const AI_DIFF_SUMMARY: Record<string, string> = {
-  rookie: '随意加点、直线交火，不主动攒利息或洗点',
-  pro: '按流派凑 3/6/9 徽章，残血会尝试洗点保命',
-  all_star: '精准预判折射与躲弹，中前期主动运营存利息',
-  hof: '满级折射微操 + 纪律性经济爆发，后期直冲名人堂紫章',
+const DEFAULT_PROGRESS: ProgressStatsSnapshot = {
+  winsTotal: 0,
+  roundWinsTotal: 0,
+  capturesTotal: 0,
+  earnedAwards: [],
+  earnedFeats: [],
 };
 
 interface LobbyViewProps {
   room: RoomStatePayload;
+  ownedPosters?: readonly string[];
+  ownedBoards?: readonly string[];
+  progressStats?: ProgressStatsSnapshot;
   onUpdateConfig: (partial: Partial<RoomConfig>) => void;
+  onSetLobbyStep: (step: LobbyStep) => void;
+  onSetRosterReady: (ready: boolean) => void;
+  onBalanceTeams: () => void;
+  onSetCosmetics: (posterId?: string, boardId?: string) => void;
   onAddBot: () => void;
   onRemoveBot: (botId: string) => void;
   onSetTeam: (targetId: string, teamId: number) => void;
   onStartMatch: () => void;
   onLeave: () => void;
+  onOpenCollection?: () => void;
 }
 
 export const LobbyView: React.FC<LobbyViewProps> = ({
   room,
+  ownedPosters = [DEFAULT_POSTER_ID],
+  ownedBoards = [DEFAULT_BOARD_ID],
+  progressStats = DEFAULT_PROGRESS,
   onUpdateConfig,
+  onSetLobbyStep,
+  onSetRosterReady,
+  onBalanceTeams,
+  onSetCosmetics,
   onAddBot,
   onRemoveBot,
   onSetTeam,
   onStartMatch,
   onLeave,
+  onOpenCollection,
 }) => {
   const [copied, setCopied] = useState(false);
   const [copyFallbackUrl, setCopyFallbackUrl] = useState<string | null>(null);
   const [showMutators, setShowMutators] = useState(false);
+  const [previewPlayer, setPreviewPlayer] = useState<PlayerPublicState | null>(null);
+  const [selfPickerOpen, setSelfPickerOpen] = useState(false);
+  const [pickerTab, setPickerTab] = useState<'poster' | 'board'>('poster');
+  const [failedImgs, setFailedImgs] = useState<Record<string, boolean>>({});
 
+  const ownedPosterSet = useMemo(() => new Set(ownedPosters), [ownedPosters]);
+  const ownedBoardSet = useMemo(() => new Set(ownedBoards), [ownedBoards]);
+
+  const lobbyStep: LobbyStep = room.lobbyStep ?? 'settings';
   const activeMutators: PartyMutatorId[] = room.config.mutators ?? [];
-  const activePreset = room.config.preset ?? detectRoomPreset(room.config.pace ?? 'classic', activeMutators);
-
-  const toggleMutator = (mid: PartyMutatorId) => {
-    if (!isHost) return;
-    if (activeMutators.includes(mid)) {
-      onUpdateConfig({ mutators: activeMutators.filter((m) => m !== mid) });
-    } else {
-      const reason = getMutatorConflictReason(mid, activeMutators, room.config.mode);
-      if (reason) return;
-      onUpdateConfig({ mutators: [...activeMutators, mid] });
-    }
-  };
+  const activePreset =
+    room.config.preset ?? detectRoomPreset(room.config.pace ?? 'classic', activeMutators);
 
   const self = room.players.find((p) => p.id === room.selfId);
   const isHost = Boolean(self?.isHost);
   const offlineHumans = room.players.filter((p) => !p.isBot && !p.connected);
   const activeRoster = room.players.filter((p) => p.isBot || p.connected);
+  const onlineHumans = room.players.filter((p) => !p.isBot && p.connected);
+  const unreadyOtherHumans = onlineHumans.filter((p) => p.id !== room.selfId && !p.rosterReady);
+
   const populatedTeamCount =
     room.config.mode === 'team'
       ? new Set(activeRoster.map((p) => p.teamId).filter((t) => t !== null)).size
       : 0;
   const teamNotReady = room.config.mode === 'team' && populatedTeamCount < 2;
   const tooFewActive = activeRoster.length < GAME_CONSTANTS.MIN_PLAYERS;
-  const canStart = !tooFewActive && !teamNotReady;
+  const waitingOthers = isHost && unreadyOtherHumans.length > 0;
+  const canLaunch = !tooFewActive && !teamNotReady && !waitingOthers;
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
 
@@ -87,32 +131,21 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           setCopyFallbackUrl(null);
           window.setTimeout(() => setCopied(false), 1800);
         })
-        .catch(() => {
-          setCopyFallbackUrl(inviteUrl);
-        });
+        .catch(() => setCopyFallbackUrl(inviteUrl));
     } else {
       setCopyFallbackUrl(inviteUrl);
     }
   };
 
-  const teamCounts =
-    room.config.mode === 'team'
-      ? TEAM_META.slice(0, room.config.teamCount).map((tm) => ({
-          ...tm,
-          count: activeRoster.filter((p) => p.teamId === tm.teamId).length,
-        }))
-      : [];
-  const emptyTeamCount = teamCounts.filter((t) => t.count === 0).length;
-
-  const autoBalanceTeams = () => {
-    if (!isHost || room.config.mode !== 'team') return;
-    const count = room.config.teamCount;
-    activeRoster.forEach((p, idx) => {
-      const targetTeam = idx % count;
-      if (p.teamId !== targetTeam) {
-        onSetTeam(p.id, targetTeam);
-      }
-    });
+  const toggleMutator = (mid: PartyMutatorId) => {
+    if (!isHost) return;
+    if (activeMutators.includes(mid)) {
+      onUpdateConfig({ mutators: activeMutators.filter((m) => m !== mid) });
+    } else {
+      const reason = getMutatorConflictReason(mid, activeMutators, room.config.mode);
+      if (reason) return;
+      onUpdateConfig({ mutators: [...activeMutators, mid] });
+    }
   };
 
   const fillBotsTo = (targetTotal: number) => {
@@ -125,14 +158,180 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
     }
   };
 
-  const startBlockReason = tooFewActive
-    ? `还差 ${GAME_CONSTANTS.MIN_PLAYERS - activeRoster.length} 人即可开赛，邀请好友或添加 AI`
+  const summaryLine = [
+    room.config.mode === 'team' ? `组队 · ${room.config.teamCount} 队` : '自由混战',
+    activeMutators.includes('one_life')
+      ? '一命定胜负'
+      : room.config.pace === 'turbo'
+        ? '极速'
+        : '经典',
+    `${room.config.prepDurationSec} 秒整备`,
+    `AI ${AI_DIFFICULTY_META[room.config.aiDifficulty]?.name ?? room.config.aiDifficulty}`,
+    ...(activeMutators.length > 0
+      ? [activeMutators.map((m) => PARTY_MUTATOR_META[m].shortTag).join('+')]
+      : []),
+  ].join(' · ');
+
+  const launchBlockReason = tooFewActive
+    ? `还差 ${GAME_CONSTANTS.MIN_PLAYERS - activeRoster.length} 人即可出战，可邀请好友或添加 AI`
     : teamNotReady
       ? '组队模式至少需要 2 支有在线成员的队伍'
-      : undefined;
+      : waitingOthers
+        ? `等待 ${unreadyOtherHumans.map((p) => p.name).join('、')} 确认出战`
+        : undefined;
+
+  const markImgFailed = (key: string) =>
+    setFailedImgs((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+
+  const renderPosterCard = (p: PlayerPublicState) => {
+    const poster = getPosterOrDefault(p.posterId);
+    const board = getBoardOrDefault(p.boardId);
+    const isSelf = p.id === room.selfId;
+    const isOffline = !p.isBot && !p.connected;
+    const teamMeta =
+      room.config.mode === 'team' && p.teamId !== null ? TEAM_META[p.teamId] : null;
+    const accent = teamMeta?.color ?? p.color;
+    const teamLetter =
+      room.config.mode === 'team' && p.teamId !== null ? String.fromCharCode(65 + p.teamId) : null;
+    const posterImgKey = `poster:${poster.id}`;
+    const boardImgKey = `board:${board.id}`;
+
+    return (
+      <div
+        key={p.id}
+        className={`roster-poster-card ${isSelf ? 'self' : ''} ${isOffline ? 'offline' : ''} ${p.rosterReady ? 'ready' : ''}`}
+        style={{ borderColor: isSelf ? '#d9440d' : accent }}
+        onClick={() => {
+          if (isSelf) {
+            setSelfPickerOpen(true);
+          } else {
+            setPreviewPlayer(p);
+          }
+        }}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (isSelf) setSelfPickerOpen(true);
+            else setPreviewPlayer(p);
+          }
+        }}
+        aria-label={isSelf ? `${p.name}（我），点击更换海报和棋盘` : `${p.name}，点击预览搭配`}
+      >
+        <div className="roster-poster-media">
+          {!failedImgs[posterImgKey] ? (
+            <img
+              src={poster.imageUrl}
+              alt={poster.name}
+              onError={() => markImgFailed(posterImgKey)}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                objectPosition: `50% ${poster.avatarCropY}%`,
+              }}
+            />
+          ) : (
+            <div className="roster-poster-fallback" style={{ background: accent }}>
+              <span>{teamLetter ?? p.name.slice(0, 1)}</span>
+              <small>{poster.name}</small>
+            </div>
+          )}
+
+          <div className="roster-poster-top-tags">
+            {teamLetter && (
+              <span className="roster-team-pill" style={{ background: accent }}>
+                {teamLetter} 队
+              </span>
+            )}
+            {p.isHost && (
+              <span className="roster-badge-chip host">
+                <Crown size={11} /> 房主
+              </span>
+            )}
+            {p.isBot && <span className="roster-badge-chip ai">AI</span>}
+            {isSelf && <span className="roster-badge-chip me">我</span>}
+            {isOffline && <span className="roster-badge-chip offline">断线</span>}
+          </div>
+
+          {isHost && p.isBot && (
+            <button
+              type="button"
+              className="roster-bot-remove"
+              title={`移除 AI ${p.name}`}
+              aria-label={`移除 AI ${p.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemoveBot(p.id);
+              }}
+            >
+              <Trash2 size={12} />
+            </button>
+          )}
+
+          <div className="roster-poster-bottom">
+            <div className="roster-poster-player-row">
+              <span className="roster-player-name">{p.name}</span>
+              <span className={`roster-ready-stamp ${p.rosterReady ? 'ok' : ''}`}>
+                {p.rosterReady ? '✓ 已确认' : isOffline ? '离线' : '未确认'}
+              </span>
+            </div>
+            <div className="roster-poster-title">{poster.name}</div>
+          </div>
+        </div>
+
+        {/* Bottom horizontal board thumbnail strip */}
+        <div className="roster-board-strip">
+          <div className="roster-board-thumb">
+            {!failedImgs[boardImgKey] ? (
+              <img
+                src={board.imageUrl}
+                alt={board.name}
+                onError={() => markImgFailed(boardImgKey)}
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+              />
+            ) : (
+              <div style={{ width: '100%', height: '100%', background: board.accentColor }} />
+            )}
+          </div>
+          <span className="roster-board-name">{board.name}</span>
+          <span className="roster-board-hint">{isSelf ? '换图' : '预览'}</span>
+        </div>
+
+        {room.config.mode === 'team' && (isHost || isSelf) && (
+          <div
+            className="roster-quick-team-bar"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {TEAM_META.slice(0, room.config.teamCount).map((tm) => {
+              const active = p.teamId === tm.teamId;
+              const letter = String.fromCharCode(65 + tm.teamId);
+              return (
+                <button
+                  key={tm.teamId}
+                  type="button"
+                  className={`roster-team-mini-btn ${active ? 'active' : ''}`}
+                  style={{
+                    borderColor: active ? tm.color : 'var(--border)',
+                    background: active ? tm.color : 'transparent',
+                    color: active ? '#fff' : tm.color,
+                  }}
+                  onClick={() => onSetTeam(p.id, tm.teamId)}
+                >
+                  {letter}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="lobby-container">
+      {/* Shared Top Bar */}
       <div className="lobby-topbar">
         <div className="lobby-invite">
           <div className="room-code-pill">
@@ -141,8 +340,22 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           </div>
           <button className="btn btn-secondary btn-sm" onClick={copyInviteLink} aria-live="polite">
             {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
-            {copied ? '链接已复制' : '复制邀请链接'}
+            {copied ? '链接已复制' : '复制邀请'}
           </button>
+          {lobbyStep === 'roster' && (
+            <div className="lobby-summary-chip" title={summaryLine}>
+              <span>{summaryLine}</span>
+              {isHost && (
+                <button
+                  type="button"
+                  className="lobby-summary-edit-btn"
+                  onClick={() => onSetLobbyStep('settings')}
+                >
+                  <Settings size={12} /> 修改设置
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="lobby-actions">
@@ -150,22 +363,12 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           <button className="btn btn-secondary btn-sm" onClick={onLeave}>
             <LogOut size={14} /> 离开房间
           </button>
-          {isHost && (
-            <button
-              className="btn btn-primary"
-              disabled={!canStart}
-              onClick={onStartMatch}
-              title={startBlockReason}
-            >
-              <Play size={16} /> 开始比赛 ({activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS})
-            </button>
-          )}
         </div>
       </div>
 
       {copyFallbackUrl && (
         <div className="copy-fallback-box" role="status">
-          <span>浏览器未开放自动剪贴板，请手动全选复制链接（或直接报房号 <strong>{room.roomCode}</strong>）：</span>
+          <span>请手动复制邀请链接（或报房号 <strong>{room.roomCode}</strong>）：</span>
           <input
             className="copy-fallback-input"
             readOnly
@@ -182,546 +385,526 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         </div>
       )}
 
-      {isHost && startBlockReason && (
-        <div className="lobby-start-hint" role="status">
-          {startBlockReason}
-        </div>
-      )}
-
-      <div className="lobby-grid">
-        {/* Roster Panel */}
-        <div className="panel-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <div className="panel-title">
-              <Users size={18} color="#d9440d" /> 参赛编队
-              {offlineHumans.length > 0 && `（离线 ${offlineHumans.length}）`}
+      {/* ===== STEP 1: ROOM SETTINGS ===== */}
+      {lobbyStep === 'settings' && (
+        <div className="panel-card lobby-settings-stage">
+          <div className="lobby-step-header">
+            <div>
+              <div className="panel-title">
+                <Settings size={18} color="#d9440d" /> 第 1 步 · 本局规则设置
+              </div>
+              <p className="lobby-step-sub">
+                {isHost
+                  ? '先定好对战模式、节奏、变体与电脑强度，再进入海报组队页调整阵容与外观。'
+                  : '房主正在确认本局规则设置，完成后将自动同步至海报组队页。'}
+              </p>
             </div>
-            <span className="mono-num" style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 700 }}>
-              {activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS}
-            </span>
-          </div>
-
-          {room.config.mode === 'team' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div className="lobby-team-summary" aria-label="各队人数统计" style={{ alignItems: 'center' }}>
-                {teamCounts.map((tm) => (
-                  <span
-                    key={tm.teamId}
-                    className="lobby-team-chip"
-                    style={{
-                      borderLeft: `3px solid ${tm.color}`,
-                      opacity: tm.count === 0 ? 0.62 : 1,
-                    }}
-                  >
-                    <span style={{ color: tm.color }}>{tm.name}</span>
-                    <span className="mono-num">{tm.count} 人</span>
-                  </span>
-                ))}
-                <span className="mono-num" style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 700 }}>
-                  已入队 {populatedTeamCount}/{room.config.teamCount} 队
-                </span>
-                {isHost && activeRoster.length >= 2 && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    style={{ marginLeft: 'auto', padding: '3px 9px', fontSize: 11.5 }}
-                    onClick={autoBalanceTeams}
-                    title={`按当前在线与 AI 成员均匀分配至 ${room.config.teamCount} 支队伍`}
-                  >
-                    一键均分队伍
-                  </button>
-                )}
-              </div>
-              {emptyTeamCount > 0 && populatedTeamCount >= 2 && (
-                <div style={{ fontSize: 11.5, color: '#b45309', fontWeight: 700 }}>
-                  提示：当前有 {emptyTeamCount} 支空队伍（{teamCounts.map((t) => t.count).join('/')}），直接开赛将按已入队的 {populatedTeamCount} 支队伍对抗；可点击「一键均分队伍」。
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="roster-list">
-            {room.players.map((p, idx) => {
-              const isOfflineHuman = !p.isBot && !p.connected;
-              const seatLabel = String(idx + 1).padStart(2, '0');
-              return (
-                <div key={p.id} className={`roster-row ${isOfflineHuman ? 'offline' : ''} ${p.id === room.selfId ? 'self' : ''}`}>
-                  <div className="roster-player">
-                    <MiniTankSvg
-                      color={p.color}
-                      size={36}
-                      label={seatLabel}
-                      isBot={p.isBot}
-                    />
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        {p.name}
-                        {p.id === room.selfId && (
-                          <span style={{ fontSize: 11, color: '#d9440d', fontWeight: 800 }}>(你)</span>
-                        )}
-                        {p.isHost && <Crown size={14} color="#d97706" />}
-                        {p.isBot && <span className="ai-tag-pill">AI</span>}
-                        {isOfflineHuman && <span className="offline-pill">离线中 · 开赛将移出</span>}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="roster-actions">
-                    {room.config.mode === 'team' && (
-                      <div className="pill-group">
-                        {TEAM_META.slice(0, room.config.teamCount).map((tm) => {
-                          const canSwitch = isHost || p.id === room.selfId;
-                          const active = p.teamId === tm.teamId;
-                          return (
-                            <button
-                              key={tm.teamId}
-                              className="btn btn-sm"
-                              aria-pressed={active}
-                              disabled={!canSwitch}
-                              onClick={() => onSetTeam(p.id, tm.teamId)}
-                              style={{
-                                background: active ? tm.color : 'var(--bg-surface)',
-                                color: active ? '#fff' : 'var(--text-secondary)',
-                                border: `1px solid ${active ? tm.color : 'var(--border-strong)'}`,
-                              }}
-                            >
-                              {tm.name}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {isHost && p.isBot && (
-                      <button
-                        className="btn btn-danger btn-sm"
-                        onClick={() => onRemoveBot(p.id)}
-                        title="移除该电脑 AI" aria-label={`移除 AI ${p.name}`}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {isHost && room.players.length < GAME_CONSTANTS.MAX_PLAYERS && (
-            <div className="lobby-bots">
-              <span>AI 匿名出战，流派与加点保密</span>
-              <div className="lobby-bot-actions">
-                <button className="btn btn-secondary btn-sm" onClick={onAddBot}>
-                  <Bot size={16} /> +1 AI
-                </button>
-                {activeRoster.length < 4 && (
-                  <button className="btn btn-secondary btn-sm" onClick={() => fillBotsTo(4)}>
-                    补到 4 人
-                  </button>
-                )}
-                {activeRoster.length < 6 && (
-                  <button className="btn btn-secondary btn-sm" onClick={() => fillBotsTo(6)}>
-                    补到 6 人
-                  </button>
-                )}
-                {activeRoster.length < 8 && (
-                  <button className="btn btn-secondary btn-sm" onClick={() => fillBotsTo(8)}>
-                    补到 8 人
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Room Settings Panel */}
-        <div className="panel-card lobby-settings">
-          <div className="panel-title">
-            <Settings size={18} color="#2563eb" /> {isHost ? '房间规则配置' : '当前房规摘要'}
-          </div>
-
-          {isHost ? (
-            <>
-              <div>
-                <label className="field-label">对战模式</label>
-                <div className="pill-group">
-                  <button
-                    className="capsule-btn" aria-pressed={room.config.mode === 'ffa'}
-                    onClick={() => onUpdateConfig({ mode: 'ffa' })}
-                  >
-                    自由混战 (FFA)
-                  </button>
-                  <button
-                    className="capsule-btn" aria-pressed={room.config.mode === 'team'}
-                    onClick={() => onUpdateConfig({ mode: 'team' })}
-                  >
-                    组队对抗 (Team)
-                  </button>
-                </div>
-              </div>
-
-              {room.config.mode === 'team' && (
-                <div>
-                  <label className="field-label">分队数量</label>
-                  <div className="pill-group">
-                    {[2, 3, 4].map((n) => (
-                      <button
-                        key={n}
-                        className="capsule-btn" aria-pressed={room.config.teamCount === n}
-                        onClick={() => onUpdateConfig({ teamCount: n })}
-                      >
-                        {n} 支队伍
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <label className="field-label">玩法预设</label>
-                <div className="pill-group">
-                  {ROOM_PRESET_ORDER.map((pid) => {
-                    const meta = ROOM_PRESET_META[pid];
-                    const active = activePreset === pid;
-                    return (
-                      <button
-                        key={pid}
-                        className="capsule-btn"
-                        aria-pressed={active}
-                        onClick={() => onUpdateConfig({ preset: pid })}
-                        style={{ borderColor: active ? meta.accentColor : undefined }}
-                      >
-                        {pid === 'turbo' ? '⚡ ' : pid === 'party' ? '🎉 ' : ''}
-                        {meta.name}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                  {ROOM_PRESET_META[activePreset].summary}
-                </div>
-              </div>
-
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <label className="field-label" style={{ marginBottom: 0 }}>
-                    派对规则 Mutators（已选 {activeMutators.length}/{MAX_ACTIVE_MUTATORS}）
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setShowMutators((s) => !s)}
-                    style={{ fontSize: 11, padding: '2px 8px' }}
-                  >
-                    {showMutators ? '收起高级规则' : '自定义派对规则'}
-                  </button>
-                </div>
-                {activeMutators.length > 0 && !showMutators && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {activeMutators.map((mid) => (
-                      <span
-                        key={mid}
-                        className="highlight-tag"
-                        style={{
-                          borderColor: PARTY_MUTATOR_META[mid].accentColor,
-                          color: PARTY_MUTATOR_META[mid].accentColor,
-                          fontWeight: 800,
-                        }}
-                      >
-                        {PARTY_MUTATOR_META[mid].name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {showMutators && (
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))',
-                      gap: 6,
-                      marginTop: 6,
-                    }}
-                  >
-                    {PARTY_MUTATOR_ORDER.map((mid) => {
-                      const meta = PARTY_MUTATOR_META[mid];
-                      const selected = activeMutators.includes(mid);
-                      const conflict = selected
-                        ? null
-                        : getMutatorConflictReason(mid, activeMutators, room.config.mode);
-                      return (
-                        <button
-                          key={mid}
-                          type="button"
-                          disabled={Boolean(conflict)}
-                          onClick={() => toggleMutator(mid)}
-                          title={conflict ? `${conflict}｜${meta.desc}` : meta.desc}
-                          style={{
-                            textAlign: 'left',
-                            padding: '6px 8px',
-                            borderRadius: 6,
-                            border: selected
-                              ? `2px solid ${meta.accentColor}`
-                              : '1px solid var(--border)',
-                            background: selected ? `${meta.accentColor}16` : 'var(--bg-deep)',
-                            opacity: conflict ? 0.45 : 1,
-                            cursor: conflict ? 'not-allowed' : 'pointer',
-                          }}
-                        >
-                          <div style={{ fontSize: 12, fontWeight: 800, color: selected ? meta.accentColor : 'var(--text-main)' }}>
-                            {selected ? '✓ ' : ''}
-                            {meta.name}
-                          </div>
-                          <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2, lineHeight: 1.3 }}>
-                            {conflict ?? meta.shortTag}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <label className="field-label">对局节奏</label>
-                <div className="pill-group">
-                  {(['classic', 'turbo'] as const).map((p) => {
-                    const active = (room.config.pace ?? 'classic') === p;
-                    return (
-                      <button
-                        key={p}
-                        className="capsule-btn"
-                        aria-pressed={active}
-                        onClick={() => onUpdateConfig({ pace: p })}
-                      >
-                        {p === 'turbo' ? '⚡ ' : ''}
-                        {PACE_PRESETS[p].name} ({PACE_PRESETS[p].shortTag})
-                      </button>
-                    );
-                  })}
-                </div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                  {PACE_PRESETS[room.config.pace ?? 'classic'].summary}
-                </div>
-              </div>
-
-              <div>
-                <label className="field-label">每回合整备时长</label>
-                <div className="pill-group">
-                  {[15, 25, 35, 45].map((sec) => (
-                    <button
-                      key={sec}
-                      className="capsule-btn" aria-pressed={room.config.prepDurationSec === sec}
-                      onClick={() => onUpdateConfig({ prepDurationSec: sec })}
-                    >
-                      {sec} 秒
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="field-label">AI 强度</label>
-                <div className="pill-group">
-                  {AI_DIFFICULTY_ORDER.map((diff) => {
-                    const meta = AI_DIFFICULTY_META[diff];
-                    const active = (room.config.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY) === diff;
-                    return (
-                      <button
-                        key={diff}
-                        className="capsule-btn" aria-pressed={active}
-                        onClick={() => onUpdateConfig({ aiDifficulty: diff })}
-                      >
-                        {meta.name}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                  {AI_DIFF_SUMMARY[room.config.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY]}
-                </div>
-              </div>
-
-              <div>
-                <label className="field-label">战中指挥官底牌</label>
-                <div className="pill-group">
-                  <button
-                    className="capsule-btn"
-                    aria-pressed={room.config.allowManualCommanderOrder !== false}
-                    onClick={() => onUpdateConfig({ allowManualCommanderOrder: true })}
-                  >
-                    手动 + 自动兜底
-                  </button>
-                  <button
-                    className="capsule-btn"
-                    aria-pressed={room.config.allowManualCommanderOrder === false}
-                    onClick={() => onUpdateConfig({ allowManualCommanderOrder: false })}
-                  >
-                    仅自动触发（竞技）
-                  </button>
-                </div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                  {room.config.allowManualCommanderOrder === false
-                    ? '每轮仅按整备期设定的条件自动触发 1 次，零手速差异'
-                    : '战中可随时按 Q / 按钮手动发动 1 次，未按时满足危急条件自动兜底'}
-                </div>
-              </div>
-
-              {room.config.mode === 'team' && (
-                <div>
-                  <label className="field-label">洗点宝箱归属</label>
-                  <div className="pill-group">
-                    <button
-                      className="capsule-btn" aria-pressed={!room.config.respecChestForTeam}
-                      onClick={() => onUpdateConfig({ respecChestForTeam: false })}
-                    >
-                      开启者个人获得
-                    </button>
-                    <button
-                      className="capsule-btn" aria-pressed={room.config.respecChestForTeam}
-                      onClick={() => onUpdateConfig({ respecChestForTeam: true })}
-                    >
-                      全队每人获得
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="readonly-rule-grid">
-                <div className="readonly-rule-cell">
-                  <span>对战模式</span>
-                  <strong>{room.config.mode === 'ffa' ? '自由混战 (FFA)' : `组队对抗 (${room.config.teamCount} 队)`}</strong>
-                </div>
-                <div className="readonly-rule-cell">
-                  <span>玩法预设</span>
-                  <strong>{ROOM_PRESET_META[activePreset].name}</strong>
-                </div>
-                <div className="readonly-rule-cell">
-                  <span>派对规则</span>
-                  <strong>
-                    {activeMutators.length > 0
-                      ? activeMutators.map((m) => PARTY_MUTATOR_META[m].name).join(' · ')
-                      : '关闭（纯净竞技）'}
-                  </strong>
-                </div>
-                <div className="readonly-rule-cell">
-                  <span>对局节奏</span>
-                  <strong>{PACE_PRESETS[room.config.pace ?? 'classic'].shortTag}</strong>
-                </div>
-                <div className="readonly-rule-cell">
-                  <span>每回合整备</span>
-                  <strong className="mono-num">{room.config.prepDurationSec} 秒</strong>
-                </div>
-                <div className="readonly-rule-cell">
-                  <span>AI 强度</span>
-                  <strong>
-                    {AI_DIFFICULTY_META[room.config.aiDifficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY].name}
-                  </strong>
-                </div>
-                <div className="readonly-rule-cell">
-                  <span>指挥官底牌</span>
-                  <strong>
-                    {room.config.allowManualCommanderOrder === false ? '仅自动触发' : '手动 + 自动兜底'}
-                  </strong>
-                </div>
-                {room.config.mode === 'team' && (
-                  <div className="readonly-rule-cell">
-                    <span>洗点宝箱归属</span>
-                    <strong>{room.config.respecChestForTeam ? '全队每人 1 张' : '开启者 1 张'}</strong>
-                  </div>
-                )}
-              </div>
-              <div
-                style={{
-                  background: 'rgba(37, 99, 235, 0.08)',
-                  border: '1px solid rgba(37, 99, 235, 0.25)',
-                  borderRadius: 5,
-                  padding: '10px 12px',
-                  fontSize: 13,
-                  color: '#1d4ed8',
-                  fontWeight: 700,
-                }}
-              >
-                等待房主开始比赛…{room.config.mode === 'team' ? '（可在参赛编队中切换队伍）' : ''}
-              </div>
-            </>
-          )}
-
-          {/* Blueprint Formation Preview Board (fills right card cleanly & restores tank identity) */}
-          <div className="lobby-formation-board" aria-label="出战编队预览">
-            <div className="lobby-formation-head">
-              <span className="mono-num">DEPLOY.GRID // {room.config.mode === 'team' ? `${populatedTeamCount} 队对抗` : `${activeRoster.length} 车混战`}</span>
-              <span className="mono-num" style={{ color: 'var(--bp-orange)' }}>
-                READY {activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="mono-num" style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 700 }}>
+                当前在线 {activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS}
               </span>
+              {isHost && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onSetLobbyStep('roster')}
+                >
+                  进入海报组队 <ArrowRight size={16} />
+                </button>
+              )}
             </div>
-            {room.config.mode === 'team' ? (
-              <div className="lobby-formation-teams">
-                {TEAM_META.slice(0, room.config.teamCount).map((tm) => {
-                  const members = activeRoster.filter((p) => p.teamId === tm.teamId);
+          </div>
+
+          <div className="lobby-settings-grid">
+            {/* Mode & Teams */}
+            <div className="setting-box">
+              <div className="setting-label">对战模式</div>
+              <div className="pill-group">
+                <button
+                  className={`pill-btn ${room.config.mode === 'ffa' ? 'active' : ''}`}
+                  disabled={!isHost}
+                  onClick={() => onUpdateConfig({ mode: 'ffa' })}
+                >
+                  自由混战 (FFA)
+                </button>
+                <button
+                  className={`pill-btn ${room.config.mode === 'team' ? 'active' : ''}`}
+                  disabled={!isHost}
+                  onClick={() => onUpdateConfig({ mode: 'team' })}
+                >
+                  组队对抗 (2~4 队)
+                </button>
+              </div>
+              {room.config.mode === 'team' && (
+                <div style={{ marginTop: 10 }}>
+                  <div className="setting-label">队伍数量</div>
+                  <div className="pill-group">
+                    {[2, 3, 4].map((cnt) => (
+                      <button
+                        key={cnt}
+                        className={`pill-btn ${room.config.teamCount === cnt ? 'active' : ''}`}
+                        disabled={!isHost}
+                        onClick={() => onUpdateConfig({ teamCount: cnt })}
+                      >
+                        {cnt} 队
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Preset & Pace */}
+            <div className="setting-box">
+              <div className="setting-label">对局预设与节奏</div>
+              <div className="pill-group">
+                {ROOM_PRESET_ORDER.map((pid) => {
+                  const meta = ROOM_PRESET_META[pid];
                   return (
-                    <div
-                      key={tm.teamId}
-                      className="lobby-formation-bay"
-                      style={{ borderTop: `2.5px solid ${tm.color}` }}
+                    <button
+                      key={pid}
+                      className={`pill-btn ${activePreset === pid ? 'active' : ''}`}
+                      disabled={!isHost}
+                      onClick={() => onUpdateConfig({ preset: pid })}
                     >
-                      <div className="lobby-formation-bay-title" style={{ color: tm.color }}>
-                        {tm.name}
-                        <span className="mono-num">{members.length}</span>
-                      </div>
-                      <div className="lobby-formation-tanks">
-                        {members.length > 0 ? (
-                          members.map((m) => {
-                            const seat = String(room.players.findIndex((x) => x.id === m.id) + 1).padStart(2, '0');
-                            return (
-                              <div key={m.id} className="lobby-formation-unit" title={m.name}>
-                                <MiniTankSvg
-                                  color={tm.color}
-                                  size={38}
-                                  label={seat}
-                                  angleDeg={tm.teamId % 2 === 0 ? 0 : 180}
-                                  isBot={m.isBot}
-                                />
-                                <span className="lobby-formation-name">
-                                  {m.id === room.selfId ? `${m.name}(你)` : m.name}
-                                </span>
-                              </div>
-                            );
-                          })
-                        ) : (
-                          <span className="lobby-formation-empty">待编入</span>
-                        )}
-                      </div>
-                    </div>
+                      {meta.name}
+                    </button>
                   );
                 })}
               </div>
-            ) : (
-              <div className="lobby-formation-ffa">
-                {activeRoster.map((m, idx) => {
-                  const seat = String(room.players.findIndex((x) => x.id === m.id) + 1).padStart(2, '0');
-                  const angleDeg = Math.round((idx / Math.max(1, activeRoster.length)) * 360);
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
+                {ROOM_PRESET_META[activePreset].summary}
+              </div>
+              <div className="pill-group" style={{ marginTop: 8 }}>
+                {(['classic', 'turbo'] as const).map((paceId) => (
+                  <button
+                    key={paceId}
+                    className={`pill-btn ${room.config.pace === paceId ? 'active' : ''}`}
+                    disabled={!isHost}
+                    onClick={() => onUpdateConfig({ pace: paceId })}
+                  >
+                    {PACE_PRESETS[paceId].shortTag}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Prep Duration & Permissions */}
+            <div className="setting-box">
+              <div className="setting-label">整备思考时长</div>
+              <div className="pill-group">
+                {[15, 20, 25, 30, 40].map((sec) => (
+                  <button
+                    key={sec}
+                    className={`pill-btn mono-num ${room.config.prepDurationSec === sec ? 'active' : ''}`}
+                    disabled={!isHost}
+                    onClick={() => onUpdateConfig({ prepDurationSec: sec })}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <div className="setting-label">指挥令权限</div>
+                <div className="pill-group">
+                  <button
+                    className={`pill-btn ${room.config.allowManualCommanderOrder !== false ? 'active' : ''}`}
+                    disabled={!isHost}
+                    onClick={() => onUpdateConfig({ allowManualCommanderOrder: true })}
+                  >
+                    自动 + 手动 (Q)
+                  </button>
+                  <button
+                    className={`pill-btn ${room.config.allowManualCommanderOrder === false ? 'active' : ''}`}
+                    disabled={!isHost}
+                    onClick={() => onUpdateConfig({ allowManualCommanderOrder: false })}
+                  >
+                    仅自动触发
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* AI Difficulty */}
+            <div className="setting-box">
+              <div className="setting-label">电脑思考强度（仅影响电脑对手）</div>
+              <AiStrengthSelector
+                value={room.config.aiDifficulty}
+                disabled={!isHost}
+                onChange={(aiDifficulty) => onUpdateConfig({ aiDifficulty })}
+              />
+            </div>
+          </div>
+
+          {/* Collapsible Party Mutators */}
+          <div style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setShowMutators((v) => !v)}
+            >
+              派对变体规则（已选 {activeMutators.length}/{MAX_ACTIVE_MUTATORS}）{showMutators ? ' ▲' : ' ▼'}
+            </button>
+            {showMutators && (
+              <div className="mutator-grid" style={{ marginTop: 10 }}>
+                {PARTY_MUTATOR_ORDER.map((mid) => {
+                  const meta = PARTY_MUTATOR_META[mid];
+                  const active = activeMutators.includes(mid);
+                  const conflict = active
+                    ? null
+                    : getMutatorConflictReason(mid, activeMutators, room.config.mode);
                   return (
-                    <div key={m.id} className="lobby-formation-unit" title={m.name}>
-                      <MiniTankSvg
-                        color={m.color}
-                        size={40}
-                        label={seat}
-                        angleDeg={angleDeg}
-                        isBot={m.isBot}
-                      />
-                      <span className="lobby-formation-name">
-                        {m.id === room.selfId ? `${m.name}(你)` : m.name}
-                      </span>
-                    </div>
+                    <button
+                      key={mid}
+                      type="button"
+                      className={`mutator-card ${active ? 'active' : ''}`}
+                      disabled={!isHost || Boolean(conflict)}
+                      onClick={() => toggleMutator(mid)}
+                      title={conflict ?? meta.desc}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong style={{ color: active ? meta.accentColor : 'var(--text-main)' }}>
+                          {meta.name}
+                        </strong>
+                        <span className="mutator-tag">{meta.shortTag}</span>
+                      </div>
+                      <p>{conflict ?? meta.desc}</p>
+                    </button>
                   );
                 })}
               </div>
             )}
           </div>
         </div>
-      </div>
+      )}
+
+      {/* ===== STEP 2: POSTER TEAM-UP ROSTER ===== */}
+      {lobbyStep === 'roster' && (
+        <div className="lobby-roster-stage">
+          <div className="lobby-roster-toolbar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div className="panel-title" style={{ margin: 0 }}>
+                <Users size={18} color="#d9440d" /> 海报组队 ({activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS})
+              </div>
+              {offlineHumans.length > 0 && (
+                <span className="offline-pill">离线 {offlineHumans.length} 人（出战将移出）</span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {isHost && room.config.mode === 'team' && activeRoster.length >= 2 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onBalanceTeams}
+                >
+                  <Shuffle size={14} /> 均分队伍
+                </button>
+              )}
+              {isHost && room.players.length < GAME_CONSTANTS.MAX_PLAYERS && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={onAddBot}
+                  >
+                    <Bot size={14} /> + 添加电脑
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      fillBotsTo(room.config.mode === 'team' ? room.config.teamCount * 2 : 4)
+                    }
+                  >
+                    快速凑桌
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {isHost && launchBlockReason && (
+            <div className="lobby-start-hint" role="status">
+              {launchBlockReason}
+            </div>
+          )}
+
+          {/* Poster Cards Layout: Grouped by Team vs FFA Seats */}
+          {room.config.mode === 'team' ? (
+            <div className="poster-teams-grid">
+              {TEAM_META.slice(0, room.config.teamCount).map((tm) => {
+                const members = room.players.filter((p) => p.teamId === tm.teamId);
+                const letter = String.fromCharCode(65 + tm.teamId);
+                return (
+                  <div
+                    key={tm.teamId}
+                    className="poster-team-group"
+                    style={{ borderTopColor: tm.color }}
+                  >
+                    <div className="poster-team-group-head">
+                      <span style={{ color: tm.color, fontWeight: 900 }}>
+                        {letter} 队 · {tm.name}
+                      </span>
+                      <span className="mono-num" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        {members.length} 人
+                      </span>
+                    </div>
+                    <div className="poster-team-cards">
+                      {members.map(renderPosterCard)}
+                      {members.length === 0 && (
+                        <div className="poster-empty-slot">空席位（点击上方队伍字母可切入）</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="poster-ffa-grid">
+              {room.players.map(renderPosterCard)}
+            </div>
+          )}
+
+          {/* Bottom Action Dock */}
+          <div className="roster-action-dock">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {isHost && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => onSetLobbyStep('settings')}
+                >
+                  <ArrowLeft size={15} /> 返回设置
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setSelfPickerOpen(true)}
+              >
+                <ImageIcon size={15} /> 更换海报 / 棋盘
+              </button>
+              {onOpenCollection && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={onOpenCollection}
+                >
+                  打开收藏馆
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {self && !self.isBot && (
+                <button
+                  type="button"
+                  className={`btn ${self.rosterReady ? 'btn-secondary' : 'btn-primary'}`}
+                  onClick={() => onSetRosterReady(!self.rosterReady)}
+                >
+                  <Check size={16} />
+                  {self.rosterReady ? '已确认出战（点击取消）' : '确认出战'}
+                </button>
+              )}
+              {isHost && (
+                <button
+                  type="button"
+                  className="btn btn-primary launch-go-btn"
+                  disabled={!canLaunch}
+                  title={launchBlockReason}
+                  onClick={onStartMatch}
+                >
+                  <Play size={16} /> 出战 ({activeRoster.length}/{GAME_CONSTANTS.MAX_PLAYERS})
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== SELF QUICK COSMETIC PICKER MODAL ===== */}
+      {selfPickerOpen && self && (
+        <div className="cosmetic-modal-backdrop" onClick={() => setSelfPickerOpen(false)}>
+          <div className="cosmetic-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="cosmetic-modal-head">
+              <div>
+                <strong>我的出战搭配（更换不取消确认状态）</strong>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  海报对全房可见 · 棋盘仅自己战场显示，不影响迷宫碰撞
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rules-close-btn"
+                onClick={() => setSelfPickerOpen(false)}
+                aria-label="关闭搭配"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="rules-tabs" style={{ marginBottom: 12 }}>
+              <button
+                type="button"
+                className={`rules-tab-btn ${pickerTab === 'poster' ? 'active' : ''}`}
+                onClick={() => setPickerTab('poster')}
+              >
+                海报 ({ownedPosters.length}/{POSTER_CATALOG.length})
+              </button>
+              <button
+                type="button"
+                className={`rules-tab-btn ${pickerTab === 'board' ? 'active' : ''}`}
+                onClick={() => setPickerTab('board')}
+              >
+                棋盘背景 ({ownedBoards.length}/{BOARD_CATALOG.length})
+              </button>
+            </div>
+
+            {pickerTab === 'poster' ? (
+              <div className="quick-picker-grid posters">
+                {POSTER_CATALOG.map((p) => {
+                  const owned = ownedPosterSet.has(p.id);
+                  const equipped = (self.posterId ?? DEFAULT_POSTER_ID) === p.id;
+                  const prog = getUnlockProgressText(p.unlock, progressStats);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`quick-picker-item ${equipped ? 'equipped' : ''} ${!owned ? 'locked' : ''}`}
+                      disabled={!owned}
+                      onClick={() => onSetCosmetics(p.id, undefined)}
+                      title={owned ? p.subtitle : `未解锁：${prog.text}`}
+                    >
+                      <div className="quick-picker-thumb poster">
+                        <img
+                          src={p.imageUrl}
+                          alt={p.name}
+                          style={{ objectPosition: `50% ${p.avatarCropY}%` }}
+                        />
+                        {!owned && (
+                          <span className="quick-lock-badge">
+                            <Lock size={12} />
+                          </span>
+                        )}
+                      </div>
+                      <div className="quick-picker-name">{p.name}</div>
+                      <div className="quick-picker-sub">{owned ? (equipped ? '已装备' : p.categoryLabel) : prog.text}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="quick-picker-grid boards">
+                {BOARD_CATALOG.map((b) => {
+                  const owned = ownedBoardSet.has(b.id);
+                  const equipped = (self.boardId ?? DEFAULT_BOARD_ID) === b.id;
+                  const prog = getUnlockProgressText(b.unlock, progressStats);
+                  return (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className={`quick-picker-item ${equipped ? 'equipped' : ''} ${!owned ? 'locked' : ''}`}
+                      disabled={!owned}
+                      onClick={() => onSetCosmetics(undefined, b.id)}
+                      title={owned ? b.subtitle : `未解锁：${prog.text}`}
+                    >
+                      <div className="quick-picker-thumb board">
+                        <img src={b.imageUrl} alt={b.name} />
+                        {!owned && (
+                          <span className="quick-lock-badge">
+                            <Lock size={12} />
+                          </span>
+                        )}
+                      </div>
+                      <div className="quick-picker-name">{b.name}</div>
+                      <div className="quick-picker-sub">{owned ? (equipped ? '已装备' : b.subtitle) : prog.text}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ===== OTHER PLAYER LOADOUT PREVIEW MODAL ===== */}
+      {previewPlayer && (() => {
+        const poster = getPosterOrDefault(previewPlayer.posterId);
+        const board = getBoardOrDefault(previewPlayer.boardId);
+        const ownPoster = ownedPosterSet.has(poster.id);
+        const ownBoard = ownedBoardSet.has(board.id);
+        const posterProg = getUnlockProgressText(poster.unlock, progressStats);
+        const boardProg = getUnlockProgressText(board.unlock, progressStats);
+        return (
+          <div className="cosmetic-modal-backdrop" onClick={() => setPreviewPlayer(null)}>
+            <div className="cosmetic-modal-card preview-other" onClick={(e) => e.stopPropagation()}>
+              <div className="cosmetic-modal-head">
+                <div>
+                  <strong>{previewPlayer.name} 的出战搭配预览</strong>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    仅预览已装备外观 · 下方进度为你自己的解锁状态
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="rules-close-btn"
+                  onClick={() => setPreviewPlayer(null)}
+                  aria-label="关闭预览"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="other-preview-layout">
+                <div className="other-preview-poster">
+                  <img
+                    src={poster.imageUrl}
+                    alt={poster.name}
+                    style={{ objectPosition: `50% ${poster.avatarCropY}%` }}
+                  />
+                  <div className="other-preview-meta">
+                    <strong>{poster.name}</strong>
+                    <span>{ownPoster ? '你已拥有此海报' : `解锁条件：${posterProg.text}`}</span>
+                    {ownPoster && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          onSetCosmetics(poster.id, undefined);
+                          setPreviewPlayer(null);
+                        }}
+                      >
+                        使用同款海报
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="other-preview-board">
+                  <img src={board.imageUrl} alt={board.name} />
+                  <div className="other-preview-meta">
+                    <strong>{board.name}</strong>
+                    <span>{ownBoard ? '你已拥有此棋盘' : `解锁条件：${boardProg.text}`}</span>
+                    {ownBoard && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          onSetCosmetics(undefined, board.id);
+                          setPreviewPlayer(null);
+                        }}
+                      >
+                        使用同款棋盘
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

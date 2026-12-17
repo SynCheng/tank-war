@@ -26,7 +26,9 @@ import {
   computeStreakBonus,
   countHofLines,
   DEFAULT_ATTRIBUTES,
+  DEFAULT_BOARD_ID,
   DEFAULT_COMMANDER_ORDER,
+  DEFAULT_POSTER_ID,
   DEFAULT_STRATEGY,
   detectRoomPreset,
   GAME_CONSTANTS,
@@ -42,15 +44,21 @@ import {
   type HornVariant,
   IDLE_ROOM_TIMEOUT_MS,
   isUnderdogForModules,
+  isValidBoardId,
   isValidCommanderOrderId,
+  isValidPosterId,
   isValidRoomCode,
   isValidRoomPresetId,
+  type KillCause,
+  type LobbyStep,
   MAZE_BY_ID,
   MAZES,
   type MatchFunAward,
+  normalizeAiDifficulty,
   normalizeRoomCode,
   type ObservedPublicClue,
   type PartyMutatorId,
+  pickRandomBotPosterId,
   type PlayerPrivateState,
   type PlayerPublicState,
   type PostBattleBanner,
@@ -65,11 +73,13 @@ import {
   type RoundAwardInfo,
   type RoundPlacementEntry,
   type RoundPlayerBreakdown,
+  type RoundSpawnAnchor,
   type RoundSummary,
   sanitizeMutators,
   type SelfRoundAttribution,
   type SeriesRecordEntry,
   type SessionSeriesState,
+  type SpawnPoint,
   TANK_COLORS,
   type TacticalModuleId,
   TEAM_META,
@@ -77,7 +87,11 @@ import {
   VALID_STRATEGY_VALUES,
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
-import { BattleSimulation, type SimParticipant } from './engine/simulation.js';
+import {
+  assignParticipantSpawns,
+  BattleSimulation,
+  type SimParticipant,
+} from './engine/simulation.js';
 
 interface InternalPlayer {
   id: string;
@@ -94,6 +108,10 @@ interface InternalPlayer {
   commanderHp: number;
   aliveInMatch: boolean;
   ready: boolean;
+  rosterReady: boolean;
+  posterId: string;
+  boardId: string;
+  profileId?: string;
   skipSummaryReady: boolean;
   rematchReady: boolean;
 
@@ -112,10 +130,15 @@ interface InternalPlayer {
   assistsTotal: number;
   capturesTotal: number;
   damageTotal: number;
+  roundWinsTotal: number;
   wallsBrokenTotal: number;
   multiBounceKillsTotal: number;
+  tripleRicochetKillsTotal: number;
   selfSuicidesTotal: number;
   lowHpClutchTotal: number;
+  decisiveClutch10PctAchieved: boolean;
+  maxSingleRoundKills: number;
+  maxWinStreakReached: number;
   zoneControlSecTotal: number;
   runnerUpRoundsTotal: number;
   hazardImpactTotal: number;
@@ -141,7 +164,10 @@ interface InternalTeam {
 
 interface Room {
   code: string;
+  matchId: string;
   phase: RoomPhase;
+  lobbyStep: LobbyStep;
+  prepFastStartLocked: boolean;
   phaseGeneration: number;
   round: number;
   phaseEndsAt: number;
@@ -151,12 +177,14 @@ interface Room {
   mazeDeck: number[];
   currentMazeId?: number;
   nextArena?: ArenaPreview;
+  roundSpawns: RoundSpawnAnchor[];
   lastRuleId?: ArenaRuleId;
   activeBounty?: BountyInfo;
   sim: BattleSimulation | null;
   battleLingerRemaining: number;
   postBattleBanner?: PostBattleBanner;
   lastRoundSummary?: RoundSummary;
+  roundHistory: RoundSummary[];
   recentPublicClues: ObservedPublicClue[];
   champion?: RoomStatePayload['champion'];
   matchAwards?: MatchFunAward[];
@@ -212,11 +240,41 @@ function shuffle<T>(arr: T[]): T[] {
   return copy;
 }
 
+export interface MatchParticipantRewardEvent {
+  matchId: string;
+  roomCode: string;
+  profileId?: string;
+  playerId: string;
+  wonMatch: boolean;
+  roundWins: number;
+  capturesTotal: number;
+  killsTotal: number;
+  wallsBrokenTotal: number;
+  maxSingleRoundKills: number;
+  maxWinStreak: number;
+  tripleRicochetKills: number;
+  decisiveClutch10Pct: boolean;
+  awardIds: string[];
+}
+
+export interface RoomManagerOptions {
+  launchAnimMs?: number;
+  onMatchSettled?: (events: MatchParticipantRewardEvent[]) => void;
+}
+
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
   private readonly socketToRoom = new Map<string, { roomCode: string; playerId: string }>();
+  private readonly launchAnimMs: number;
+  private readonly onMatchSettled?: (events: MatchParticipantRewardEvent[]) => void;
 
-  constructor(private readonly broadcaster: RoomBroadcaster) {}
+  constructor(
+    private readonly broadcaster: RoomBroadcaster,
+    options?: RoomManagerOptions,
+  ) {
+    this.launchAnimMs = options?.launchAnimMs ?? GAME_CONSTANTS.LAUNCH_ANIM_MS;
+    this.onMatchSettled = options?.onMatchSettled;
+  }
 
   private pickColor(room: Room): string {
     const used = new Set(room.players.map((p) => p.color));
@@ -232,6 +290,9 @@ export class RoomManager {
       isBot: boolean;
       botPersona?: AiPersonaId;
       isHost: boolean;
+      posterId?: string;
+      boardId?: string;
+      profileId?: string;
     },
   ): InternalPlayer {
     const pace = getPacePreset(room.config.pace);
@@ -240,6 +301,13 @@ export class RoomManager {
     const personaStrategy = opts.botPersona
       ? { ...AI_PERSONAS[opts.botPersona].strategy }
       : DEFAULT_STRATEGY();
+    const resolvedPosterId = opts.isBot
+      ? pickRandomBotPosterId(Math.floor(Math.random() * 10000) + room.players.length * 7)
+      : isValidPosterId(opts.posterId)
+        ? opts.posterId
+        : DEFAULT_POSTER_ID;
+    const resolvedBoardId =
+      !opts.isBot && isValidBoardId(opts.boardId) ? opts.boardId : DEFAULT_BOARD_ID;
 
     return {
       id: makeId(opts.isBot ? 'bot' : 'p'),
@@ -256,6 +324,10 @@ export class RoomManager {
       commanderHp: pace.commanderStartHp,
       aliveInMatch: true,
       ready: opts.isBot,
+      rosterReady: opts.isBot,
+      posterId: resolvedPosterId,
+      boardId: resolvedBoardId,
+      profileId: opts.profileId,
       skipSummaryReady: opts.isBot,
       rematchReady: false,
       attributes: DEFAULT_ATTRIBUTES(),
@@ -273,10 +345,15 @@ export class RoomManager {
       assistsTotal: 0,
       capturesTotal: 0,
       damageTotal: 0,
+      roundWinsTotal: 0,
       wallsBrokenTotal: 0,
       multiBounceKillsTotal: 0,
+      tripleRicochetKillsTotal: 0,
       selfSuicidesTotal: 0,
       lowHpClutchTotal: 0,
+      decisiveClutch10PctAchieved: false,
+      maxSingleRoundKills: 0,
+      maxWinStreakReached: 0,
       zoneControlSecTotal: 0,
       runnerUpRoundsTotal: 0,
       hazardImpactTotal: 0,
@@ -323,6 +400,26 @@ export class RoomManager {
     return this.socketToRoom.has(socketId);
   }
 
+  /**
+   * Section 7.4: Prevent a second device signed into the same account from silently kicking an active seat.
+   */
+  isProfileInActiveSeat(profileId: string, excludeSocketId?: string): boolean {
+    for (const room of this.rooms.values()) {
+      if (room.phase === 'match_end') continue;
+      for (const p of room.players) {
+        if (
+          !p.isBot &&
+          p.connected &&
+          p.profileId === profileId &&
+          p.socketId !== excludeSocketId
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   generateAvailableCode(): string {
     let code = makeCode();
     let tries = 0;
@@ -365,7 +462,13 @@ export class RoomManager {
     socketId: string,
     playerName: string,
     preferredCode?: string,
+    opts?: { posterId?: string; boardId?: string; profileId?: string },
   ): { roomCode: string; playerId: string } | null {
+    if (opts?.profileId && this.isProfileInActiveSeat(opts.profileId, socketId)) {
+      this.broadcaster.sendError(socketId, '该账号正在对局中，暂无法在其他设备同时入座');
+      return null;
+    }
+
     this.detachSocket(socketId, true);
     let code: string;
     if (preferredCode) {
@@ -384,7 +487,10 @@ export class RoomManager {
 
     const room: Room = {
       code,
+      matchId: makeId('match'),
       phase: 'lobby',
+      lobbyStep: 'settings',
+      prepFastStartLocked: false,
       phaseGeneration: 1,
       round: 0,
       phaseEndsAt: 0,
@@ -402,8 +508,10 @@ export class RoomManager {
       players: [],
       teams: [],
       mazeDeck: [],
+      roundSpawns: [],
       sim: null,
       battleLingerRemaining: 0,
+      roundHistory: [],
       recentPublicClues: [],
       matchAwards: undefined,
       seriesMatchCount: 0,
@@ -426,6 +534,9 @@ export class RoomManager {
       name: playerName,
       isBot: false,
       isHost: true,
+      posterId: opts?.posterId,
+      boardId: opts?.boardId,
+      profileId: opts?.profileId,
     });
     room.players.push(host);
     this.rooms.set(code, room);
@@ -445,11 +556,13 @@ export class RoomManager {
     pace: GamePace = 'classic',
     preset?: RoomPresetId,
     mutators?: PartyMutatorId[],
+    opts?: { posterId?: string; boardId?: string; profileId?: string; autoStart?: boolean },
   ): { roomCode: string; playerId: string } | null {
-    const created = this.createRoom(socketId, playerName, preferredCode);
+    const created = this.createRoom(socketId, playerName, preferredCode, opts);
     if (!created) return null;
     const { roomCode, playerId } = created;
     const room = this.rooms.get(roomCode)!;
+    room.lobbyStep = 'roster';
     if (mode === 'team') {
       room.config.mode = 'team';
       room.config.teamCount = 2;
@@ -485,7 +598,11 @@ export class RoomManager {
       this.addBotInternal(room, personas[i % personas.length].id);
     }
     this.armIdleTimer(room);
-    this.broadcastRoomState(room);
+    if (opts?.autoStart) {
+      this.startMatch(socketId);
+    } else {
+      this.broadcastRoomState(room);
+    }
     return { roomCode, playerId };
   }
 
@@ -585,6 +702,7 @@ export class RoomManager {
     playerName: string,
     reconnectPlayerId?: string,
     reconnectToken?: string,
+    opts?: { posterId?: string; boardId?: string; profileId?: string },
   ): { roomCode: string; playerId: string } | null {
     const code = rawCode.trim().toUpperCase();
     const room = this.rooms.get(code);
@@ -610,7 +728,12 @@ export class RoomManager {
         currentMapping &&
         (currentMapping.roomCode !== code || currentMapping.playerId !== existing.id)
       ) {
-        this.detachSocket(socketId, true);
+        if (opts?.profileId && this.isProfileInActiveSeat(opts.profileId, socketId)) {
+      this.broadcaster.sendError(socketId, '该账号正在对局中，暂无法在其他设备同时入座');
+      return null;
+    }
+
+    this.detachSocket(socketId, true);
       }
 
       if (room.emptyDestroyTimer) {
@@ -669,6 +792,15 @@ export class RoomManager {
       this.broadcaster.sendError(socketId, '房间人数已满（最多 8 人）');
       return null;
     }
+    if (opts?.profileId && this.isProfileInActiveSeat(opts.profileId, socketId)) {
+      this.broadcaster.sendError(socketId, '该账号正在对局中，暂无法在其他设备同时入座');
+      return null;
+    }
+
+    if (opts?.profileId && this.isProfileInActiveSeat(opts.profileId, socketId)) {
+      this.broadcaster.sendError(socketId, '该账号正在对局中，暂无法在其他设备同时入座');
+      return null;
+    }
 
     this.detachSocket(socketId, true);
     if (room.emptyDestroyTimer) {
@@ -681,11 +813,15 @@ export class RoomManager {
       name: playerName,
       isBot: false,
       isHost: !hasOnlineHost,
+      posterId: opts?.posterId,
+      boardId: opts?.boardId,
+      profileId: opts?.profileId,
     });
     if (!hasOnlineHost) {
       for (const p of room.players) p.isHost = false;
     }
     room.players.push(player);
+    this.resetHumanRosterReady(room);
     this.socketToRoom.set(socketId, { roomCode: code, playerId: player.id });
     this.armIdleTimer(room);
     this.broadcastRoomState(room);
@@ -876,17 +1012,99 @@ export class RoomManager {
     if (typeof partial.respecChestForTeam === 'boolean') {
       room.config.respecChestForTeam = partial.respecChestForTeam;
     }
-    if (
-      typeof partial.aiDifficulty === 'string' &&
-      AI_DIFFICULTY_ORDER.includes(partial.aiDifficulty as AiDifficulty)
-    ) {
-      room.config.aiDifficulty = partial.aiDifficulty as AiDifficulty;
+    if (typeof partial.aiDifficulty === 'string') {
+      const rawDiff = partial.aiDifficulty as string;
+      const normalized = normalizeAiDifficulty(rawDiff);
+      if (
+        AI_DIFFICULTY_ORDER.includes(rawDiff as AiDifficulty) ||
+        rawDiff === 'rookie' ||
+        rawDiff === 'pro' ||
+        rawDiff === 'all_star' ||
+        rawDiff === 'hof'
+      ) {
+        room.config.aiDifficulty = normalized;
+      }
     }
     if (typeof partial.allowManualCommanderOrder === 'boolean') {
       room.config.allowManualCommanderOrder = partial.allowManualCommanderOrder;
     }
 
     this.syncTeams(room, prevTeamCount);
+    this.resetHumanRosterReady(room);
+    this.armIdleTimer(room);
+    this.broadcastRoomState(room);
+  }
+
+  private resetHumanRosterReady(room: Room, teamIds?: ReadonlySet<number>): void {
+    for (const p of room.players) {
+      if (p.isBot) continue;
+      if (!teamIds || (p.teamId !== null && teamIds.has(p.teamId))) {
+        p.rosterReady = false;
+      }
+    }
+  }
+
+  setLobbyStep(socketId: string, step: LobbyStep): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (!player.isHost || room.phase !== 'lobby') return;
+    if (room.lobbyStep === step) return;
+    room.lobbyStep = step;
+    this.armIdleTimer(room);
+    this.broadcastRoomState(room);
+  }
+
+  setRosterReady(socketId: string, ready: boolean): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.phase !== 'lobby' || player.isBot || !player.connected) return;
+    player.rosterReady = Boolean(ready);
+    this.armIdleTimer(room);
+    this.broadcastRoomState(room);
+  }
+
+  setPlayerCosmetics(socketId: string, posterId?: string, boardId?: string): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (player.isBot || !player.connected) return;
+    if (room.phase !== 'lobby' && room.phase !== 'match_end') return;
+    let changed = false;
+    if (posterId !== undefined && isValidPosterId(posterId) && player.posterId !== posterId) {
+      player.posterId = posterId;
+      changed = true;
+    }
+    if (boardId !== undefined && isValidBoardId(boardId) && player.boardId !== boardId) {
+      player.boardId = boardId;
+      changed = true;
+    }
+    if (changed) {
+      this.armIdleTimer(room);
+      this.broadcastRoomState(room);
+    }
+  }
+
+  balanceTeams(socketId: string): void {
+    const ctx = this.getContext(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (!player.isHost || room.phase !== 'lobby' || room.config.mode !== 'team') return;
+    const activeRoster = room.players.filter((p) => p.isBot || p.connected);
+    const count = room.config.teamCount;
+    const affected = new Set<number>();
+    activeRoster.forEach((p, idx) => {
+      const targetTeam = idx % count;
+      if (p.teamId !== targetTeam) {
+        if (p.teamId !== null) affected.add(p.teamId);
+        affected.add(targetTeam);
+        p.teamId = targetTeam;
+      }
+    });
+    if (affected.size > 0) {
+      this.resetHumanRosterReady(room, affected);
+    }
     this.armIdleTimer(room);
     this.broadcastRoomState(room);
   }
@@ -931,6 +1149,7 @@ export class RoomManager {
       return;
     }
     this.addBotInternal(room, personaId);
+    this.resetHumanRosterReady(room);
     this.armIdleTimer(room);
     this.broadcastRoomState(room);
   }
@@ -940,7 +1159,11 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (!player.isHost || room.phase !== 'lobby') return;
+    const before = room.players.length;
     room.players = room.players.filter((p) => !(p.id === targetId && p.isBot));
+    if (room.players.length !== before) {
+      this.resetHumanRosterReady(room);
+    }
     this.armIdleTimer(room);
     this.broadcastRoomState(room);
   }
@@ -958,7 +1181,13 @@ export class RoomManager {
 
     const target = room.players.find((p) => p.id === targetId);
     if (!target) return;
-    target.teamId = teamId;
+    const prevTeam = target.teamId;
+    if (prevTeam !== teamId) {
+      const affected = new Set<number>([teamId]);
+      if (prevTeam !== null) affected.add(prevTeam);
+      target.teamId = teamId;
+      this.resetHumanRosterReady(room, affected);
+    }
     this.armIdleTimer(room);
     this.broadcastRoomState(room);
   }
@@ -994,10 +1223,28 @@ export class RoomManager {
       }
     }
 
+    if (room.lobbyStep === 'roster') {
+      const unreadyOthers = room.players.filter(
+        (p) => !p.isBot && p.connected && p.id !== player.id && !p.rosterReady,
+      );
+      if (unreadyOthers.length > 0) {
+        this.broadcaster.sendError(
+          socketId,
+          `等待 ${unreadyOthers.map((p) => p.name).join('、')} 确认出战`,
+        );
+        return;
+      }
+      player.rosterReady = true;
+    }
+
     // Initialize match state
     this.clearAllDisconnectTimers(room);
+    room.matchId = makeId('match');
     room.round = 0;
     room.lastRoundSummary = undefined;
+    room.roundHistory = [];
+    room.roundSpawns = [];
+    room.prepFastStartLocked = false;
     room.recentPublicClues = [];
     room.champion = undefined;
     room.matchAwards = undefined;
@@ -1043,10 +1290,15 @@ export class RoomManager {
       p.assistsTotal = 0;
       p.capturesTotal = 0;
       p.damageTotal = 0;
+      p.roundWinsTotal = 0;
       p.wallsBrokenTotal = 0;
       p.multiBounceKillsTotal = 0;
+      p.tripleRicochetKillsTotal = 0;
       p.selfSuicidesTotal = 0;
       p.lowHpClutchTotal = 0;
+      p.decisiveClutch10PctAchieved = false;
+      p.maxSingleRoundKills = 0;
+      p.maxWinStreakReached = 0;
       p.zoneControlSecTotal = 0;
       p.runnerUpRoundsTotal = 0;
       p.hazardImpactTotal = 0;
@@ -1062,7 +1314,33 @@ export class RoomManager {
     }
     room.matchAwards = undefined;
 
-    this.enterPrepPhase(room);
+    this.enterLaunchPhase(room);
+  }
+
+  private enterLaunchPhase(room: Room): void {
+    if (this.launchAnimMs <= 0) {
+      this.enterPrepPhase(room);
+      return;
+    }
+    room.phaseGeneration++;
+    const gen = room.phaseGeneration;
+    if (room.phaseTimer) clearTimeout(room.phaseTimer);
+    this.clearEarlyAdvanceTimer(room);
+    this.clearIdleTimer(room);
+    room.phase = 'launching';
+    room.phaseEndsAt = Date.now() + this.launchAnimMs;
+    this.broadcastRoomState(room);
+
+    room.phaseTimer = setTimeout(() => {
+      if (
+        this.rooms.get(room.code) !== room ||
+        room.phase !== 'launching' ||
+        room.phaseGeneration !== gen
+      ) {
+        return;
+      }
+      this.enterPrepPhase(room);
+    }, this.launchAnimMs);
   }
 
   returnToLobby(socketId: string): void {
@@ -1082,12 +1360,16 @@ export class RoomManager {
     room.battleLingerRemaining = 0;
     room.postBattleBanner = undefined;
     room.phase = 'lobby';
+    room.lobbyStep = 'roster';
+    room.prepFastStartLocked = false;
     room.round = 0;
     room.phaseEndsAt = 0;
     room.nextArena = undefined;
+    room.roundSpawns = [];
     room.lastRuleId = undefined;
     room.activeBounty = undefined;
     room.lastRoundSummary = undefined;
+    room.roundHistory = [];
     room.champion = undefined;
     room.matchAwards = undefined;
 
@@ -1105,6 +1387,7 @@ export class RoomManager {
       p.aliveInMatch = true;
       p.leftMatchEnd = false;
       p.ready = p.isBot;
+      p.rosterReady = p.isBot;
       p.rematchReady = false;
     }
     this.syncTeams(room);
@@ -1162,8 +1445,12 @@ export class RoomManager {
     room.sim = null;
     room.battleLingerRemaining = 0;
     room.postBattleBanner = undefined;
+    room.matchId = makeId('match');
     room.round = 0;
     room.lastRoundSummary = undefined;
+    room.roundHistory = [];
+    room.roundSpawns = [];
+    room.prepFastStartLocked = false;
     room.recentPublicClues = [];
     room.champion = undefined;
     room.matchAwards = undefined;
@@ -1218,10 +1505,15 @@ export class RoomManager {
       p.assistsTotal = 0;
       p.capturesTotal = 0;
       p.damageTotal = 0;
+      p.roundWinsTotal = 0;
       p.wallsBrokenTotal = 0;
       p.multiBounceKillsTotal = 0;
+      p.tripleRicochetKillsTotal = 0;
       p.selfSuicidesTotal = 0;
       p.lowHpClutchTotal = 0;
+      p.decisiveClutch10PctAchieved = false;
+      p.maxSingleRoundKills = 0;
+      p.maxWinStreakReached = 0;
       p.zoneControlSecTotal = 0;
       p.runnerUpRoundsTotal = 0;
       p.hazardImpactTotal = 0;
@@ -1305,10 +1597,35 @@ export class RoomManager {
       this.prepareNextArena(room, targetRound);
     }
     room.phase = 'prep';
+    room.prepFastStartLocked = false;
     room.sim = null;
     room.battleLingerRemaining = 0;
     room.postBattleBanner = undefined;
     room.lastPrivateDigest.clear();
+
+    // Pre-assign deterministic spawns for this round's maze so prep, reconnect, and battle frame 0 match exactly!
+    const prepMaze = MAZE_BY_ID[room.nextArena!.mazeId] ?? MAZES[0];
+    room.currentMazeId = prepMaze.id;
+    const aliveForSpawns = room.players.filter((p) => p.aliveInMatch);
+    const assignedPrepSpawns = assignParticipantSpawns(prepMaze, room.config.mode, aliveForSpawns);
+    room.roundSpawns = aliveForSpawns.map((p, idx) => {
+      const sp = assignedPrepSpawns[idx];
+      return {
+        playerId: p.id,
+        name: p.name,
+        color:
+          room.config.mode === 'team' && p.teamId !== null
+            ? (TEAM_META[p.teamId]?.color ?? p.color)
+            : p.color,
+        teamId: p.teamId,
+        posterId: p.posterId,
+        x: Math.round(sp.x * 10) / 10,
+        y: Math.round(sp.y * 10) / 10,
+        angle: Math.round(sp.angle * 1000) / 1000,
+        isBot: p.isBot,
+        aliveInMatch: p.aliveInMatch,
+      };
+    });
 
     const aliveConnectedHumans = room.players.filter(
       (p) => !p.isBot && p.aliveInMatch && p.connected,
@@ -1405,9 +1722,11 @@ export class RoomManager {
       snapToThresholds?: boolean;
     },
   ): Attributes {
-    const difficulty = opts?.difficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY;
+    const difficulty = normalizeAiDifficulty(opts?.difficulty ?? GAME_CONSTANTS.DEFAULT_AI_DIFFICULTY);
     const reserve = Math.max(0, opts?.reservePoints ?? 0);
-    const snapToThresholds = opts?.snapToThresholds ?? (difficulty === 'all_star' || difficulty === 'hof');
+    const snapToThresholds =
+      opts?.snapToThresholds ??
+      (difficulty === 'high' || difficulty === 'xhigh' || difficulty === 'ultra');
     const attrs: Attributes = { ...baseAttrs };
     let available = Math.max(0, totalPoints - computeBuildPointCost(attrs) - reserve);
 
@@ -1419,7 +1738,7 @@ export class RoomManager {
       return getAttrCostDelta(attrs[k], target) <= available;
     };
 
-    if (difficulty === 'rookie') {
+    if (difficulty === 'low') {
       while (available > 0) {
         let bestKey: (typeof ATTR_KEYS)[number] | null = null;
         let bestCost = 0;
@@ -1592,10 +1911,10 @@ export class RoomManager {
       baseWeights.armor = 4;
     }
 
-    // Start each round from persona baseline strategy, then apply lightweight arena adaptation for Pro/All-Star/HoF
+    // Start each round from persona baseline strategy, then apply lightweight arena adaptation for medium+
     bot.strategy = { ...persona.strategy };
     const nextRule = room.nextArena?.ruleId ?? 'classic';
-    if (diff !== 'rookie') {
+    if (diff !== 'low') {
       if (nextRule === 'absorber_walls') {
         if (bot.strategy.engageStance === 'ricochet') {
           bot.strategy.engageStance =
@@ -1634,9 +1953,20 @@ export class RoomManager {
       }
     }
 
+    // Ultra reads publicly observed 3-round opponent clues to counter dominant threats
+    if (diff === 'ultra' && room.recentPublicClues.length > 0) {
+      const oppClues = room.recentPublicClues.filter((c) => c.targetId !== bot.id);
+      if (oppClues.some((c) => c.tag.includes('拆墙') || c.tag.includes('高爆'))) {
+        baseWeights.armor = Math.min(5, baseWeights.armor + 1);
+      }
+      if (oppClues.some((c) => c.tag.includes('几何') || c.tag.includes('狙击'))) {
+        baseWeights.mobility = Math.min(5, baseWeights.mobility + 1);
+      }
+    }
+
     // Select a Round Tactical Module when offered (R2+)
     if (bot.offeredModules && bot.offeredModules.length > 0) {
-      if (diff === 'rookie') {
+      if (diff === 'low') {
         bot.selectedModule =
           Math.random() < 0.5
             ? bot.offeredModules[Math.floor(Math.random() * bot.offeredModules.length)]
@@ -1671,8 +2001,8 @@ export class RoomManager {
       }
     }
 
-    // Configure symmetric Commander Order for Pro+ bots (Rookie leaves auto-trigger off)
-    if (diff === 'rookie') {
+    // Configure symmetric Commander Order for medium+ bots (low leaves auto-trigger off)
+    if (diff === 'low') {
       bot.commanderOrder = { orderId: 'emergency_retreat', autoTrigger: false };
     } else {
       let botOrder: CommanderOrderId = 'emergency_retreat';
@@ -1699,7 +2029,7 @@ export class RoomManager {
 
     // Bounty target adaptation for hunter bots when Leader Bounty is active
     if (
-      diff !== 'rookie' &&
+      diff !== 'low' &&
       room.activeBounty &&
       room.activeBounty.targetId !== bot.id &&
       (bot.strategy.primaryGoal === 'hunt' ||
@@ -1709,7 +2039,7 @@ export class RoomManager {
     ) {
       bot.strategy.targetPriority = 'bounty';
     }
-    if (diff !== 'rookie' && nextRule === 'energy_canisters' && bot.strategy.engageStance === 'rush' && hp <= 45) {
+    if (diff !== 'low' && nextRule === 'energy_canisters' && bot.strategy.engageStance === 'rush' && hp <= 45) {
       bot.strategy.engageStance = 'kite';
     }
 
@@ -1720,12 +2050,12 @@ export class RoomManager {
 
     // Short-cycle interest banking (unit=6, maxBank=18 -> +3/round):
     let reservePoints = 0;
-    if (!isOpeningRound && diff === 'all_star') {
+    if (!isOpeningRound && diff === 'high') {
       if (hp >= 50 && room.round <= 5) {
         if (room.round >= 3 && unspentNow >= unit * 2) reservePoints = unit * 2;
         else if (unspentNow >= unit) reservePoints = unit;
       }
-    } else if (!isOpeningRound && diff === 'hof') {
+    } else if (!isOpeningRound && (diff === 'xhigh' || diff === 'ultra')) {
       const healthyOrControlledLoss = hp >= 50 || (bot.lossStreak >= 2 && hp >= 36);
       if (healthyOrControlledLoss && room.round <= 6) {
         const targetBank =
@@ -1737,9 +2067,10 @@ export class RoomManager {
       }
     }
 
-    // Smart bot respec: Rookie never uses respec coupons; Pro/All-Star/HoF pivot when low HP
-    const allowRespec = diff !== 'rookie';
-    const respecHpThreshold = diff === 'hof' ? 48 : diff === 'all_star' ? 45 : 38;
+    // Smart bot respec: low never uses respec coupons; medium+ pivot when low HP
+    const allowRespec = diff !== 'low';
+    const respecHpThreshold =
+      diff === 'ultra' ? 52 : diff === 'xhigh' ? 48 : diff === 'high' ? 45 : 38;
     if (allowRespec && bot.respecCoupons > 0 && hp < respecHpThreshold && room.round >= 3) {
       const pivotWeights: Record<(typeof ATTR_KEYS)[number], number> = {
         ...baseWeights,
@@ -1752,7 +2083,7 @@ export class RoomManager {
         bot.totalPointsEarned,
         pivotWeights,
         false,
-        { difficulty: diff, reservePoints: 0, snapToThresholds: diff !== 'pro' },
+        { difficulty: diff, reservePoints: 0, snapToThresholds: diff !== 'medium' },
       );
       const actuallyMovesLocked = ATTR_KEYS.some(
         (k) => candidatePivot[k] < bot.lockedAttributes[k],
@@ -1785,7 +2116,7 @@ export class RoomManager {
       {
         difficulty: diff,
         reservePoints,
-        snapToThresholds: diff === 'all_star' || diff === 'hof',
+        snapToThresholds: diff === 'high' || diff === 'xhigh' || diff === 'ultra',
       },
     );
   }
@@ -1801,6 +2132,10 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (room.prepFastStartLocked) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
     if (round !== undefined && round !== room.round) {
       this.sendRoomStateToPlayer(room, player);
       return;
@@ -1889,6 +2224,10 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (room.prepFastStartLocked) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
     if (round !== undefined && round !== room.round) {
       this.sendRoomStateToPlayer(room, player);
       return;
@@ -1935,6 +2274,10 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (room.prepFastStartLocked) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
     if (round !== undefined && round !== room.round) {
       this.sendRoomStateToPlayer(room, player);
       return;
@@ -2146,6 +2489,11 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (room.prepFastStartLocked) {
+      // Once all active humans triggered 3s fast-start, ready state is locked until battle starts
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
     if (round !== undefined && round !== room.round) {
       this.sendRoomStateToPlayer(room, player);
       return;
@@ -2191,6 +2539,9 @@ export class RoomManager {
       this.clearEarlyAdvanceTimer(room);
       return;
     }
+    if (room.prepFastStartLocked) {
+      return;
+    }
     const activeHumans = room.players.filter(
       (p) => !p.isBot && p.aliveInMatch && p.connected,
     );
@@ -2200,26 +2551,28 @@ export class RoomManager {
       return;
     }
 
-    if (room.earlyAdvanceTimer) return;
-    const gen = room.phaseGeneration;
-    const targetRound = room.round;
-    room.earlyAdvanceTimer = setTimeout(() => {
-      room.earlyAdvanceTimer = null;
-      if (
-        this.rooms.get(room.code) !== room ||
-        room.phase !== 'prep' ||
-        room.phaseGeneration !== gen ||
-        room.round !== targetRound
-      ) {
-        return;
-      }
-      const currentHumans = room.players.filter(
-        (p) => !p.isBot && p.aliveInMatch && p.connected,
-      );
-      if (currentHumans.length > 0 && currentHumans.every((p) => p.ready)) {
+    // Section 3.1: Once all online alive humans are ready, clamp remaining prep to at most 3s (never extend!)
+    room.prepFastStartLocked = true;
+    const now = Date.now();
+    const remainingMs = Math.max(0, room.phaseEndsAt - now);
+    if (remainingMs > GAME_CONSTANTS.PREP_FAST_START_MS) {
+      const clampedMs = GAME_CONSTANTS.PREP_FAST_START_MS;
+      room.phaseEndsAt = now + clampedMs;
+      if (room.phaseTimer) clearTimeout(room.phaseTimer);
+      const gen = room.phaseGeneration;
+      const targetRound = room.round;
+      room.phaseTimer = setTimeout(() => {
+        if (
+          this.rooms.get(room.code) !== room ||
+          room.phase !== 'prep' ||
+          room.phaseGeneration !== gen ||
+          room.round !== targetRound
+        ) {
+          return;
+        }
         this.enterBattlePhase(room);
-      }
-    }, 450);
+      }, clampedMs);
+    }
   }
 
   private enterBattlePhase(room: Room): void {
@@ -2251,7 +2604,7 @@ export class RoomManager {
     room.lastPrivateDigest.clear();
     room.phaseEndsAt = Date.now() + GAME_CONSTANTS.MAX_BATTLE_SEC * 1000;
 
-    // Human tanks always use fixed high-baseline 'all_star' micro; room AI difficulty only governs bots
+    // Human tanks always use fixed high-baseline 'high' (former 'all_star') micro; room AI difficulty only governs bots
     const aliveList = room.players.filter((p) => p.aliveInMatch);
     const minPts = Math.min(...aliveList.map((p) => p.totalPointsEarned));
     const maxPts = Math.max(...aliveList.map((p) => p.totalPointsEarned));
@@ -2266,7 +2619,7 @@ export class RoomManager {
       teamId: p.teamId,
       attributes: { ...p.attributes },
       strategy: { ...p.strategy },
-      aiDifficulty: p.isBot ? room.config.aiDifficulty : 'all_star',
+      aiDifficulty: p.isBot ? normalizeAiDifficulty(room.config.aiDifficulty) : 'high',
       economyRankRatio: maxPts === minPts ? 0.5 : (p.totalPointsEarned - minPts) / ptsSpan,
       tacticalModule: p.selectedModule ?? null,
       commanderOrder: cloneCommanderOrderConfig(p.commanderOrder),
@@ -2286,10 +2639,20 @@ export class RoomManager {
         alivePlayers.length === 2 && alivePlayers.every((p) => p.commanderHp <= lethalSecondLoss);
     }
 
+    const preassignedSpawns = new Map<string, SpawnPoint>();
+    for (const anchor of room.roundSpawns) {
+      preassignedSpawns.set(anchor.playerId, {
+        x: anchor.x,
+        y: anchor.y,
+        angle: anchor.angle,
+      });
+    }
+
     room.sim = new BattleSimulation(room.round, room.config.mode, maze, participants, {
       isGuaranteedFinalDuel,
       mutators: room.config.mutators ?? [],
       bountyTargetId: room.activeBounty?.targetId ?? null,
+      preassignedSpawns,
     });
     room.battleLingerRemaining = 0;
     room.postBattleBanner = undefined;
@@ -2585,6 +2948,8 @@ export class RoomManager {
         let teamCapturePts = 0;
         let teamChests = 0;
         let teamDamage = 0;
+        let teamDamageTakenHp = 0;
+        let teamDamageBlockedShield = 0;
         let teamWallsBroken = 0;
         let teamAssistCaptures = 0;
         let teamBastion = false;
@@ -2600,6 +2965,8 @@ export class RoomManager {
           teamCapturePts += st.capturePoints;
           teamChests += st.chests;
           teamDamage += st.damageDealt;
+          teamDamageTakenHp += st.damageTakenHp;
+          teamDamageBlockedShield += st.damageBlockedShield;
           teamWallsBroken += st.wallsBroken;
           teamAssistCaptures += st.teamAssistCaptures ?? 0;
           if (st.bastionTriggered) teamBastion = true;
@@ -2611,10 +2978,14 @@ export class RoomManager {
           m.assistsTotal += st.assists;
           m.capturesTotal += st.captures;
           m.damageTotal += st.damageDealt;
+          if (rank === 1) m.roundWinsTotal++;
           m.wallsBrokenTotal += st.wallsBroken;
           m.multiBounceKillsTotal += st.multiBounceKills;
+          m.tripleRicochetKillsTotal += st.tripleRicochetKills;
           if (st.selfKilled) m.selfSuicidesTotal++;
           m.lowHpClutchTotal += st.lowHpClutchKills;
+          if (st.decisiveClutch10Pct) m.decisiveClutch10PctAchieved = true;
+          m.maxSingleRoundKills = Math.max(m.maxSingleRoundKills, st.kills);
           m.zoneControlSecTotal += st.zoneControlSec;
           m.hazardImpactTotal += st.hazardImpact;
           if (rank === 2) m.runnerUpRoundsTotal++;
@@ -2639,6 +3010,7 @@ export class RoomManager {
             m.winStreak = 0;
           }
           const streakCount = isWin ? m.winStreak : m.lossStreak;
+          if (isWin) m.maxWinStreakReached = Math.max(m.maxWinStreakReached, m.winStreak);
           teamStreakCount = Math.max(teamStreakCount, streakCount);
           const streakBonus = computeStreakBonus(streakCount);
           const interestPts = m.lockedInterestPoints;
@@ -2692,6 +3064,9 @@ export class RoomManager {
             capturePoints: st?.capturePoints ?? 0,
             chestsEarned: memberChestsEarned,
             damageDealt: st?.damageDealt ?? 0,
+            damageTakenHp: st?.damageTakenHp ?? 0,
+            damageBlockedShield: st?.damageBlockedShield ?? 0,
+            damageTakenByCause: st?.damageTakenByCause,
             roundScore: computeRoundScore(st?.kills ?? 0, st?.assists ?? 0, st?.capturePoints ?? 0),
             pointsInterest: interestPts,
             pointsStreak: streakBonus,
@@ -2739,6 +3114,8 @@ export class RoomManager {
           capturesThisRound: teamCaptures,
           chestsThisRound: teamChests,
           damageDealt: teamDamage,
+          damageTakenHp: teamDamageTakenHp,
+          damageBlockedShield: teamDamageBlockedShield,
           wallsBroken: teamWallsBroken,
           teamAssistCaptures,
           award: teamAward,
@@ -2769,8 +3146,17 @@ export class RoomManager {
           capturePoints: 0,
           chests: 0,
           damageDealt: 0,
+          damageTakenHp: 0,
+          damageBlockedShield: 0,
+          damageTakenByCause: {} as Partial<Record<KillCause, number>>,
           wallsBroken: 0,
           teamAssistCaptures: 0,
+          multiBounceKills: 0,
+          tripleRicochetKills: 0,
+          lowHpClutchKills: 0,
+          decisiveClutch10Pct: false,
+          zoneControlSec: 0,
+          hazardImpact: 0,
           selfKilled: false,
           deathCause: undefined,
           bastionTriggered: false,
@@ -2800,6 +3186,7 @@ export class RoomManager {
           p.winStreak = 0;
         }
         const streakCount = isWin ? p.winStreak : p.lossStreak;
+        if (isWin) p.maxWinStreakReached = Math.max(p.maxWinStreakReached, p.winStreak);
         const streakBonus = computeStreakBonus(streakCount);
         const interestPts = p.lockedInterestPoints;
         p.lockedInterestPoints = 0;
@@ -2827,10 +3214,14 @@ export class RoomManager {
         p.assistsTotal += st.assists;
         p.capturesTotal += st.captures;
         p.damageTotal += st.damageDealt;
+        if (rank === 1) p.roundWinsTotal++;
         p.wallsBrokenTotal += st.wallsBroken;
         p.multiBounceKillsTotal += st.multiBounceKills;
+        p.tripleRicochetKillsTotal += st.tripleRicochetKills;
         if (st.selfKilled) p.selfSuicidesTotal++;
         p.lowHpClutchTotal += st.lowHpClutchKills;
+        if (st.decisiveClutch10Pct) p.decisiveClutch10PctAchieved = true;
+        p.maxSingleRoundKills = Math.max(p.maxSingleRoundKills, st.kills);
         p.zoneControlSecTotal += st.zoneControlSec;
         p.hazardImpactTotal += st.hazardImpact;
         if (rank === 2) p.runnerUpRoundsTotal++;
@@ -2867,6 +3258,9 @@ export class RoomManager {
           capturesThisRound: st.captures,
           chestsThisRound: st.chests,
           damageDealt: st.damageDealt,
+          damageTakenHp: st.damageTakenHp,
+          damageBlockedShield: st.damageBlockedShield,
+          damageTakenByCause: st.damageTakenByCause,
           wallsBroken: st.wallsBroken,
           roundScore,
           award,
@@ -2918,6 +3312,7 @@ export class RoomManager {
       highlight: res.highlight,
       placements,
     };
+    room.roundHistory.push(room.lastRoundSummary);
 
     // Check if match is over
     let matchOver = false;
@@ -3096,6 +3491,41 @@ export class RoomManager {
       room.nextArena = undefined;
       room.matchAwards = this.computeMatchAwards(room);
       this.recordSeriesResult(room);
+      if (this.onMatchSettled) {
+        const rewardEvents: MatchParticipantRewardEvent[] = room.players
+          .filter((p) => !p.isBot)
+          .map((p) => {
+            const wonMatch = room.champion
+              ? room.champion.isTeam
+                ? p.teamId !== null && room.champion.id === `team_${p.teamId}`
+                : room.champion.id === p.id
+              : false;
+            const awardIds = (room.matchAwards ?? [])
+              .filter((a) => a.playerId === p.id)
+              .map((a) => a.id);
+            return {
+              matchId: room.matchId,
+              roomCode: room.code,
+              profileId: p.profileId,
+              playerId: p.id,
+              wonMatch,
+              roundWins: p.roundWinsTotal,
+              capturesTotal: p.capturesTotal,
+              killsTotal: p.killsTotal,
+              wallsBrokenTotal: p.wallsBrokenTotal,
+              maxSingleRoundKills: p.maxSingleRoundKills,
+              maxWinStreak: p.maxWinStreakReached,
+              tripleRicochetKills: p.tripleRicochetKillsTotal,
+              decisiveClutch10Pct: p.decisiveClutch10PctAchieved,
+              awardIds,
+            };
+          });
+        try {
+          this.onMatchSettled(rewardEvents);
+        } catch {
+          // Never interrupt match_end broadcast on reward hook errors
+        }
+      }
       for (const p of room.players) {
         p.rematchReady = false;
       }
@@ -3372,6 +3802,9 @@ export class RoomManager {
         commanderHp: p.commanderHp,
         aliveInMatch: p.aliveInMatch,
         ready: p.ready,
+        rosterReady: p.rosterReady,
+        posterId: p.posterId,
+        boardId: p.boardId,
         skipSummaryReady: p.skipSummaryReady,
         rematchReady: p.rematchReady,
         respecCoupons:
@@ -3429,7 +3862,10 @@ export class RoomManager {
 
     return {
       roomCode: room.code,
+      matchId: room.matchId,
       phase: room.phase,
+      lobbyStep: room.lobbyStep,
+      ...(room.prepFastStartLocked ? { prepFastStartLocked: true } : {}),
       round: room.round,
       phaseEndsAt: room.phaseEndsAt,
       config: { ...room.config },
@@ -3442,11 +3878,13 @@ export class RoomManager {
       pendingDraftStrategy: viewer.draftStrategy,
       currentMazeId: room.currentMazeId,
       nextArena: room.nextArena,
+      ...(room.roundSpawns.length > 0 ? { roundSpawns: room.roundSpawns } : {}),
       ...(room.activeBounty ? { activeBounty: room.activeBounty } : {}),
       ...(room.phase === 'prep' && room.round === 1 && this.hasMutator(room, 'mirror_opening')
         ? { mirrorOpeningLocked: true }
         : {}),
       lastRoundSummary: room.lastRoundSummary,
+      ...(room.roundHistory.length > 0 ? { roundHistory: room.roundHistory } : {}),
       champion: room.champion,
       ...(room.matchAwards && room.matchAwards.length > 0 ? { matchAwards: room.matchAwards } : {}),
       ...(series ? { series } : {}),

@@ -5,13 +5,20 @@ import {
   type BattleSnapshot,
   COMMANDER_ORDER_META,
   type CommanderOrderId,
+  DEFAULT_BOARD_ID,
   GAME_CONSTANTS,
   MAZE_BY_ID,
+  type RoomPhase,
   type TankSnap,
   type VfxEvent,
 } from '@tank-war/shared';
 import { getTankClient } from '../socket';
 import { sfx } from '../sfx';
+import {
+  computeBoardViewport,
+  drawBoardOuterRimEffects,
+  drawStaticBoardBackdrop,
+} from '../game/arena/boardRenderer';
 import {
   drawAbsorberWallsOverlay,
   drawBoostPadsLayer,
@@ -37,6 +44,10 @@ export interface BattlePerfStats {
 interface BattleArenaProps {
   round: number;
   selfId: string;
+  boardId?: string;
+  phase?: RoomPhase;
+  winStreak?: number;
+  justWonRound?: boolean;
   teammateIds?: Set<string>;
   focusedTankId?: string | null;
   onSelectTank?: (tankId: string | null) => void;
@@ -125,6 +136,10 @@ function lerpAngle(a: number, b: number, t: number): number {
 const BattleArenaInner: React.FC<BattleArenaProps> = ({
   round,
   selfId,
+  boardId = DEFAULT_BOARD_ID,
+  phase = 'battle',
+  winStreak = 0,
+  justWonRound = false,
   teammateIds,
   focusedTankId = null,
   onSelectTank,
@@ -141,6 +156,15 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
 
   const selfIdRef = useRef<string>(selfId);
   selfIdRef.current = selfId;
+  const boardIdRef = useRef<string>(boardId);
+  boardIdRef.current = boardId;
+  const phaseRef = useRef<RoomPhase>(phase);
+  phaseRef.current = phase;
+  const winStreakRef = useRef<number>(winStreak);
+  winStreakRef.current = winStreak;
+  const justWonRoundRef = useRef<boolean>(justWonRound);
+  justWonRoundRef.current = justWonRound;
+  const boardImgRevRef = useRef<number>(0);
   const teammateIdsRef = useRef<Set<string> | undefined>(teammateIds);
   teammateIdsRef.current = teammateIds;
   const focusedTankIdRef = useRef<string | null>(focusedTankId);
@@ -178,6 +202,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     canvas: HTMLCanvasElement;
     wallsPath: Path2D | null;
     mazeId: number;
+    boardId: string;
+    imgRev: number;
     destroyedCount: number;
     dpr: number;
   } | null>(null);
@@ -1159,9 +1185,10 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       const maze = MAZE_BY_ID[snap.mazeId];
       if (!maze) return;
 
+      const layout = computeBoardViewport(maze);
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const targetW = Math.round(snap.width * dpr);
-      const targetH = Math.round(snap.height * dpr);
+      const targetW = Math.round(layout.totalWidth * dpr);
+      const targetH = Math.round(layout.totalHeight * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -1181,11 +1208,14 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         shakeY = (Math.random() * 2 - 1) * amp;
       }
 
-      // 1. Rebuild offscreen static maze cache & intact wall Path2D only when maze/walls change
+      // 1. Rebuild offscreen static board + maze cache only when maze/board/walls/image change
+      const activeBoardId = boardIdRef.current;
       const cache = mazeCacheRef.current;
       if (
         !cache ||
         cache.mazeId !== snap.mazeId ||
+        cache.boardId !== activeBoardId ||
+        cache.imgRev !== boardImgRevRef.current ||
         cache.destroyedCount !== snap.destroyedWallIds.length ||
         cache.dpr !== dpr
       ) {
@@ -1198,31 +1228,17 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
 
         if (octx) {
           octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          // Minimalist Tank Trouble Background (#EAEAE6)
-          octx.fillStyle = '#EAEAE6';
-          octx.fillRect(0, 0, snap.width, snap.height);
-
-          // Subtle tactical grid
-          octx.strokeStyle = 'rgba(58, 61, 66, 0.05)';
-          octx.lineWidth = 1;
-          for (let x = maze.cellSize; x < snap.width; x += maze.cellSize) {
-            octx.beginPath();
-            octx.moveTo(x, 0);
-            octx.lineTo(x, snap.height);
-            octx.stroke();
-          }
-          for (let y = maze.cellSize; y < snap.height; y += maze.cellSize) {
-            octx.beginPath();
-            octx.moveTo(0, y);
-            octx.lineTo(snap.width, y);
-            octx.stroke();
-          }
+          drawStaticBoardBackdrop(octx, maze, layout, activeBoardId, () => {
+            boardImgRevRef.current++;
+          });
 
           // Destroyed wall rubble marks (underneath live entities) + cache intact walls Path2D
+          octx.save();
+          octx.translate(layout.offsetX, layout.offsetY);
           octx.lineCap = 'square';
           for (const w of maze.walls) {
             if (destroyedSet.has(w.id)) {
-              octx.strokeStyle = 'rgba(58, 61, 66, 0.16)';
+              octx.strokeStyle = 'rgba(58, 61, 66, 0.22)';
               octx.lineWidth = 3;
               octx.setLineDash([4, 6]);
               octx.beginPath();
@@ -1235,11 +1251,14 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
               wallsPath.lineTo(w.x2, w.y2);
             }
           }
+          octx.restore();
         }
         mazeCacheRef.current = {
           canvas: off,
           wallsPath,
           mazeId: snap.mazeId,
+          boardId: activeBoardId,
+          imgRev: boardImgRevRef.current,
           destroyedCount: snap.destroyedWallIds.length,
           dpr,
         };
@@ -1247,8 +1266,23 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
 
       ctx.setTransform(dpr, 0, 0, dpr, shakeX * dpr, shakeY * dpr);
       if (mazeCacheRef.current) {
-        ctx.drawImage(mazeCacheRef.current.canvas, 0, 0, snap.width, snap.height);
+        ctx.drawImage(mazeCacheRef.current.canvas, 0, 0, layout.totalWidth, layout.totalHeight);
       }
+      drawBoardOuterRimEffects(ctx, layout, activeBoardId, now, {
+        phase: phaseRef.current,
+        winStreak: winStreakRef.current,
+        justWonRound: justWonRoundRef.current,
+      });
+
+      // Translate into centered Maze playfield coordinates for all live entities & VFX
+      ctx.setTransform(
+        dpr,
+        0,
+        0,
+        dpr,
+        (layout.offsetX + shakeX) * dpr,
+        (layout.offsetY + shakeY) * dpr,
+      );
 
       // 1b. Ground Scorch Marks & Fallen Tank Wrecks (reuses cached radial gradient sprite)
       if (snap.wrecks && snap.wrecks.length > 0) {
@@ -2103,9 +2137,12 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0 || snap.width <= 0 || snap.height <= 0) return;
 
-    // Account for object-fit: contain letterboxing when max-height constrains width/height
+    const maze = MAZE_BY_ID[snap.mazeId];
+    const layout = maze ? computeBoardViewport(maze) : null;
+    const contentW = layout?.totalWidth ?? snap.width;
+    const contentH = layout?.totalHeight ?? snap.height;
     const boxAspect = rect.width / rect.height;
-    const contentAspect = snap.width / snap.height;
+    const contentAspect = contentW / contentH;
     let drawW = rect.width;
     let drawH = rect.height;
     let offsetX = 0;
@@ -2124,8 +2161,8 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       return;
     }
 
-    const lx = (relX / drawW) * snap.width;
-    const ly = (relY / drawH) * snap.height;
+    const lx = (relX / drawW) * contentW - (layout?.offsetX ?? 0);
+    const ly = (relY / drawH) * contentH - (layout?.offsetY ?? 0);
 
     let hitId: string | null = null;
     let bestDist = 28;

@@ -12,6 +12,13 @@ import {
   type ServerMessage,
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
+import { AccountService } from './account/accountService.js';
+import {
+  extractSessionTokenFromCookie,
+  handleAccountApiRequest,
+} from './account/httpHandler.js';
+import { createMailer } from './account/mailer.js';
+import { NodeSqliteExecutor } from './account/sqliteStore.js';
 import { RoomManager } from './roomManager.js';
 import { handleRawWsMessage, SocketRateTracker } from './wsDispatcher.js';
 
@@ -19,12 +26,31 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT ?? 3001);
+const DB_PATH = process.env.TANKWAR_DB_PATH || path.resolve(__dirname, '../data/tankwar.sqlite');
+
+const sqliteExecutor = new NodeSqliteExecutor(DB_PATH);
+const mailer = createMailer({
+  resendApiKey: process.env.RESEND_API_KEY,
+  fromAddress: process.env.MAILER_FROM,
+  devExposeLinks: process.env.NODE_ENV !== 'production',
+});
+const accountService = new AccountService(sqliteExecutor, {
+  redeemCodeSha256: process.env.REDEEM_CODE_SHA256,
+  mailer,
+});
+void accountService.ensureSchema();
 
 const app = express();
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+  }),
+);
 app.use(express.json());
 
 const sockets = new Map<string, WebSocket>();
+const socketProfiles = new Map<string, string>();
 const authTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const rateTracker = new SocketRateTracker();
 const HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -41,6 +67,7 @@ function cleanupSocket(socketId: string): void {
   clearAuthTimer(socketId);
   if (!sockets.has(socketId)) return;
   sockets.delete(socketId);
+  socketProfiles.delete(socketId);
   rateTracker.delete(socketId);
   roomManager.detachSocket(socketId, false);
 }
@@ -51,7 +78,6 @@ function sendRawToSocket(socketId: string, rawJson: string): void {
   try {
     ws.send(rawJson);
   } catch {
-    // Schedule idempotent cleanup outside broadcast iteration stack
     queueMicrotask(() => cleanupSocket(socketId));
   }
 }
@@ -70,26 +96,35 @@ function closeSocket(socketId: string, code: number = WS_CLOSE_CODES.NORMAL, rea
   }
 }
 
-const roomManager = new RoomManager({
-  sendRoomState(socketId, payload) {
-    sendToSocket(socketId, { type: 'room:state', payload });
+const roomManager = new RoomManager(
+  {
+    sendRoomState(socketId, payload) {
+      sendToSocket(socketId, { type: 'room:state', payload });
+    },
+    sendBattleSnapshot(socketId, snapshot) {
+      sendToSocket(socketId, { type: 'battle:snapshot', snapshot });
+    },
+    sendBattlePrivate(socketId, state) {
+      sendToSocket(socketId, { type: 'battle:private', state });
+    },
+    sendRaw(socketId, rawJson) {
+      sendRawToSocket(socketId, rawJson);
+    },
+    sendError(socketId, message) {
+      sendToSocket(socketId, { type: 'room:error', message });
+    },
+    closeSocket(socketId, code, reason) {
+      closeSocket(socketId, code, reason);
+    },
   },
-  sendBattleSnapshot(socketId, snapshot) {
-    sendToSocket(socketId, { type: 'battle:snapshot', snapshot });
+  {
+    onMatchSettled(events) {
+      void accountService.applyMatchRewards(events).catch((err) => {
+        console.error('[AccountService] applyMatchRewards failed:', err);
+      });
+    },
   },
-  sendBattlePrivate(socketId, state) {
-    sendToSocket(socketId, { type: 'battle:private', state });
-  },
-  sendRaw(socketId, rawJson) {
-    sendRawToSocket(socketId, rawJson);
-  },
-  sendError(socketId, message) {
-    sendToSocket(socketId, { type: 'room:error', message });
-  },
-  closeSocket(socketId, code, reason) {
-    closeSocket(socketId, code, reason);
-  },
-});
+);
 
 const transport = {
   send: sendToSocket,
@@ -103,6 +138,43 @@ app.get('/api/health', (_req, res) => {
 app.post('/api/rooms', (_req, res) => {
   const roomCode = roomManager.generateAvailableCode();
   res.json({ ok: true, roomCode });
+});
+
+// Bridge runtime-agnostic Account & Cosmetics Web Fetch handler onto Express
+app.all(['/api/me', '/api/auth/*', '/api/cosmetics/*'], async (req, res) => {
+  try {
+    const rawProto = req.headers['x-forwarded-proto'];
+    const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
+    const host = req.headers.host ?? `localhost:${PORT}`;
+    const fullUrl = `${proto}://${host}${req.originalUrl}`;
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.toLowerCase() === 'content-length') continue;
+      if (typeof v === 'string') headers.set(k, v);
+      else if (Array.isArray(v)) headers.set(k, v.join(', '));
+    }
+    const fetchReq = new Request(fullUrl, {
+      method: req.method,
+      headers,
+      ...(req.method !== 'GET' && req.method !== 'HEAD'
+        ? { body: JSON.stringify(req.body ?? {}) }
+        : {}),
+    });
+    const ip = req.ip || req.socket.remoteAddress || 'local';
+    const fetchRes = await handleAccountApiRequest(fetchReq, accountService, ip);
+    if (!fetchRes) {
+      res.status(404).json({ ok: false, message: 'Not found' });
+      return;
+    }
+    res.status(fetchRes.status);
+    fetchRes.headers.forEach((val, key) => {
+      res.setHeader(key, val);
+    });
+    res.send(await fetchRes.text());
+  } catch (err) {
+    console.error('[Account API Error]', err);
+    res.status(500).json({ ok: false, message: '服务器内部错误' });
+  }
 });
 
 // Serve built client static files in production mode
@@ -136,11 +208,22 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
 
+  const sessionToken = extractSessionTokenFromCookie(req.headers.cookie);
+
   wss.handleUpgrade(req, socket, head, (ws) => {
     const socketId = crypto.randomUUID();
     sockets.set(socketId, ws);
 
-    // Close idle connections that never join or create a room
+    const profilePromise = accountService
+      .resolveProfileIdFromToken(sessionToken)
+      .then((pid) => {
+        if (pid && sockets.has(socketId)) {
+          socketProfiles.set(socketId, pid);
+        }
+        return pid;
+      })
+      .catch(() => null);
+
     authTimers.set(
       socketId,
       setTimeout(() => {
@@ -154,10 +237,21 @@ server.on('upgrade', (req, socket, head) => {
 
     ws.on('message', (data) => {
       const rawText = typeof data === 'string' ? data : data.toString('utf8');
-      handleRawWsMessage(roomManager, transport, rateTracker, socketId, rawText, roomCode);
-      if (roomManager.isSocketBound(socketId)) {
-        clearAuthTimer(socketId);
-      }
+      void profilePromise.then((pid) => {
+        if (!sockets.has(socketId)) return;
+        handleRawWsMessage(
+          roomManager,
+          transport,
+          rateTracker,
+          socketId,
+          rawText,
+          roomCode,
+          socketProfiles.get(socketId) ?? pid ?? undefined,
+        );
+        if (roomManager.isSocketBound(socketId)) {
+          clearAuthTimer(socketId);
+        }
+      });
     });
 
     const cleanup = () => cleanupSocket(socketId);
@@ -170,3 +264,26 @@ server.on('upgrade', (req, socket, head) => {
 server.listen(PORT, () => {
   console.log(`[Tank War Server] Listening on http://localhost:${PORT}`);
 });
+
+function gracefulShutdown(signal: string): void {
+  console.log(`[Tank War Server] Received ${signal}, shutting down...`);
+  server.close(() => {
+    try {
+      sqliteExecutor.close();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  });
+  setTimeout(() => {
+    try {
+      sqliteExecutor.close();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  }, 5000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
