@@ -69,7 +69,6 @@ export const ACCOUNT_SCHEMA_STATEMENTS: readonly string[] = [
     last_error TEXT,
     created_at INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_match_reward_ledger_status ON match_reward_ledger(status, created_at)`,
   `CREATE TABLE IF NOT EXISTS email_tokens (
     token_hash TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

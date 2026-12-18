@@ -162,6 +162,10 @@ export class AccountService {
           await this.db.run(`ALTER TABLE match_reward_ledger ADD COLUMN last_error TEXT`);
         }
       }
+      // Create status index strictly AFTER ensuring the `status` column exists on legacy v2.0.0 databases
+      await this.db.run(
+        `CREATE INDEX IF NOT EXISTS idx_match_reward_ledger_status ON match_reward_ledger(status, created_at)`,
+      );
     } catch {
       // Ignore pragma/alter errors on fresh or read-only schemas
     }

@@ -648,6 +648,21 @@ async function run(): Promise<void> {
     'S6: trusted origin WebSocket handshake must be allowed',
   );
 
+  // 5g. Legacy v2.0.0 SQLite DB upgrade migration (match_reward_ledger without status/apply_nonce columns)
+  {
+    const legacyDb = new NodeSqliteExecutor(':memory:');
+    await legacyDb.execStatements([
+      `CREATE TABLE profiles (id TEXT PRIMARY KEY, kind TEXT NOT NULL, display_name TEXT NOT NULL, equipped_poster_id TEXT NOT NULL, equipped_board_id TEXT NOT NULL, profile_version INTEGER NOT NULL DEFAULT 1, wins_total INTEGER NOT NULL DEFAULT 0, round_wins_total INTEGER NOT NULL DEFAULT 0, captures_total INTEGER NOT NULL DEFAULT 0, merged_into_profile_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+      `CREATE TABLE match_reward_ledger (idempotency_key TEXT PRIMARY KEY, profile_id TEXT NOT NULL, match_id TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+    ]);
+    const legacySvc = new AccountService(legacyDb, { mailer: createMailer({ devExposeLinks: false }) });
+    await legacySvc.ensureSchema();
+    const g = await legacySvc.ensureGuestSession({ sessionToken: null, displayName: '旧库升级', ipKey: 'leg-ip' });
+    assert.equal(g.body.ok, true, 'Legacy v2.0.0 DB must migrate cleanly without SQL error');
+    assert.equal(await legacySvc.getPendingRewardCount(), 0);
+    legacyDb.close();
+  }
+
   db.close();
   console.log('[accountStoreTest] All account, cloud save, guest merge, email recovery, redeem & v2.0.1 P0 (S2-S6) tests passed!');
 }
