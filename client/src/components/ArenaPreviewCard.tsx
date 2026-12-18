@@ -273,7 +273,7 @@ export const ArenaPreviewCard: React.FC<ArenaPreviewCardProps> = React.memo(
               策略提示：{arena.tacticalTip}
               {isSpecial && (
                 <span style={{ color: 'var(--text-muted)', fontWeight: 500, marginLeft: 8 }}>
-                  （出生点与打卡点位置开战后随机）
+                  （整备阶段公开出生点，打卡点开战后刷新）
                 </span>
               )}
             </div>

@@ -68,15 +68,19 @@ class HighlightRingBuffer {
   }
 
   extractClip(round: number, targetSec: number, windowSec = 3.0): HighlightFrame[] {
-    if (this.round !== round || this.frames.length < 4) return [];
+    if (this.round !== round || this.frames.length < 6) return [];
     const startSec = Math.max(0, targetSec - windowSec * 0.8);
     const endSec = targetSec + windowSec * 0.25;
     const sliced = this.frames.filter(
       (f) => f.elapsedSec >= startSec - 0.15 && f.elapsedSec <= endSec + 0.15,
     );
-    if (sliced.length >= 6) return sliced;
-    // Fallback to the final ~3 seconds of the round
-    return this.frames.slice(-45);
+    if (sliced.length < 6) {
+      // F4: Never substitute unrelated end-of-round frames when the target moment has aged out of the ring buffer!
+      return [];
+    }
+    const coversTarget = sliced.some((f) => Math.abs(f.elapsedSec - targetSec) <= 1.2);
+    if (!coversTarget) return [];
+    return sliced;
   }
 }
 

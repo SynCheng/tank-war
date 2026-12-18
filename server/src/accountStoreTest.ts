@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import {
   BOARD_CATALOG,
   DEFAULT_BOARD_ID,
@@ -7,22 +6,25 @@ import {
   POSTER_CATALOG,
 } from '@tank-war/shared';
 import { AccountService } from './account/accountService.js';
+import { sha256Hex } from './account/crypto.js';
+import { handleAccountApiRequest } from './account/httpHandler.js';
 import { createMailer } from './account/mailer.js';
+import { isWebSocketOriginAllowed } from './account/originPolicy.js';
 import { NodeSqliteExecutor } from './account/sqliteStore.js';
+import type { SqlBatchStatement, SqlExecutor, SqlParam } from './account/store.js';
 
-// Read configured local redeem code strictly inside test (never hardcoded in app source)
-const redeemDoc = fs.readFileSync('docs/reviews/收藏兑换码.md', 'utf8');
-const redeemMatch = redeemDoc.match(/`([^`]+)`/);
-assert(redeemMatch, 'Local redeem code review doc must exist for test verification');
-const LIVE_REDEEM_CODE = redeemMatch[1];
+// Self-contained synthetic test code (never depends on local review docs)
+const TEST_REDEEM_CODE = 'TANKWAR-UNIT-TEST-REDEEM-2026';
 
 async function run(): Promise<void> {
   let fakeNow = 1_750_000_000_000;
   let dynamicPosters = POSTER_CATALOG.map((p) => p.id);
   let dynamicBoards = BOARD_CATALOG.map((b) => b.id);
+  const testRedeemSha256 = await sha256Hex(TEST_REDEEM_CODE.trim().toLowerCase());
 
   const db = new NodeSqliteExecutor(':memory:');
   const svc = new AccountService(db, {
+    redeemCodeSha256: testRedeemSha256,
     mailer: createMailer({ devExposeLinks: true }),
     now: () => fakeNow,
     getCatalog: () => ({ posterIds: dynamicPosters, boardIds: dynamicBoards }),
@@ -283,14 +285,14 @@ async function run(): Promise<void> {
   assert.equal(badRedeem.body.ok, false);
 
   // First valid redeem unlocks all currently released posters + boards (excluding defaults already owned)
-  const r1 = await svc.redeemCode({ sessionToken: fgToken, rawCode: LIVE_REDEEM_CODE, ipKey: 'r1' });
+  const r1 = await svc.redeemCode({ sessionToken: fgToken, rawCode: TEST_REDEEM_CODE, ipKey: 'r1' });
   assert.equal(r1.body.ok, true);
   assert.equal(r1.body.addedPosters.length, POSTER_CATALOG.length - 1);
   assert.equal(r1.body.addedBoards.length, BOARD_CATALOG.length - 1);
   assert.equal(r1.body.profile!.stats.winsTotal, 0, 'Redeem must NOT alter wins');
 
   // Repeat redeem before catalog update grants 0 new items
-  const r2 = await svc.redeemCode({ sessionToken: fgToken, rawCode: LIVE_REDEEM_CODE, ipKey: 'r1' });
+  const r2 = await svc.redeemCode({ sessionToken: fgToken, rawCode: TEST_REDEEM_CODE, ipKey: 'r1' });
   assert.equal(r2.body.ok, true);
   assert.equal(r2.body.addedPosters.length, 0);
   assert.equal(r2.body.addedBoards.length, 0);
@@ -298,7 +300,7 @@ async function run(): Promise<void> {
   // Simulate future release adding 1 new poster + 1 new board -> re-redeeming unlocks ONLY those 2 new items!
   dynamicPosters = [...dynamicPosters, 'anime_future_new'];
   dynamicBoards = [...dynamicBoards, 'board_future_new'];
-  const r3 = await svc.redeemCode({ sessionToken: fgToken, rawCode: LIVE_REDEEM_CODE, ipKey: 'r1' });
+  const r3 = await svc.redeemCode({ sessionToken: fgToken, rawCode: TEST_REDEEM_CODE, ipKey: 'r1' });
   assert.equal(r3.body.ok, true);
   assert.deepEqual(r3.body.addedPosters, ['anime_future_new']);
   assert.deepEqual(r3.body.addedBoards, ['board_future_new']);
@@ -307,8 +309,347 @@ async function run(): Promise<void> {
   assert.ok(r3.body.profile!.ownedPosters.includes(DEFAULT_POSTER_ID));
   assert.ok(r3.body.profile!.ownedBoards.includes(DEFAULT_BOARD_ID));
 
+  // =========================================================================
+  // 5. v2.0.1 P0 Regression Tests (S2, S3, S4, S5, S6)
+  // =========================================================================
+
+  // 5a. S2: Idempotent POST /api/auth/guest creates guest before match & preserves first win through register
+  const g1 = await svc.ensureGuestSession({ sessionToken: null, displayName: '首胜游客', ipKey: 's2-ip' });
+  assert.equal(g1.body.ok, true);
+  assert.ok(g1.body.profile?.profileId);
+  assert.ok(g1.setSession?.token);
+  const g1Again = await svc.ensureGuestSession({
+    sessionToken: g1.setSession!.token,
+    displayName: '首胜游客',
+    ipKey: 's2-ip',
+  });
+  assert.equal(g1Again.body.profile?.profileId, g1.body.profile!.profileId, 'S2: ensureGuestSession must be idempotent');
+  assert.equal(g1Again.setSession, undefined, 'S2: existing guest must not reissue session');
+
+  await svc.applyMatchRewards([
+    {
+      matchId: 'match_s2_first_win',
+      roomCode: 'S2RM',
+      playerId: 'p0',
+      profileId: g1.body.profile!.profileId,
+      wonMatch: true,
+      roundWins: 3,
+      capturesTotal: 2,
+      wallsBrokenTotal: 0,
+      maxWinStreak: 2,
+      killsTotal: 3,
+      maxSingleRoundKills: 1,
+      tripleRicochetKills: 0,
+      decisiveClutch10Pct: false,
+      awardIds: [],
+    },
+  ]);
+  const g1Reg = await svc.register({
+    sessionToken: g1.setSession!.token,
+    username: 's2_upgraded_user',
+    password: 'StrongPassword#2026',
+    ipKey: 's2-reg',
+  });
+  assert.equal(g1Reg.body.ok, true);
+  assert.equal(g1Reg.body.profile!.profileId, g1.body.profile!.profileId, 'S2: register must keep guest profileId');
+  assert.equal(g1Reg.body.profile!.stats.winsTotal, 1, 'S2: first win must survive upgrade to registered');
+  assert.ok(g1Reg.body.profile!.ownedPosters.includes('ai_gpt'), 'S2: first-win ai_gpt unlock must survive');
+
+  // 5b. S3: Fault-injected reward ledger rolls back cleanly, stays pending, and replays EXACTLY ONCE
+  const s3Guest = await svc.ensureGuestSession({ sessionToken: null, displayName: '账本容错', ipKey: 's3-ip' });
+  const s3Pid = s3Guest.body.profile!.profileId;
+  let failNextProfileUpdate = true;
+  const faultDb: SqlExecutor = {
+    all: (sql, params) => db.all(sql, params),
+    first: (sql, params) => db.first(sql, params),
+    execStatements: (stmts) => db.execStatements(stmts),
+    transaction: (fn) => db.transaction(fn),
+    async run(sql: string, params?: readonly SqlParam[]) {
+      if (failNextProfileUpdate && sql.includes('UPDATE profiles') && sql.includes('wins_total = wins_total +')) {
+        failNextProfileUpdate = false;
+        throw new Error('INJECTED_DISK_IO_ERROR');
+      }
+      return db.run(sql, params);
+    },
+    async batch(statements: readonly SqlBatchStatement[]) {
+      return db.transaction(async () => {
+        const res: Array<{ changes: number }> = [];
+        for (const s of statements) {
+          res.push(await faultDb.run(s.sql, s.params ?? []));
+        }
+        return res;
+      });
+    },
+  };
+  const faultSvc = new AccountService(faultDb, {
+    redeemCodeSha256: testRedeemSha256,
+    mailer: createMailer({ devExposeLinks: true }),
+    now: () => fakeNow,
+  });
+  const s3Ev = {
+    matchId: 'match_s3_fault_test',
+    roomCode: 'S3RM',
+    playerId: 'p0',
+    profileId: s3Pid,
+    wonMatch: true,
+    roundWins: 2,
+    capturesTotal: 1,
+    wallsBrokenTotal: 0,
+    maxWinStreak: 1,
+    killsTotal: 2,
+    maxSingleRoundKills: 1,
+    tripleRicochetKills: 0,
+    decisiveClutch10Pct: false,
+    awardIds: [],
+  };
+  let s3Threw = false;
+  try {
+    await faultSvc.applyMatchRewards([s3Ev]);
+  } catch {
+    s3Threw = true;
+  }
+  assert.equal(s3Threw, true, 'S3: injected DB failure must surface error');
+  assert.equal((await svc.loadProfilePayload(s3Pid))!.stats.winsTotal, 0, 'S3: failed tx must roll back wins_total to 0');
+  assert.equal(await svc.getPendingRewardCount(), 1, 'S3: failed settlement must remain pending in ledger');
+
+  // Replay via retryPendingMatchRewards -> succeeds once; 10 more replays stay idempotent
+  const replayedCount = await svc.retryPendingMatchRewards();
+  assert.equal(replayedCount, 1, 'S3: retryPendingMatchRewards must settle pending ledger');
+  assert.equal(await svc.getPendingRewardCount(), 0, 'S3: pending count must drop to 0');
+  assert.equal((await svc.loadProfilePayload(s3Pid))!.stats.winsTotal, 1, 'S3: wins_total must equal 1 after replay');
+  for (let rep = 0; rep < 10; rep++) {
+    await svc.applyMatchRewards([s3Ev]);
+  }
+  assert.equal((await svc.loadProfilePayload(s3Pid))!.stats.winsTotal, 1, 'S3: 10 replays must NEVER double-credit');
+
+  // 5c. S4: Concurrent equipCosmetics CAS barrier -> EXACTLY 1 succeeds, other receives 409 conflict
+  const casProfile = (await svc.loadProfilePayload(beichenProfileId))!;
+  const casVer = casProfile.profileVersion;
+  let readsAtBarrier = 0;
+  let releaseBarrier!: () => void;
+  const barrierPromise = new Promise<void>((r) => {
+    releaseBarrier = r;
+  });
+  const barrierDb: SqlExecutor = {
+    all: (sql, params) => db.all(sql, params),
+    run: (sql, params) => db.run(sql, params),
+    execStatements: (stmts) => db.execStatements(stmts),
+    batch: (stmts) => db.batch(stmts),
+    transaction: (fn) => db.transaction(fn),
+    async first<T = Record<string, unknown>>(sql: string, params?: readonly SqlParam[]) {
+      const row = await db.first<T>(sql, params);
+      if (sql.includes('SELECT * FROM profiles WHERE id = ?') && params?.[0] === beichenProfileId) {
+        readsAtBarrier++;
+        if (readsAtBarrier === 2) releaseBarrier();
+        if (readsAtBarrier <= 2) await barrierPromise;
+      }
+      return row;
+    },
+  };
+  const barrierSvc = new AccountService(barrierDb, {
+    redeemCodeSha256: testRedeemSha256,
+    mailer: createMailer({ devExposeLinks: true }),
+    now: () => fakeNow,
+  });
+  // Sign in fresh session for beichen_01 (after earlier reset)
+  const freshLogin = await svc.previewLogin({
+    username: 'beichen_01',
+    password: 'ResetStrong#2026',
+    ipKey: 'cas-login',
+  });
+  const casToken = freshLogin.setSession!.token;
+  const [casA, casB] = await Promise.all([
+    barrierSvc.equipCosmetics({ sessionToken: casToken, displayName: '北辰A', expectedVersion: casVer }),
+    barrierSvc.equipCosmetics({ sessionToken: casToken, displayName: '北辰B', expectedVersion: casVer }),
+  ]);
+  const casOkCount = [casA, casB].filter((r) => r.body.ok).length;
+  const casConflictCount = [casA, casB].filter((r) => r.status === 409 && r.body.conflict).length;
+  assert.equal(casOkCount, 1, 'S4: exactly ONE concurrent same-version equip must succeed');
+  assert.equal(casConflictCount, 1, 'S4: the competing same-version equip must fail with 409 conflict');
+  assert.equal(
+    (await svc.loadProfilePayload(beichenProfileId))!.profileVersion,
+    casVer + 1,
+    'S4: profileVersion must increment by exactly 1',
+  );
+
+  // 5d. S4: Concurrent dual-target guest merge -> AT MOST ONE account claims the guest & late rewards forward
+  const raceGuest = await svc.ensureGuestSession({ sessionToken: null, displayName: '并发游客', ipKey: 's4-g' });
+  const raceGuestToken = raceGuest.setSession!.token;
+  const raceGuestPid = raceGuest.body.profile!.profileId;
+  await svc.redeemCode({ sessionToken: raceGuestToken, rawCode: TEST_REDEEM_CODE, ipKey: 's4-redeem' });
+
+  const [mA, mB] = await Promise.all([
+    svc.confirmLogin({
+      sessionToken: raceGuestToken,
+      username: 'beichen_01',
+      password: 'ResetStrong#2026',
+      ipKey: 's4-mA',
+    }),
+    svc.confirmLogin({
+      sessionToken: raceGuestToken,
+      username: 'beichen_02',
+      password: 'AnotherStrong#2026',
+      ipKey: 's4-mB',
+    }),
+  ]);
+  const mergedWinners = [mA, mB].filter(
+    (r) => (r.body.mergedPosters?.length ?? 0) + (r.body.mergedBoards?.length ?? 0) > 0,
+  );
+  assert.equal(mergedWinners.length, 1, 'S4: at most ONE target account may claim a guest profile during concurrent merges');
+
+  // Late match reward arriving for the already-merged guest profileId forwards to the winning target account!
+  const winnerProfileId = mergedWinners[0].body.profile!.profileId;
+  const winsBeforeLate = (await svc.loadProfilePayload(winnerProfileId))!.stats.winsTotal;
+  await svc.applyMatchRewards([
+    {
+      matchId: 'match_s4_late_reward',
+      roomCode: 'S4RM',
+      playerId: 'p0',
+      profileId: raceGuestPid,
+      wonMatch: true,
+      roundWins: 1,
+      capturesTotal: 0,
+      wallsBrokenTotal: 0,
+      maxWinStreak: 1,
+      killsTotal: 1,
+      maxSingleRoundKills: 1,
+      tripleRicochetKills: 0,
+      decisiveClutch10Pct: false,
+      awardIds: [],
+    },
+  ]);
+  assert.equal(
+    (await svc.loadProfilePayload(winnerProfileId))!.stats.winsTotal,
+    winsBeforeLate + 1,
+    'S4: late reward for merged guest must forward to target account',
+  );
+
+  // 5e. S5: Production mailer safety (no plaintext links in prod), unified confirmLogin rate limit,
+  //         stale email verification guard, and 20 concurrent password-reset token consumption (at most 1 succeeds)
+  const prodSvc = new AccountService(db, {
+    redeemCodeSha256: testRedeemSha256,
+    mailer: createMailer({ devExposeLinks: false }),
+    now: () => fakeNow,
+  });
+  const prodForgot = await prodSvc.requestPasswordReset({
+    identifier: 'beichen@example.com',
+    originUrl: 'https://tankwar.bond',
+    ipKey: 'prod-mail-ip',
+  });
+  assert.equal(prodForgot.status, 503, 'S5: unconfigured production mailer must disable password reset cleanly');
+  assert.equal(prodForgot.body.devPreviewLink, undefined, 'S5: production must never return devPreviewLink');
+
+  // Unified rate limit on confirmLogin (12 attempts max per 15 min)
+  let hit429OnConfirm = false;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const res = await svc.confirmLogin({
+      username: 'beichen_02',
+      password: 'WrongPassword#999',
+      ipKey: 'rl-confirm-ip',
+    });
+    if (res.status === 429) {
+      hit429OnConfirm = true;
+      break;
+    }
+  }
+  assert.equal(hit429OnConfirm, true, 'S5: confirmLogin must enforce unified password auth rate limit');
+
+  // Stale email verification link cannot overwrite a newer pending email
+  const b2Login = await svc.previewLogin({
+    username: 'beichen_02',
+    password: 'AnotherStrong#2026',
+    ipKey: 'b2-mail',
+  });
+  const b2Tok = b2Login.setSession!.token;
+  const bindOld = await svc.bindEmail({
+    sessionToken: b2Tok,
+    currentPassword: 'AnotherStrong#2026',
+    email: 'old@example.com',
+    originUrl: 'https://tankwar.bond',
+    ipKey: 'b2-bind',
+  });
+  const oldVerifyToken = new URL(bindOld.body.devPreviewLink!).searchParams.get('verify_email')!;
+  const bindNew = await svc.bindEmail({
+    sessionToken: b2Tok,
+    currentPassword: 'AnotherStrong#2026',
+    email: 'new@example.com',
+    originUrl: 'https://tankwar.bond',
+    ipKey: 'b2-bind',
+  });
+  const newVerifyToken = new URL(bindNew.body.devPreviewLink!).searchParams.get('verify_email')!;
+  const staleRes = await svc.verifyEmailToken(oldVerifyToken);
+  assert.equal(staleRes.body.ok, false, 'S5: superseded email verification token must be rejected');
+  const freshRes = await svc.verifyEmailToken(newVerifyToken);
+  assert.equal(freshRes.body.ok, true, 'S5: latest email verification token must succeed');
+  assert.equal((await svc.getMe(b2Tok)).body.profile?.email, 'new@example.com');
+
+  // 20 concurrent password reset confirmations with the same token -> AT MOST 1 succeeds
+  const forgot20 = await svc.requestPasswordReset({
+    identifier: 'new@example.com',
+    originUrl: 'https://tankwar.bond',
+    ipKey: 'forgot-20',
+  });
+  const resetTok20 = new URL(forgot20.body.devPreviewLink!).searchParams.get('reset_token')!;
+  const resetResults = await Promise.all(
+    Array.from({ length: 20 }, (_, i) =>
+      svc.confirmPasswordReset({ token: resetTok20, newPassword: `ConcurrentPass#${2000 + i}` }),
+    ),
+  );
+  assert.equal(
+    resetResults.filter((r) => r.body.ok).length,
+    1,
+    'S5: among 20 concurrent password reset calls, EXACTLY 1 must succeed',
+  );
+
+  // 5f. S6: HTTP CSRF Origin allowlist, WebSocket Origin allowlist & canonical PUBLIC_ORIGIN
+  const prodPolicy = {
+    publicOrigin: 'https://tankwar.bond',
+    allowedOrigins: ['https://www.tankwar.bond'],
+    allowLocalhostDev: false,
+  };
+  const evilPost = new Request('https://tankwar.bond/api/auth/guest', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  const evilRes = await handleAccountApiRequest(evilPost, svc, 's6-ip', prodPolicy);
+  assert.equal(evilRes?.status, 403, 'S6: disallowed cross-origin POST must return 403');
+
+  const crossSitePost = new Request('https://tankwar.bond/api/auth/guest', {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(
+    (await handleAccountApiRequest(crossSitePost, svc, 's6-ip', prodPolicy))?.status,
+    403,
+    'S6: Sec-Fetch-Site: cross-site POST must return 403',
+  );
+
+  const sameOriginPost = new Request('https://tankwar.bond/api/auth/guest', {
+    method: 'POST',
+    headers: { Origin: 'https://tankwar.bond', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ displayName: '来源校验' }),
+  });
+  assert.equal(
+    (await handleAccountApiRequest(sameOriginPost, svc, 's6-ip2', prodPolicy))?.status,
+    200,
+    'S6: trusted same-origin POST must succeed',
+  );
+
+  assert.equal(
+    isWebSocketOriginAllowed('https://evil.example', 'cross-site', new URL('https://tankwar.bond/ws/room/ABCD'), prodPolicy),
+    false,
+    'S6: disallowed cross-origin WebSocket handshake must be rejected',
+  );
+  assert.equal(
+    isWebSocketOriginAllowed('https://tankwar.bond', 'same-origin', new URL('https://tankwar.bond/ws/room/ABCD'), prodPolicy),
+    true,
+    'S6: trusted origin WebSocket handshake must be allowed',
+  );
+
   db.close();
-  console.log('[accountStoreTest] All account, cloud save, guest merge, email recovery & repeatable redeem tests passed!');
+  console.log('[accountStoreTest] All account, cloud save, guest merge, email recovery, redeem & v2.0.1 P0 (S2-S6) tests passed!');
 }
 
 void run();

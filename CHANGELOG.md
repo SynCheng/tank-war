@@ -4,6 +4,22 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.1] - 2026-12-18
+
+### Security & Persistence (P0 Fixes)
+- **Strict Battle Snapshot Fog-of-War (`S1`)**: Normalized all tank and sentry turret `hp/maxHp` and `ammo/maxAmmo` in public `battle:snapshot` to `0..100` percentages (`maxHp=100, maxAmmo=100`), preventing reconstruction of exact opponent Armor, FireRate, or Engineering levels while keeping single-pass public serialization; each player's own exact vitals are sent privately via `battle:private` (`selfVitals`).
+- **Idempotent Pre-Match Guest Provisioning (`S2`)**: Added `POST /api/auth/guest` with client-side deduplication so first-time visitors automatically obtain a durable guest profile & `HttpOnly` cookie before creating/joining any room, ensuring first victories are always recorded and preserved on registration; explicitly distinguishes `guest_pending`, `synced`, and `offline` states.
+- **Transactional Replayable Match Reward Ledger (`S3`)**: Added `transaction()` and atomic `batch()` to `SqlExecutor` (`BEGIN IMMEDIATE..COMMIT` + `busy_timeout=5000` on Node SQLite; native `db.batch()` on Cloudflare D1). Upgraded `match_reward_ledger` with `pending/applied` status, `apply_nonce`, full event payload persistence, automatic schema migration, startup replay, Node shutdown draining, Cloudflare DO `ctx.waitUntil()`, and multi-attempt post-match client sync.
+- **Atomic Loadout CAS & Guest Merge Ownership (`S4`)**: Enforced compare-and-swap (`WHERE id = ? AND profile_version = ?`) on `equipCosmetics` (returning `409 Conflict` with latest profile on concurrent writes), transactional guest-to-registered upgrades, atomic guest ownership claiming (`WHERE merged_into_profile_id IS NULL`) during `confirmLogin`, late-reward forwarding along `merged_into_profile_id`, and server-confirmed room cosmetic sync.
+- **Unified Auth Rate Limiting, Production Mailer Safety & Atomic Tokens (`S5`)**: Upgraded rate limiting to atomic SQLite upsert counters and unified password-auth limits across `previewLogin`, `confirmLogin`, `changePassword`, and `bindEmail`. Disabled plaintext email link fallback/logging when `RESEND_API_KEY` is unconfigured in production (`503`). Made email verification and password reset tokens atomically single-use (revoking prior tokens and guarding against stale pending-email overwrites).
+- **HTTP CORS/CSRF & WebSocket Origin Allowlist (`S6`)**: Added `server/src/account/originPolicy.ts` supporting `PUBLIC_ORIGIN` and `ALLOWED_ORIGINS`, replacing unrestricted CORS reflection and enforcing WebSocket handshake `Origin` validation (`403 Forbidden`) across both Node.js and Cloudflare Workers.
+
+### Fixed & Improved
+- **Accurate Round-End Interest Badge (`F3`)**: `round_end` now reports exact settled `pointsInterest` from `placements` / `memberBreakdowns` (or `—` when viewer did not participate) instead of recomputing from post-payout balance.
+- **Non-Overlapping Unified Prep Layout (`V1`)**: Desktop (`>=961px`) prep drawer now uses a 3-column non-overlapping flex layout (`356px` drawer | unobstructed 16:9 live map | `216px` rank rail) with a sticky compact action bar and `十维加点 / 大脑·底牌` tabs so attributes start on the first screen; narrow/mobile (`<=960px`) pins the live 16:9 map at top with a tabbed lower workspace (`整备加点 / 指挥官血榜`).
+- **Multiplayer Readiness, Prep Lock & Match UX (`F1`, `F2`, `F4`, `F6`, `L2`)**: Enforced multiplayer `rosterReady` check consistently on `room:start`; locked tactical module, commander order, ready button, and `R` shortcut uniformly under `prepFastStartLocked` with live countdown text; stopped `highlightBuffer` from playing unrelated end-of-round frames when early highlights age out; separated current settled map vs next-round preview labels and historical modal button copy; restored independent Horn Mute in `MatchTopBar` and non-unmuting bell preview; fixed `RulesModal` card canvas overflow, `ArenaPreviewCard` spawn copy, and touch badge tiered-cost checks.
+- **Benchmark & CI Gate Accuracy**: Fixed `econBench.ts`, `perfBench.ts`, `balanceBench.ts` (`80s` timeout threshold, 7-arena label), and `RoomManager.fastForwardBots` (`launching` phase transition) to fail fast if matches do not complete, and made `accountStoreTest.ts` 100% self-contained with full S1–S6 / F1–F3 regression coverage.
+
 ## [2.0.0] - 2026-12-18
 
 ### Added

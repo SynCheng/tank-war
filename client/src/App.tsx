@@ -50,10 +50,13 @@ export default function App() {
   const errorTimerRef = useRef<number | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
   const prevOwnedCountRef = useRef<number | null>(null);
+  const profileRef = useRef<ProfileSyncPayload | null>(null);
+  const rewardSyncTimersRef = useRef<number[]>([]);
 
   const applySyncedProfile = (next: ProfileSyncPayload | null) => {
+    profileRef.current = next;
     setProfile(next);
-    setSyncState('synced');
+    setSyncState(next ? 'synced' : 'guest_pending');
     setLastSyncedAt(Date.now());
     if (next) {
       const totalOwned = next.ownedPosters.length + next.ownedBoards.length;
@@ -76,6 +79,29 @@ export default function App() {
       setEquippedBoardId(DEFAULT_BOARD_ID);
       localStorage.setItem('tankwar_poster', DEFAULT_POSTER_ID);
       localStorage.setItem('tankwar_board', DEFAULT_BOARD_ID);
+    }
+  };
+
+  /**
+   * S2: Idempotently ensures a durable server-side guest profile + HttpOnly cookie exists
+   * BEFORE opening any room WebSocket so the player's first victory is never dropped!
+   */
+  const ensureGuestReady = async (displayName?: string): Promise<boolean> => {
+    if (profileRef.current) return true;
+    try {
+      setSyncState('syncing');
+      const res = await accountApi.ensureGuest(displayName);
+      if (res.ok && res.profile) {
+        applySyncedProfile(res.profile);
+        return true;
+      }
+      setSyncState('offline');
+      showError('当前存档服务暂不可用，本局以临时模式游玩（不保存进度）');
+      return false;
+    } catch {
+      setSyncState('offline');
+      showError('当前无法连接存档服务，本局以临时模式游玩（不保存进度）');
+      return false;
     }
   };
 
@@ -116,7 +142,8 @@ export default function App() {
           if (me.profile) {
             applySyncedProfile(me.profile);
           } else {
-            setSyncState('synced');
+            profileRef.current = null;
+            setSyncState('guest_pending');
             setLastSyncedAt(me.syncedAt);
           }
         } else {
@@ -132,19 +159,39 @@ export default function App() {
     };
   }, []);
 
-  // Re-sync cloud profile after match finishes so newly earned wins/achievements/cosmetics appear immediately
+  // Re-sync cloud profile after match finishes (persists across quick rematch until version advances)
   useEffect(() => {
     if (room?.phase !== 'match_end') return;
-    const timer = window.setTimeout(() => {
-      void accountApi
-        .getMe()
-        .then((me) => {
-          if (me.ok && me.profile) applySyncedProfile(me.profile);
-        })
-        .catch(() => {});
-    }, 500);
-    return () => window.clearTimeout(timer);
+    const baseVersion = profileRef.current?.profileVersion ?? 0;
+    for (const id of rewardSyncTimersRef.current) window.clearTimeout(id);
+    rewardSyncTimersRef.current = [];
+    let settled = false;
+    const delays = [250, 900, 2200];
+    for (const delay of delays) {
+      const id = window.setTimeout(() => {
+        if (settled) return;
+        void accountApi
+          .getMe()
+          .then((me) => {
+            if (me.ok && me.profile) {
+              applySyncedProfile(me.profile);
+              if (me.profile.profileVersion > baseVersion) {
+                settled = true;
+              }
+            }
+          })
+          .catch(() => {});
+      }, delay);
+      rewardSyncTimersRef.current.push(id);
+    }
   }, [room?.phase, room?.matchId]);
+
+  useEffect(() => {
+    return () => {
+      for (const id of rewardSyncTimersRef.current) window.clearTimeout(id);
+      rewardSyncTimersRef.current = [];
+    };
+  }, []);
 
   // A new timed stage must never start behind the rulebook.
   useEffect(() => setRulesOpen(false), [room?.phase]);
@@ -292,7 +339,9 @@ export default function App() {
   });
 
   const handleCreateRoom = (name: string) => {
-    void client.createRoom(name, getEquippedCosmetics());
+    void ensureGuestReady(name).then(() => {
+      void client.createRoom(name, getEquippedCosmetics());
+    });
   };
 
   const handleQuickSolo = (
@@ -302,11 +351,15 @@ export default function App() {
     pace: GamePace = 'classic',
     preset?: RoomPresetId,
   ) => {
-    void client.quickSolo(name, botCount, mode, pace, preset, getEquippedCosmetics());
+    void ensureGuestReady(name).then(() => {
+      void client.quickSolo(name, botCount, mode, pace, preset, getEquippedCosmetics());
+    });
   };
 
   const handleJoinRoom = (roomCode: string, name: string) => {
-    client.joinRoom(roomCode, name, undefined, undefined, getEquippedCosmetics());
+    void ensureGuestReady(name).then(() => {
+      client.joinRoom(roomCode, name, undefined, undefined, getEquippedCosmetics());
+    });
   };
 
   const handleLeave = () => {
@@ -418,23 +471,39 @@ export default function App() {
           }
           onBalanceTeams={() => client.send({ type: 'room:balanceTeams' })}
           onSetCosmetics={(posterId?: string, boardId?: string) => {
-            const nextPoster = posterId ?? equippedPosterId;
-            const nextBoard = boardId ?? equippedBoardId;
-            setEquippedPosterId(nextPoster);
-            setEquippedBoardId(nextBoard);
-            localStorage.setItem('tankwar_poster', nextPoster);
-            localStorage.setItem('tankwar_board', nextBoard);
-            client.send({ type: 'room:setCosmetics', posterId, boardId });
+            const prevPoster = equippedPosterId;
+            const prevBoard = equippedBoardId;
+            const nextPoster = posterId ?? prevPoster;
+            const nextBoard = boardId ?? prevBoard;
             void accountApi
               .equipCosmetics({
                 posterId: nextPoster,
                 boardId: nextBoard,
-                expectedVersion: profile?.profileVersion,
+                expectedVersion: profileRef.current?.profileVersion,
               })
               .then((res) => {
-                if (res.profile) applySyncedProfile(res.profile);
+                if (res.ok && res.profile) {
+                  applySyncedProfile(res.profile);
+                  client.send({
+                    type: 'room:setCosmetics',
+                    posterId: res.profile.equippedPosterId,
+                    boardId: res.profile.equippedBoardId,
+                  });
+                } else {
+                  if (res.profile) {
+                    applySyncedProfile(res.profile);
+                    client.send({
+                      type: 'room:setCosmetics',
+                      posterId: res.profile.equippedPosterId,
+                      boardId: res.profile.equippedBoardId,
+                    });
+                  }
+                  showError(res.message || '外观保存失败，已同步最新搭配');
+                }
               })
-              .catch(() => {});
+              .catch(() => {
+                showError('网络异常，外观未能保存到云端');
+              });
           }}
           onAddBot={() => client.send({ type: 'room:addBot' })}
           onRemoveBot={(botId: string) => client.send({ type: 'room:removeBot', botId })}

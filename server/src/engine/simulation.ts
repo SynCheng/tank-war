@@ -5292,47 +5292,57 @@ export class BattleSimulation {
   }
 
   buildSnapshot(forPlayerId?: string, tickRate = 30): BattleSnapshot {
-    const tanks: TankSnap[] = this.tanks.map((t) => ({
-      id: t.id,
-      name: t.name,
-      color: t.color,
-      x: Math.round(t.x * 10) / 10,
-      y: Math.round(t.y * 10) / 10,
-      angle: Math.round(t.angle * 1000) / 1000,
-      turretAngle: Math.round(t.turretAngle * 1000) / 1000,
-      hp: Math.ceil(t.hp),
-      maxHp: t.maxHp,
-      alive: t.alive,
-      ammo: t.ammo,
-      maxAmmo: t.maxAmmo,
-      cloaked: t.cloaked,
-      invulnerable: t.invulnTimer > 0,
-      dashActive: t.dashTimer > 0,
-      frenzyActive: t.frenzyTimer > 0,
-      frenzyPending: t.frenzyPendingTimer > 0 && t.frenzyTimer <= 0 ? true : undefined,
-      regenActive:
-        t.stats.badges.has('regen_shield') &&
-        this.elapsedSec - t.lastDamageTime >= 4.0 &&
-        t.hp < t.maxHp,
-      overhealShield:
-        t.overhealShield + t.tempShield > 0.5
-          ? Math.round(t.overhealShield + t.tempShield)
-          : undefined,
-      slowed: t.slowTimer > 0,
-      silenced: t.silenceTimer > 0,
-      empFieldActive: t.alive && t.stats.badges.has('emp_field'),
-      orbitShieldAngle: t.alive && t.orbitShieldReady ? Math.round(t.orbitShieldAngle * 100) / 100 : null,
-      radius: t.effectiveRadius,
-      killsThisRound: t.killsThisRound,
-      capturesThisRound: t.capturesThisRound,
-      lastHitAge: Math.round(Math.max(0, this.elapsedSec - t.lastHitTime) * 100) / 100,
-      lastFireAge: Math.round(Math.max(0, this.elapsedSec - t.lastFireTime) * 100) / 100,
-      ...(t.teleportedThisTick ? { teleported: true } : {}),
-      ...(this.arenaEvents.isBoosted(t.id) ? { boosted: true } : {}),
-      ...(t.pulseCoreTimer > 0 ? { pulseCoreArmed: true } : {}),
-      ...(t.resupplyBuffTimer > 0 ? { resupplyBuffActive: true } : {}),
-      ...(t.alive && t.commanderOrderTimer > 0 ? { activeOrder: t.commanderOrderId } : {}),
-    }));
+    // S1 Strict Fog-of-War Privacy:
+    // Public TankSnap NEVER exposes exact enemy maxHp (Armor level) or maxAmmo (FireRate tier).
+    // All tanks in public snapshots use normalized 0..100 percentages (maxHp=100, maxAmmo=100);
+    // each player's own exact HP/maxHp/ammo/maxAmmo is sent privately via `battle:private` (`selfVitals`).
+    const tanks: TankSnap[] = this.tanks.map((t) => {
+      const hpPct = t.alive
+        ? Math.max(1, Math.min(100, Math.round((t.hp / Math.max(1, t.maxHp)) * 100)))
+        : 0;
+      const ammoPct = Math.max(0, Math.min(100, Math.round((t.ammo / Math.max(1, t.maxAmmo)) * 100)));
+      return {
+        id: t.id,
+        name: t.name,
+        color: t.color,
+        x: Math.round(t.x * 10) / 10,
+        y: Math.round(t.y * 10) / 10,
+        angle: Math.round(t.angle * 1000) / 1000,
+        turretAngle: Math.round(t.turretAngle * 1000) / 1000,
+        hp: hpPct,
+        maxHp: 100,
+        alive: t.alive,
+        ammo: ammoPct,
+        maxAmmo: 100,
+        cloaked: t.cloaked,
+        invulnerable: t.invulnTimer > 0,
+        dashActive: t.dashTimer > 0,
+        frenzyActive: t.frenzyTimer > 0,
+        frenzyPending: t.frenzyPendingTimer > 0 && t.frenzyTimer <= 0 ? true : undefined,
+        regenActive:
+          t.stats.badges.has('regen_shield') &&
+          this.elapsedSec - t.lastDamageTime >= 4.0 &&
+          t.hp < t.maxHp,
+        overhealShield:
+          t.overhealShield + t.tempShield > 0.5
+            ? Math.round(t.overhealShield + t.tempShield)
+            : undefined,
+        slowed: t.slowTimer > 0,
+        silenced: t.silenceTimer > 0,
+        empFieldActive: t.alive && t.stats.badges.has('emp_field'),
+        orbitShieldAngle: t.alive && t.orbitShieldReady ? Math.round(t.orbitShieldAngle * 100) / 100 : null,
+        radius: t.effectiveRadius,
+        killsThisRound: t.killsThisRound,
+        capturesThisRound: t.capturesThisRound,
+        lastHitAge: Math.round(Math.max(0, this.elapsedSec - t.lastHitTime) * 100) / 100,
+        lastFireAge: Math.round(Math.max(0, this.elapsedSec - t.lastFireTime) * 100) / 100,
+        ...(t.teleportedThisTick ? { teleported: true } : {}),
+        ...(this.arenaEvents.isBoosted(t.id) ? { boosted: true } : {}),
+        ...(t.pulseCoreTimer > 0 ? { pulseCoreArmed: true } : {}),
+        ...(t.resupplyBuffTimer > 0 ? { resupplyBuffActive: true } : {}),
+        ...(t.alive && t.commanderOrderTimer > 0 ? { activeOrder: t.commanderOrderId } : {}),
+      };
+    });
 
     const bullets: BulletSnap[] = this.bullets.map((b) => ({
       id: b.id,
@@ -5391,8 +5401,8 @@ export class BattleSimulation {
             x: Math.round(tr.x * 10) / 10,
             y: Math.round(tr.y * 10) / 10,
             turretAngle: Math.round(tr.turretAngle * 100) / 100,
-            hp: Math.ceil(tr.hp),
-            maxHp: tr.maxHp,
+            hp: Math.max(0, Math.min(100, Math.round((tr.hp / Math.max(1, tr.maxHp)) * 100))),
+            maxHp: 100,
             color: tr.color,
             lifeRatio: Math.round(clamp(tr.lifeRemaining / Math.max(1, tr.maxLife), 0, 1) * 100) / 100,
           }))
@@ -5513,6 +5523,20 @@ export class BattleSimulation {
     const t = this.tankById.get(forPlayerId);
     if (!t || !t.alive) return undefined;
     return t.intentHint;
+  }
+
+  getSelfVitalsFor(
+    forPlayerId: string,
+  ): { hp: number; maxHp: number; ammo: number; maxAmmo: number; shield: number } | undefined {
+    const t = this.tankById.get(forPlayerId);
+    if (!t) return undefined;
+    return {
+      hp: Math.ceil(t.hp),
+      maxHp: t.maxHp,
+      ammo: t.ammo,
+      maxAmmo: t.maxAmmo,
+      shield: Math.round(t.overhealShield + t.tempShield),
+    };
   }
 
   private buildAttributionFor(t: TankEntity): SelfRoundAttribution {

@@ -1223,17 +1223,25 @@ export class RoomManager {
       }
     }
 
-    if (room.lobbyStep === 'roster') {
-      const unreadyOthers = room.players.filter(
-        (p) => !p.isBot && p.connected && p.id !== player.id && !p.rosterReady,
-      );
+    // F1: Enforce roster confirmation uniformly for all multiplayer rooms (regardless of lobbyStep)
+    const otherOnlineHumans = room.players.filter(
+      (p) => !p.isBot && p.connected && p.id !== player.id,
+    );
+    if (otherOnlineHumans.length > 0) {
+      const unreadyOthers = otherOnlineHumans.filter((p) => !p.rosterReady);
       if (unreadyOthers.length > 0) {
+        if (room.lobbyStep !== 'roster') {
+          room.lobbyStep = 'roster';
+          this.broadcastRoomState(room);
+        }
         this.broadcaster.sendError(
           socketId,
           `等待 ${unreadyOthers.map((p) => p.name).join('、')} 确认出战`,
         );
         return;
       }
+      player.rosterReady = true;
+    } else if (room.lobbyStep === 'roster') {
       player.rosterReady = true;
     }
 
@@ -2360,6 +2368,10 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (room.prepFastStartLocked) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
     if (round !== undefined && round !== room.round) return;
 
     if (moduleId === null) {
@@ -2390,6 +2402,10 @@ export class RoomManager {
     if (!ctx) return;
     const { room, player } = ctx;
     if (room.phase !== 'prep' || !player.aliveInMatch) return;
+    if (room.prepFastStartLocked) {
+      this.sendRoomStateToPlayer(room, player);
+      return;
+    }
     if (round !== undefined && round !== room.round) return;
     if (!isValidCommanderOrderId(orderId)) {
       this.broadcaster.sendError(socketId, '指挥官底牌类型无效');
@@ -2808,7 +2824,11 @@ export class RoomManager {
     const orderState = player.aliveInMatch
       ? room.sim.getCommanderOrderState(player.id)
       : undefined;
+    const selfVitals = player.aliveInMatch ? room.sim.getSelfVitalsFor(player.id) : undefined;
 
+    const vitalsSig = selfVitals
+      ? `${selfVitals.hp}/${selfVitals.maxHp}:${selfVitals.ammo}/${selfVitals.maxAmmo}:${selfVitals.shield}`
+      : '';
     const prophetSig =
       hints && hints.length > 0
         ? hints
@@ -2823,7 +2843,7 @@ export class RoomManager {
       ? `${orderState.orderId}:${orderState.used ? 1 : 0}:${orderState.canManualTrigger ? 1 : 0}:${orderState.triggeredBy ?? ''}:${Math.ceil(orderState.activeRemainingSec * 2)}`
       : '';
     const deathSig = selfDeathRecap ? `${selfDeathRecap.eliminatedAtSec}:${selfDeathRecap.cause}` : '';
-    const digest = `${room.round}|${selfIntentHint ?? ''}|${deathSig}|${prophetSig}|${radarSig}|${modSig}|${orderSig}`;
+    const digest = `${room.round}|${vitalsSig}|${selfIntentHint ?? ''}|${deathSig}|${prophetSig}|${radarSig}|${modSig}|${orderSig}`;
 
     if (!force && room.lastPrivateDigest.get(player.id) === digest) {
       return;
@@ -2832,6 +2852,7 @@ export class RoomManager {
 
     const state: BattlePrivateState = {
       round: room.round,
+      ...(selfVitals ? { selfVitals } : {}),
       ...(hints && hints.length > 0 ? { prophetHints: hints } : {}),
       ...(selfDeathRecap ? { selfDeathRecap } : {}),
       ...(selfIntentHint ? { selfIntentHint } : {}),
@@ -3304,6 +3325,7 @@ export class RoomManager {
       round: room.round,
       mazeName: sim.maze.name,
       mazeTerrainLabel: sim.maze.terrainLabel,
+      arenaRuleId: sim.arenaRuleId,
       durationSec: res.durationSec,
       winnerName: winner?.name ?? '平局',
       winnerColor: winner?.color ?? '#E11D48',
@@ -3450,6 +3472,9 @@ export class RoomManager {
     const getPhase = (): RoomPhase => room.phase;
     while (getPhase() !== 'match_end' && guard < 25) {
       guard++;
+      if (getPhase() === 'launching') {
+        this.enterPrepPhase(room);
+      }
       if (getPhase() === 'round_end') {
         this.advanceFromRoundEnd(room);
         if (getPhase() === 'match_end') break;
@@ -3831,6 +3856,27 @@ export class RoomManager {
     }));
 
     const availablePoints = Math.max(0, viewer.totalPointsEarned - computeBuildPointCost(viewer.attributes));
+
+    // F3: During round_end, report the EXACT settled interest earned by viewer in the just-finished round
+    // (from placement or team memberBreakdowns), or `null` if viewer did not participate — NEVER post-payout balance!
+    let settledInterestPoints: number | null | undefined;
+    if (room.phase === 'round_end' && room.lastRoundSummary) {
+      let found: number | null = null;
+      for (const pl of room.lastRoundSummary.placements) {
+        if (pl.memberBreakdowns && pl.memberBreakdowns.length > 0) {
+          const mb = pl.memberBreakdowns.find((m) => m.playerId === viewer.id);
+          if (mb) {
+            found = mb.pointsInterest;
+            break;
+          }
+        } else if (pl.id === viewer.id) {
+          found = pl.pointsInterest;
+          break;
+        }
+      }
+      settledInterestPoints = found;
+    }
+
     const selfPrivate: PlayerPrivateState = {
       attributes: { ...viewer.attributes },
       lockedAttributes: { ...viewer.lockedAttributes },
@@ -3839,7 +3885,10 @@ export class RoomManager {
       lockedInterestPoints:
         room.phase === 'battle'
           ? viewer.lockedInterestPoints
-          : computeInterestPoints(availablePoints),
+          : room.phase === 'round_end'
+            ? (settledInterestPoints ?? 0)
+            : computeInterestPoints(availablePoints),
+      ...(room.phase === 'round_end' ? { settledInterestPoints: settledInterestPoints ?? null } : {}),
       winStreak: viewer.winStreak,
       lossStreak: viewer.lossStreak,
       respecCoupons: viewer.respecCoupons,

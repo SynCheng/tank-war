@@ -89,6 +89,7 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
   const [battlePrivate, setBattlePrivate] = useState<BattlePrivateState | null>(null);
   const [focusedTankId, setFocusedTankId] = useState<string | null>(null);
   const [prepDrawerCollapsed, setPrepDrawerCollapsed] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'prep' | 'rank'>('prep');
   const [lastRoundModalOpen, setLastRoundModalOpen] = useState(false);
   const [showPerf, setShowPerf] = useState(false);
   const [previewAfterSpend, setPreviewAfterSpend] = useState<number | null>(null);
@@ -116,9 +117,11 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
   useEffect(() => {
     if (room.phase === 'prep') {
       setPrepDrawerCollapsed(false);
+      setMobilePane('prep');
       setPreviewAfterSpend(null);
     } else if (room.phase === 'battle') {
       setLastRoundModalOpen(false);
+      setMobilePane('rank');
       setPreviewAfterSpend(null);
     }
   }, [room.phase, room.round]);
@@ -180,11 +183,16 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
     return room.lastRoundSummary.placements[0]?.id === selfKey;
   }, [room.phase, room.lastRoundSummary, room.config.mode, selfPub]);
 
-  const arenaRuleMeta = room.nextArena
-    ? ARENA_RULE_META[room.nextArena.ruleId]
-    : hudSnap?.arenaRuleId
-      ? ARENA_RULE_META[hudSnap.arenaRuleId]
-      : null;
+  const arenaRuleMeta =
+    room.phase === 'round_end' && room.lastRoundSummary?.arenaRuleId
+      ? ARENA_RULE_META[room.lastRoundSummary.arenaRuleId]
+      : room.phase === 'battle' && hudSnap?.arenaRuleId
+        ? ARENA_RULE_META[hudSnap.arenaRuleId]
+        : room.nextArena
+          ? ARENA_RULE_META[room.nextArena.ruleId]
+          : hudSnap?.arenaRuleId
+            ? ARENA_RULE_META[hudSnap.arenaRuleId]
+            : null;
 
   const showPrepDrawer = room.phase === 'prep' && !prepDrawerCollapsed;
 
@@ -194,8 +202,32 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
       <MatchTopBar room={room} battleSnap={hudSnap} />
 
       {/* Main Three-Zone Arena Workspace */}
-      <div className="unified-stage-body">
-        {/* Left Slide-In Prep Drawer (220ms transition; stays mounted cleanly during prep) */}
+      <div className={`unified-stage-body mobile-pane-${mobilePane}`}>
+        {/* Mobile Tab Strip (<=960px): switch between Build Drawer & Commander Rank Rail below pinned live map */}
+        {room.phase === 'prep' && room.selfPrivate && (
+          <div className="unified-mobile-pane-tabs" role="tablist" aria-label="移动端视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobilePane === 'prep'}
+              className={`unified-mobile-pane-btn ${mobilePane === 'prep' ? 'active' : ''}`}
+              onClick={() => setMobilePane('prep')}
+            >
+              整备加点（余 {room.selfPrivate.availablePoints}）
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobilePane === 'rank'}
+              className={`unified-mobile-pane-btn ${mobilePane === 'rank' ? 'active' : ''}`}
+              onClick={() => setMobilePane('rank')}
+            >
+              指挥官血榜 ({room.players.length})
+            </button>
+          </div>
+        )}
+
+        {/* Left Slide-In Prep Drawer (non-overlapping 3-col flex on desktop; tabbed sheet under pinned map on mobile) */}
         {room.phase === 'prep' && room.selfPrivate && (
           <div className={`unified-prep-drawer ${showPrepDrawer ? 'open' : 'collapsed'}`}>
             <button
@@ -382,7 +414,15 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
         </div>
 
         <div className="unified-bottom-center">
-          {arenaRuleMeta ? (
+          {room.phase === 'round_end' && room.nextArena ? (
+            <span>
+              <strong>下轮预告</strong>：{room.nextArena.mazeName} ·{' '}
+              <strong style={{ color: ARENA_RULE_META[room.nextArena.ruleId].accentColor }}>
+                {room.nextArena.ruleName}
+              </strong>
+              （{room.nextArena.tacticalTip}）
+            </span>
+          ) : arenaRuleMeta ? (
             <span title={arenaRuleMeta.summary}>
               <strong style={{ color: arenaRuleMeta.accentColor }}>{arenaRuleMeta.name}</strong>：
               {arenaRuleMeta.tacticalTip}
@@ -398,6 +438,7 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
               phase={room.phase}
               availablePoints={room.selfPrivate.availablePoints}
               lockedInterestPoints={room.selfPrivate.lockedInterestPoints}
+              settledInterestPoints={room.selfPrivate.settledInterestPoints}
               previewAfterSpend={previewAfterSpend}
             />
           )}
@@ -422,9 +463,12 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
             <RoundSummaryView
               room={room}
               watchNotes={watchNotes}
+              historicalMode={room.phase !== 'round_end'}
               onToggleWatchNote={onToggleWatchNote}
               onSkipSummary={() => {
-                onSkipSummary();
+                if (room.phase === 'round_end') {
+                  onSkipSummary();
+                }
                 setLastRoundModalOpen(false);
               }}
               onFastForwardBots={onFastForwardBots}

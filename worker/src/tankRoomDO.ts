@@ -8,6 +8,10 @@ import {
 import { AccountService } from '../../server/src/account/accountService.js';
 import { extractSessionTokenFromCookie } from '../../server/src/account/httpHandler.js';
 import { createMailer } from '../../server/src/account/mailer.js';
+import {
+  isWebSocketOriginAllowed,
+  parseAllowedOriginsEnv,
+} from '../../server/src/account/originPolicy.js';
 import { RoomManager } from '../../server/src/roomManager.js';
 import {
   handleRawWsMessage,
@@ -23,6 +27,8 @@ export interface Env {
   REDEEM_CODE_SHA256?: string;
   RESEND_API_KEY?: string;
   MAILER_FROM?: string;
+  PUBLIC_ORIGIN?: string;
+  ALLOWED_ORIGINS?: string;
 }
 
 export class TankRoomDO extends DurableObject<Env> {
@@ -77,9 +83,10 @@ export class TankRoomDO extends DurableObject<Env> {
       {
         onMatchSettled: (events) => {
           if (!this.accountService) return;
-          void this.accountService.applyMatchRewards(events).catch((err) => {
+          const settlePromise = this.accountService.applyMatchRewards(events).catch((err) => {
             console.error('[TankRoomDO] applyMatchRewards failed:', err);
           });
+          this.ctx.waitUntil(settlePromise);
         },
       },
     );
@@ -136,6 +143,20 @@ export class TankRoomDO extends DurableObject<Env> {
     }
 
     const url = new URL(request.url);
+    if (
+      !isWebSocketOriginAllowed(
+        request.headers.get('Origin'),
+        request.headers.get('Sec-Fetch-Site'),
+        url,
+        {
+          publicOrigin: this.env.PUBLIC_ORIGIN?.trim() || undefined,
+          allowedOrigins: parseAllowedOriginsEnv(this.env.ALLOWED_ORIGINS),
+          allowLocalhostDev: false,
+        },
+      )
+    ) {
+      return new Response('Forbidden origin', { status: 403 });
+    }
     const match = url.pathname.match(/^\/ws\/room\/([^/]+)$/);
     if (!match) {
       return new Response('Invalid room path', { status: 404 });

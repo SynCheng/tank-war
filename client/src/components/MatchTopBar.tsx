@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ARENA_RULE_META,
   getBattleEventSchedule,
   type BattleSnapshot,
   type RoomStatePayload,
 } from '@tank-war/shared';
-import { Bell, Volume2, VolumeX } from 'lucide-react';
+import { Bell, Megaphone, Volume2, VolumeX } from 'lucide-react';
 import { sfx } from '../sfx';
 import { RulesButton } from './RulesButton';
 
@@ -27,6 +28,7 @@ function formatClock(sec: number): string {
 export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [muted, setMuted] = useState(() => sfx.isMuted());
+  const [hornMuted, setHornMuted] = useState(() => sfx.isHornMuted());
   const [bellVol, setBellVol] = useState(() => sfx.getBellVolume());
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [pulseSec, setPulseSec] = useState<number | null>(null);
@@ -113,7 +115,9 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
   // Nearest 1 upcoming event subtitle (never cluttering header)
   const nextEventText = (() => {
     if (room.phase === 'prep') {
-      if (room.prepFastStartLocked) return '全员准备就绪 · 3 秒后同步开战';
+      if (room.prepFastStartLocked) {
+        return `全员准备就绪 · ${Math.max(1, secsLeft)} 秒后同步开战`;
+      }
       if (room.nextArena) return `${room.nextArena.mazeName} · ${room.nextArena.ruleName}`;
       return '调整十维加点与坦克大脑策略';
     }
@@ -157,15 +161,33 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
 
   const isBellWindow = room.phase === 'prep' && secsLeft > 0 && secsLeft <= 3;
 
+  // F4: During round_end, keep left map chip showing the JUST-SETTLED map (never conflating with nextArena!)
+  const activeMapChipText = (() => {
+    if (room.phase === 'round_end' && room.lastRoundSummary) {
+      const ruleName = room.lastRoundSummary.arenaRuleId
+        ? ARENA_RULE_META[room.lastRoundSummary.arenaRuleId]?.name
+        : undefined;
+      return ruleName
+        ? `本轮：${room.lastRoundSummary.mazeName} · ${ruleName}`
+        : `本轮：${room.lastRoundSummary.mazeName}`;
+    }
+    if (room.phase === 'battle' && battleSnap) {
+      const ruleName = battleSnap.arenaRuleId
+        ? ARENA_RULE_META[battleSnap.arenaRuleId]?.name
+        : undefined;
+      return ruleName ? `${battleSnap.mazeName} · ${ruleName}` : battleSnap.mazeName;
+    }
+    if (room.nextArena) {
+      return `${room.nextArena.mazeName} · ${room.nextArena.ruleName}`;
+    }
+    return null;
+  })();
+
   return (
     <header className="match-topbar" aria-label="对局阶段顶栏">
       <div className="match-topbar-left">
         <span className="match-room-tag mono-num">#{room.roomCode}</span>
-        {room.nextArena && (
-          <span className="match-map-chip">
-            {room.nextArena.mazeName} · {room.nextArena.ruleName}
-          </span>
-        )}
+        {activeMapChipText && <span className="match-map-chip">{activeMapChipText}</span>}
       </div>
 
       <div
@@ -208,6 +230,18 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
               </div>
               <div className="bell-pop-row">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Megaphone size={12} /> 坦克喇叭
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setHornMuted(sfx.toggleHornMute())}
+                >
+                  {hornMuted ? '已静音（点击开启）' : '开启中（点击静音）'}
+                </button>
+              </div>
+              <div className="bell-pop-row">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <Bell size={12} /> 3秒钟声音量
                 </span>
                 <span className="mono-num">{Math.round(bellVol * 100)}%</span>
@@ -225,8 +259,7 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
                 className="btn btn-secondary btn-sm"
                 style={{ width: '100%', marginTop: 4 }}
                 onClick={() => {
-                  if (sfx.isMuted()) setMuted(sfx.toggleMute());
-                  sfx.playPrepBell(1);
+                  sfx.previewPrepBell();
                 }}
               >
                 试听倒计时钟声

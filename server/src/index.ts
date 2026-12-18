@@ -18,6 +18,12 @@ import {
   handleAccountApiRequest,
 } from './account/httpHandler.js';
 import { createMailer } from './account/mailer.js';
+import {
+  isOriginTrusted,
+  isWebSocketOriginAllowed,
+  parseAllowedOriginsEnv,
+  type OriginPolicyConfig,
+} from './account/originPolicy.js';
 import { NodeSqliteExecutor } from './account/sqliteStore.js';
 import { RoomManager } from './roomManager.js';
 import { handleRawWsMessage, SocketRateTracker } from './wsDispatcher.js';
@@ -26,27 +32,60 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT ?? 3001);
+const IS_PROD = process.env.NODE_ENV === 'production';
 const DB_PATH = process.env.TANKWAR_DB_PATH || path.resolve(__dirname, '../data/tankwar.sqlite');
+const ORIGIN_POLICY: OriginPolicyConfig = {
+  publicOrigin: process.env.PUBLIC_ORIGIN?.trim() || undefined,
+  allowedOrigins: parseAllowedOriginsEnv(process.env.ALLOWED_ORIGINS),
+  allowLocalhostDev: !IS_PROD,
+};
 
 const sqliteExecutor = new NodeSqliteExecutor(DB_PATH);
 const mailer = createMailer({
   resendApiKey: process.env.RESEND_API_KEY,
   fromAddress: process.env.MAILER_FROM,
-  devExposeLinks: process.env.NODE_ENV !== 'production',
+  devExposeLinks: !IS_PROD,
 });
 const accountService = new AccountService(sqliteExecutor, {
   redeemCodeSha256: process.env.REDEEM_CODE_SHA256,
   mailer,
 });
-void accountService.ensureSchema();
+void accountService
+  .ensureSchema()
+  .then(() => accountService.retryPendingMatchRewards())
+  .then((replayed) => {
+    if (replayed > 0) {
+      console.log(`[AccountService] Replayed ${replayed} pending match reward(s) on startup`);
+    }
+  })
+  .catch((err) => {
+    console.error('[AccountService] Startup schema/replay failed:', err);
+  });
+
+const inFlightSettlements = new Set<Promise<unknown>>();
 
 const app = express();
-app.use(
-  cors({
-    origin: true,
-    credentials: true,
-  }),
-);
+app.set('trust proxy', 1);
+app.use((req, res, next) => {
+  const originHeader = req.headers.origin;
+  if (!originHeader) {
+    next();
+    return;
+  }
+  const rawProto = req.headers['x-forwarded-proto'];
+  const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
+  const host = req.headers.host ?? `localhost:${PORT}`;
+  const reqUrl = new URL(`${proto}://${host}${req.originalUrl}`);
+  if (isOriginTrusted(originHeader, reqUrl, ORIGIN_POLICY)) {
+    cors({ origin: originHeader, credentials: true })(req, res, next);
+    return;
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(403).end();
+    return;
+  }
+  next();
+});
 app.use(express.json());
 
 const sockets = new Map<string, WebSocket>();
@@ -119,9 +158,15 @@ const roomManager = new RoomManager(
   },
   {
     onMatchSettled(events) {
-      void accountService.applyMatchRewards(events).catch((err) => {
-        console.error('[AccountService] applyMatchRewards failed:', err);
-      });
+      const task = accountService
+        .applyMatchRewards(events)
+        .catch((err) => {
+          console.error('[AccountService] applyMatchRewards failed:', err);
+        })
+        .finally(() => {
+          inFlightSettlements.delete(task);
+        });
+      inFlightSettlements.add(task);
     },
   },
 );
@@ -131,8 +176,16 @@ const transport = {
   close: closeSocket,
 };
 
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'tank-war-server', runtime: 'node' });
+app.get('/api/health', async (_req, res) => {
+  const pendingRewards = await accountService.getPendingRewardCount().catch(() => -1);
+  res.json({
+    ok: true,
+    service: 'tank-war-server',
+    runtime: 'node',
+    cloudAccountEnabled: true,
+    emailEnabled: mailer.isConfigured,
+    pendingRewards,
+  });
 });
 
 app.post('/api/rooms', (_req, res) => {
@@ -161,7 +214,7 @@ app.all(['/api/me', '/api/auth/*', '/api/cosmetics/*'], async (req, res) => {
         : {}),
     });
     const ip = req.ip || req.socket.remoteAddress || 'local';
-    const fetchRes = await handleAccountApiRequest(fetchReq, accountService, ip);
+    const fetchRes = await handleAccountApiRequest(fetchReq, accountService, ip, ORIGIN_POLICY);
     if (!fetchRes) {
       res.status(404).json({ ok: false, message: 'Not found' });
       return;
@@ -193,7 +246,20 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16384 });
 
 server.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  const rawProto = req.headers['x-forwarded-proto'];
+  const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
+  const url = new URL(req.url ?? '/', `${proto}://${req.headers.host ?? `localhost:${PORT}`}`);
+
+  // Enforce WebSocket Origin allowlist (S6)
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const secFetchSite =
+    typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
+  if (!isWebSocketOriginAllowed(originHeader, secFetchSite, url, ORIGIN_POLICY)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
   const match = url.pathname.match(/^\/ws\/room\/([^/]+)$/);
   if (!match) {
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
@@ -266,22 +332,27 @@ server.listen(PORT, () => {
 });
 
 function gracefulShutdown(signal: string): void {
-  console.log(`[Tank War Server] Received ${signal}, shutting down...`);
-  server.close(() => {
-    try {
-      sqliteExecutor.close();
-    } catch {
-      // ignore
-    }
-    process.exit(0);
-  });
+  console.log(`[Tank War Server] Received ${signal}, draining ${inFlightSettlements.size} settlement(s)...`);
+  const closeAndExit = () => {
+    void Promise.allSettled(Array.from(inFlightSettlements)).finally(() => {
+      try {
+        sqliteExecutor.close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    });
+  };
+  server.close(closeAndExit);
   setTimeout(() => {
-    try {
-      sqliteExecutor.close();
-    } catch {
-      // ignore
-    }
-    process.exit(0);
+    void Promise.allSettled(Array.from(inFlightSettlements)).finally(() => {
+      try {
+        sqliteExecutor.close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    });
   }, 5000).unref();
 }
 

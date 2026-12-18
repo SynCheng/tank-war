@@ -228,7 +228,12 @@ const AutoBattleMiniDemo: React.FC<{
     return () => cancelAnimationFrame(rafId);
   }, [playing, showRetreatPreview, seed]);
 
-  return <canvas ref={canvasRef} style={{ width: 236, height: 116, borderRadius: 6, display: 'block' }} />;
+  return (
+    <canvas
+      ref={canvasRef}
+      style={{ width: '100%', maxWidth: 236, height: 'auto', aspectRatio: '236 / 116', borderRadius: 6, display: 'block' }}
+    />
+  );
 };
 
 export const RulesModal: React.FC<RulesModalProps> = ({

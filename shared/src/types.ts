@@ -241,6 +241,8 @@ export interface PlayerPrivateState {
   strategy: BrainStrategy;
   availablePoints: number;
   lockedInterestPoints: number;
+  /** F3: Actual settled interest earned in the just-finished round (`null` if viewer did not participate) */
+  settledInterestPoints?: number | null;
   winStreak: number;
   lossStreak: number;
   respecCoupons: number;
@@ -755,8 +757,17 @@ export interface PostBattleBanner {
 
 export type BattleScheduleTier = 'standard' | 'late_multi' | 'late_duel';
 
+export interface SelfBattleVitals {
+  hp: number;
+  maxHp: number;
+  ammo: number;
+  maxAmmo: number;
+  shield: number;
+}
+
 export interface BattlePrivateState {
   round: number;
+  selfVitals?: SelfBattleVitals;
   prophetHints?: ProphetHint[];
   selfDeathRecap?: SelfDeathRecap;
   selfIntentHint?: string;
@@ -882,6 +893,7 @@ export interface RoundSummary {
   round: number;
   mazeName: string;
   mazeTerrainLabel?: string;
+  arenaRuleId?: ArenaRuleId;
   durationSec: number;
   winnerName: string;
   winnerColor: string;

@@ -25,7 +25,7 @@ import {
 } from './crypto.js';
 import type { Mailer } from './mailer.js';
 import { ACCOUNT_SCHEMA_STATEMENTS } from './schema.js';
-import type { SqlExecutor } from './store.js';
+import type { SqlBatchStatement, SqlExecutor } from './store.js';
 
 const GUEST_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 const AUTH_SESSION_SHORT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (public device)
@@ -69,6 +69,7 @@ interface SessionRow {
   remember_me: number;
   expires_at: number;
   revoked_at: number | null;
+  last_seen_at: number;
 }
 
 export interface IssuedSessionCookie {
@@ -136,28 +137,80 @@ export class AccountService {
   async ensureSchema(): Promise<void> {
     if (this.initialized) return;
     await this.db.execStatements(ACCOUNT_SCHEMA_STATEMENTS);
+    // Seamlessly upgrade legacy v2.0.0 match_reward_ledger tables (pre-existing rows are already applied)
+    try {
+      const cols = await this.db.all<{ name: string }>('PRAGMA table_info(match_reward_ledger)');
+      const colNames = new Set(cols.map((c) => c.name));
+      if (colNames.size > 0) {
+        if (!colNames.has('status')) {
+          await this.db.run(
+            `ALTER TABLE match_reward_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'applied'`,
+          );
+        }
+        if (!colNames.has('attempts')) {
+          await this.db.run(
+            `ALTER TABLE match_reward_ledger ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1`,
+          );
+        }
+        if (!colNames.has('applied_at')) {
+          await this.db.run(`ALTER TABLE match_reward_ledger ADD COLUMN applied_at INTEGER`);
+        }
+        if (!colNames.has('apply_nonce')) {
+          await this.db.run(`ALTER TABLE match_reward_ledger ADD COLUMN apply_nonce TEXT`);
+        }
+        if (!colNames.has('last_error')) {
+          await this.db.run(`ALTER TABLE match_reward_ledger ADD COLUMN last_error TEXT`);
+        }
+      }
+    } catch {
+      // Ignore pragma/alter errors on fresh or read-only schemas
+    }
     this.initialized = true;
+  }
+
+  private async runTx<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.db.transaction) {
+      return this.db.transaction(fn);
+    }
+    return fn();
+  }
+
+  private async runBatch(statements: readonly SqlBatchStatement[]): Promise<Array<{ changes: number }>> {
+    if (this.db.batch) {
+      return this.db.batch(statements);
+    }
+    const results: Array<{ changes: number }> = [];
+    for (const stmt of statements) {
+      results.push(await this.db.run(stmt.sql, stmt.params ?? []));
+    }
+    return results;
   }
 
   private async checkRateLimit(bucketKey: string, maxHits: number, windowMs: number): Promise<boolean> {
     await this.ensureSchema();
     const now = this.now();
-    const existing = await this.db.first<{ count: number; reset_at: number }>(
-      'SELECT count, reset_at FROM rate_limits WHERE bucket_key = ?',
-      [bucketKey],
-    );
-    if (!existing || existing.reset_at <= now) {
+    const nextReset = now + windowMs;
+    return this.runTx(async () => {
       await this.db.run(
-        'INSERT OR REPLACE INTO rate_limits (bucket_key, count, reset_at) VALUES (?, ?, ?)',
-        [bucketKey, 1, now + windowMs],
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET
+           count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+           reset_at = CASE WHEN rate_limits.reset_at <= ? THEN ? ELSE rate_limits.reset_at END`,
+        [bucketKey, nextReset, now, now, nextReset],
       );
-      return true;
-    }
-    if (existing.count >= maxHits) {
-      return false;
-    }
-    await this.db.run('UPDATE rate_limits SET count = count + 1 WHERE bucket_key = ?', [bucketKey]);
-    return true;
+      const row = await this.db.first<{ count: number }>(
+        'SELECT count FROM rate_limits WHERE bucket_key = ?',
+        [bucketKey],
+      );
+      return (row?.count ?? 1) <= maxHits;
+    });
+  }
+
+  private async checkPasswordAuthRateLimit(ipKey: string, normUser: string): Promise<boolean> {
+    const userOk = await this.checkRateLimit(`login:${ipKey}:${normUser}`, 12, 15 * 60 * 1000);
+    if (!userOk) return false;
+    return this.checkRateLimit(`login_ip:${ipKey}`, 36, 15 * 60 * 1000);
   }
 
   private async resolveSession(rawToken?: string | null): Promise<SessionRow | null> {
@@ -166,13 +219,15 @@ export class AccountService {
     const tokenHash = await sha256Hex(rawToken);
     const now = this.now();
     const row = await this.db.first<SessionRow>(
-      'SELECT id, token_hash, profile_id, account_id, kind, remember_me, expires_at, revoked_at FROM sessions WHERE token_hash = ?',
+      'SELECT id, token_hash, profile_id, account_id, kind, remember_me, expires_at, revoked_at, last_seen_at FROM sessions WHERE token_hash = ?',
       [tokenHash],
     );
     if (!row || row.revoked_at !== null || row.expires_at <= now) {
       return null;
     }
-    await this.db.run('UPDATE sessions SET last_seen_at = ? WHERE id = ?', [now, row.id]);
+    if (now - (row.last_seen_at ?? 0) >= 60_000) {
+      await this.db.run('UPDATE sessions SET last_seen_at = ? WHERE id = ?', [now, row.id]);
+    }
     return row;
   }
 
@@ -310,13 +365,46 @@ export class AccountService {
     if (sess) {
       return { profileId: sess.profile_id };
     }
-    const created = await this.createGuestProfile(displayName);
+    const created = await this.runTx(() => this.createGuestProfile(displayName));
     return { profileId: created.profileId, setSession: created.session };
   }
 
   /**
+   * Idempotent guest initialization endpoint (S2):
+   * Ensures first-time visitors have a durable server-side guest profile & HttpOnly cookie BEFORE entering a match.
+   */
+  async ensureGuestSession(params: {
+    sessionToken?: string | null;
+    displayName?: string;
+    ipKey: string;
+  }): Promise<ServiceResult<{ ok: boolean; profile: ProfileSyncPayload | null; syncedAt: number; message?: string }>> {
+    await this.ensureSchema();
+    const existingSess = await this.resolveSession(params.sessionToken);
+    if (existingSess) {
+      const profile = await this.loadProfilePayload(existingSess.profile_id);
+      if (profile) {
+        return { body: { ok: true, profile, syncedAt: this.now() } };
+      }
+    }
+    const allowed = await this.checkRateLimit(`guest:${params.ipKey}`, 30, 15 * 60 * 1000);
+    if (!allowed) {
+      return {
+        status: 429,
+        body: { ok: false, profile: null, syncedAt: this.now(), message: '创建游客档案过于频繁，请稍后再试' },
+      };
+    }
+    const created = await this.runTx(() => this.createGuestProfile(params.displayName));
+    const profile = await this.loadProfilePayload(created.profileId);
+    return {
+      body: { ok: true, profile, syncedAt: this.now() },
+      setSession: created.session,
+    };
+  }
+
+  /**
    * Registers a new account. If caller currently has a guest profile, upgrades that EXACT profile in-place
-   * so ALL guest cosmetics, equipped loadout, display name, wins, achievements & feats are preserved!
+   * atomically inside a transaction so ALL guest cosmetics, equipped loadout, display name, wins,
+   * achievements & feats are preserved without partial state!
    */
   async register(params: {
     sessionToken?: string | null;
@@ -346,63 +434,86 @@ export class AccountService {
       return { status: 409, body: { ok: false, message: '该登录用户名已被使用，请换一个' } };
     }
 
-    const currentSess = await this.resolveSession(params.sessionToken);
-    let profileId: string;
-    const now = this.now();
-
-    if (currentSess && currentSess.kind === 'guest') {
-      const prof = await this.db.first<ProfileRow>('SELECT * FROM profiles WHERE id = ?', [
-        currentSess.profile_id,
-      ]);
-      if (prof && prof.kind === 'guest' && !prof.merged_into_profile_id) {
-        profileId = prof.id;
-        const safeDisplay = params.displayName?.trim()
-          ? params.displayName.trim().slice(0, 14)
-          : prof.display_name;
-        await this.db.run(
-          `UPDATE profiles SET kind = 'registered', display_name = ?, updated_at = ? WHERE id = ?`,
-          [safeDisplay, now, profileId],
-        );
-      } else {
-        const fresh = await this.createGuestProfile(params.displayName);
-        profileId = fresh.profileId;
-        await this.db.run(`UPDATE profiles SET kind = 'registered', updated_at = ? WHERE id = ?`, [
-          now,
-          profileId,
-        ]);
-      }
-    } else {
-      const fresh = await this.createGuestProfile(params.displayName);
-      profileId = fresh.profileId;
-      await this.db.run(`UPDATE profiles SET kind = 'registered', updated_at = ? WHERE id = ?`, [
-        now,
-        profileId,
-      ]);
-    }
-
-    const accountId = generateUuid();
+    // Compute PBKDF2 hash BEFORE entering DB write transaction
     const passwordHash = await hashPassword(params.password);
-    await this.db.run(
-      `INSERT INTO accounts (id, profile_id, username_norm, username_display, password_hash, email_norm, email_verified, pending_email_norm, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?)`,
-      [accountId, profileId, usernameNorm, params.username.trim(), passwordHash, now, now],
-    );
+    const currentSess = await this.resolveSession(params.sessionToken);
+    const now = this.now();
+    const accountId = generateUuid();
 
-    // Rotate session (revoke previous guest session if present)
-    if (currentSess) {
-      await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
+    try {
+      const { profileId, newSession } = await this.runTx(async () => {
+        const dup = await this.db.first<{ id: string }>(
+          'SELECT id FROM accounts WHERE username_norm = ?',
+          [usernameNorm],
+        );
+        if (dup) {
+          throw new Error('USERNAME_CONFLICT');
+        }
+
+        let pid: string | null = null;
+        if (currentSess && currentSess.kind === 'guest') {
+          const prof = await this.db.first<ProfileRow>('SELECT * FROM profiles WHERE id = ?', [
+            currentSess.profile_id,
+          ]);
+          if (prof && prof.kind === 'guest' && !prof.merged_into_profile_id) {
+            const safeDisplay = params.displayName?.trim()
+              ? params.displayName.trim().slice(0, 14)
+              : prof.display_name;
+            const claimed = await this.db.run(
+              `UPDATE profiles
+               SET kind = 'registered', display_name = ?, updated_at = ?
+               WHERE id = ? AND kind = 'guest' AND merged_into_profile_id IS NULL`,
+              [safeDisplay, now, prof.id],
+            );
+            if (claimed.changes === 1) {
+              pid = prof.id;
+            }
+          }
+        }
+
+        if (!pid) {
+          pid = generateUuid();
+          const safeName = (params.displayName?.trim() || '指挥官').slice(0, 14);
+          await this.db.run(
+            `INSERT INTO profiles (id, kind, display_name, equipped_poster_id, equipped_board_id, profile_version, wins_total, round_wins_total, captures_total, merged_into_profile_id, created_at, updated_at)
+             VALUES (?, 'registered', ?, ?, ?, 1, 0, 0, 0, NULL, ?, ?)`,
+            [pid, safeName, DEFAULT_POSTER_ID, DEFAULT_BOARD_ID, now, now],
+          );
+          await this.db.run(
+            `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'poster', ?, 'default', ?)`,
+            [pid, DEFAULT_POSTER_ID, now],
+          );
+          await this.db.run(
+            `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'board', ?, 'default', ?)`,
+            [pid, DEFAULT_BOARD_ID, now],
+          );
+        }
+
+        await this.db.run(
+          `INSERT INTO accounts (id, profile_id, username_norm, username_display, password_hash, email_norm, email_verified, pending_email_norm, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?)`,
+          [accountId, pid, usernameNorm, params.username.trim(), passwordHash, now, now],
+        );
+
+        if (currentSess) {
+          await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
+        }
+        const sess = await this.createSession(pid, accountId, 'auth', params.rememberMe !== false);
+        return { profileId: pid, newSession: sess };
+      });
+
+      const profile = await this.loadProfilePayload(profileId);
+      return {
+        body: { ok: true, message: '注册成功，进度已同步至云端', profile: profile ?? undefined },
+        setSession: newSession,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'USERNAME_CONFLICT' || msg.includes('UNIQUE constraint failed')) {
+        return { status: 409, body: { ok: false, message: '该登录用户名已被使用，请换一个' } };
+      }
+      throw err;
     }
-    const newSession = await this.createSession(
-      profileId,
-      accountId,
-      'auth',
-      params.rememberMe !== false,
-    );
-    const profile = await this.loadProfilePayload(profileId);
-    return {
-      body: { ok: true, message: '注册成功，进度已同步至云端', profile: profile ?? undefined },
-      setSession: newSession,
-    };
   }
 
   private isBlankGuest(p: ProfileSyncPayload): boolean {
@@ -433,7 +544,7 @@ export class AccountService {
   }): Promise<ServiceResult<LoginPreviewResponse>> {
     await this.ensureSchema();
     const normUser = normalizeUsername(params.username || '');
-    const allowed = await this.checkRateLimit(`login:${params.ipKey}:${normUser}`, 12, 15 * 60 * 1000);
+    const allowed = await this.checkPasswordAuthRateLimit(params.ipKey, normUser);
     if (!allowed) {
       return {
         status: 429,
@@ -555,6 +666,12 @@ export class AccountService {
   }): Promise<ServiceResult<AuthMutationResponse>> {
     await this.ensureSchema();
     const normUser = normalizeUsername(params.username || '');
+    // Unified password auth rate limit (S5): enforce identical policy on login-confirm as login-preview
+    const allowed = await this.checkPasswordAuthRateLimit(params.ipKey, normUser);
+    if (!allowed) {
+      return { status: 429, body: { ok: false, message: '登录尝试过于频繁，请 15 分钟后再试' } };
+    }
+
     const acc = await this.db.first<AccountRow>(
       'SELECT * FROM accounts WHERE username_norm = ?',
       [normUser],
@@ -565,54 +682,60 @@ export class AccountService {
 
     const now = this.now();
     const currentSess = await this.resolveSession(params.sessionToken);
-    const mergedPosters: string[] = [];
-    const mergedBoards: string[] = [];
 
-    if (currentSess && currentSess.kind === 'guest') {
-      const guestRow = await this.db.first<ProfileRow>('SELECT * FROM profiles WHERE id = ?', [
-        currentSess.profile_id,
-      ]);
-      // Idempotency guard: only merge if guest has not already been merged
-      if (guestRow && guestRow.kind === 'guest' && !guestRow.merged_into_profile_id) {
-        const guestItems = await this.db.all<{ item_type: string; item_id: string }>(
-          'SELECT item_type, item_id FROM profile_cosmetics WHERE profile_id = ?',
-          [guestRow.id],
+    const { mergedPosters, mergedBoards, newSess } = await this.runTx(async () => {
+      const posters: string[] = [];
+      const boards: string[] = [];
+
+      if (currentSess && currentSess.kind === 'guest') {
+        // Atomic ownership claim (S4): at most ONE concurrent login-confirm can claim a guest profile
+        const claim = await this.db.run(
+          `UPDATE profiles
+           SET merged_into_profile_id = ?, updated_at = ?
+           WHERE id = ? AND kind = 'guest' AND merged_into_profile_id IS NULL`,
+          [acc.profile_id, now, currentSess.profile_id],
         );
-        for (const item of guestItems) {
-          const ins = await this.db.run(
-            `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-             VALUES (?, ?, ?, 'guest_merge', ?)`,
-            [acc.profile_id, item.item_type, item.item_id, now],
+        if (claim.changes === 1) {
+          const guestItems = await this.db.all<{ item_type: string; item_id: string }>(
+            'SELECT item_type, item_id FROM profile_cosmetics WHERE profile_id = ?',
+            [currentSess.profile_id],
           );
-          if (ins.changes > 0) {
-            if (item.item_type === 'poster') mergedPosters.push(item.item_id);
-            else if (item.item_type === 'board') mergedBoards.push(item.item_id);
+          for (const item of guestItems) {
+            const ins = await this.db.run(
+              `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+               VALUES (?, ?, ?, 'guest_merge', ?)`,
+              [acc.profile_id, item.item_type, item.item_id, now],
+            );
+            if (ins.changes > 0) {
+              if (item.item_type === 'poster') posters.push(item.item_id);
+              else if (item.item_type === 'board') boards.push(item.item_id);
+            }
           }
+          await this.db.run('UPDATE sessions SET revoked_at = ? WHERE profile_id = ?', [
+            now,
+            currentSess.profile_id,
+          ]);
         }
-        // Mark guest merged & terminate guest session so next user on public PC cannot re-merge
-        await this.db.run(
-          'UPDATE profiles SET merged_into_profile_id = ?, updated_at = ? WHERE id = ?',
-          [acc.profile_id, now, guestRow.id],
-        );
-        await this.db.run('UPDATE sessions SET revoked_at = ? WHERE profile_id = ?', [now, guestRow.id]);
+      } else if (currentSess) {
+        await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
       }
-    } else if (currentSess) {
-      await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
-    }
 
-    if (mergedPosters.length > 0 || mergedBoards.length > 0) {
-      await this.db.run(
-        'UPDATE profiles SET profile_version = profile_version + 1, updated_at = ? WHERE id = ?',
-        [now, acc.profile_id],
+      if (posters.length > 0 || boards.length > 0) {
+        await this.db.run(
+          'UPDATE profiles SET profile_version = profile_version + 1, updated_at = ? WHERE id = ?',
+          [now, acc.profile_id],
+        );
+      }
+
+      const issued = await this.createSession(
+        acc.profile_id,
+        acc.id,
+        'auth',
+        params.rememberMe !== false,
       );
-    }
+      return { mergedPosters: posters, mergedBoards: boards, newSess: issued };
+    });
 
-    const newSess = await this.createSession(
-      acc.profile_id,
-      acc.id,
-      'auth',
-      params.rememberMe !== false,
-    );
     const profile = await this.loadProfilePayload(acc.profile_id);
     return {
       body: {
@@ -647,11 +770,20 @@ export class AccountService {
     sessionToken?: string | null;
     currentPassword: string;
     newPassword: string;
+    ipKey?: string;
   }): Promise<ServiceResult<AuthMutationResponse>> {
     await this.ensureSchema();
     const sess = await this.resolveSession(params.sessionToken);
     if (!sess || !sess.account_id) {
       return { status: 401, body: { ok: false, message: '请先登录正式账号' } };
+    }
+    const allowed = await this.checkRateLimit(
+      `chpwd:${params.ipKey ?? 'local'}:${sess.account_id}`,
+      10,
+      15 * 60 * 1000,
+    );
+    if (!allowed) {
+      return { status: 429, body: { ok: false, message: '尝试过于频繁，请 15 分钟后再试' } };
     }
     const acc = await this.db.first<AccountRow>('SELECT * FROM accounts WHERE id = ?', [sess.account_id]);
     if (!acc || !(await verifyPassword(params.currentPassword || '', acc.password_hash))) {
@@ -662,14 +794,15 @@ export class AccountService {
 
     const now = this.now();
     const nextHash = await hashPassword(params.newPassword);
-    await this.db.run('UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?', [
-      nextHash,
-      now,
-      acc.id,
-    ]);
-    // Revoke other sessions and rotate current session
-    await this.db.run('UPDATE sessions SET revoked_at = ? WHERE account_id = ?', [now, acc.id]);
-    const rotated = await this.createSession(acc.profile_id, acc.id, 'auth', sess.remember_me === 1);
+    const rotated = await this.runTx(async () => {
+      await this.db.run('UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?', [
+        nextHash,
+        now,
+        acc.id,
+      ]);
+      await this.db.run('UPDATE sessions SET revoked_at = ? WHERE account_id = ?', [now, acc.id]);
+      return this.createSession(acc.profile_id, acc.id, 'auth', sess.remember_me === 1);
+    });
     return {
       body: { ok: true, message: '密码已更新，其他设备已退出登录' },
       setSession: rotated,
@@ -681,15 +814,32 @@ export class AccountService {
     currentPassword: string;
     email: string;
     originUrl: string;
+    ipKey?: string;
   }): Promise<ServiceResult<AuthMutationResponse>> {
     await this.ensureSchema();
     const sess = await this.resolveSession(params.sessionToken);
     if (!sess || !sess.account_id) {
       return { status: 401, body: { ok: false, message: '请先登录正式账号' } };
     }
+    const allowed = await this.checkRateLimit(
+      `bindmail:${params.ipKey ?? 'local'}:${sess.account_id}`,
+      10,
+      15 * 60 * 1000,
+    );
+    if (!allowed) {
+      return { status: 429, body: { ok: false, message: '尝试过于频繁，请 15 分钟后再试' } };
+    }
     if (!isValidEmail(params.email || '')) {
       return { status: 400, body: { ok: false, message: '请输入有效的邮箱地址' } };
     }
+    // Production safety (S5): if mailer is unconfigured in production, disable email binding cleanly without leaking links
+    if (!this.opts.mailer.isConfigured && !this.opts.mailer.devExposeLinks) {
+      return {
+        status: 503,
+        body: { ok: false, message: '当前服务器尚未启用邮件服务，暂不支持绑定找回邮箱' },
+      };
+    }
+
     const acc = await this.db.first<AccountRow>('SELECT * FROM accounts WHERE id = ?', [sess.account_id]);
     if (!acc || !(await verifyPassword(params.currentPassword || '', acc.password_hash))) {
       return { status: 403, body: { ok: false, message: '当前密码验证失败' } };
@@ -697,19 +847,25 @@ export class AccountService {
 
     const now = this.now();
     const targetEmail = normalizeEmail(params.email);
-    // Keep existing verified email intact until new email completes verification!
-    await this.db.run(
-      'UPDATE accounts SET pending_email_norm = ?, updated_at = ? WHERE id = ?',
-      [targetEmail, now, acc.id],
-    );
-
     const rawVerifyToken = generateRandomToken(24);
     const tokenHash = await sha256Hex(rawVerifyToken);
-    await this.db.run(
-      `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
-       VALUES (?, ?, 'verify_email', ?, ?, NULL, ?)`,
-      [tokenHash, acc.id, targetEmail, now + EMAIL_TOKEN_TTL_MS, now],
-    );
+
+    await this.runTx(async () => {
+      // Keep existing verified email intact until new email completes verification; revoke prior unused verify tokens
+      await this.db.run(
+        `UPDATE email_tokens SET used_at = ? WHERE account_id = ? AND purpose = 'verify_email' AND used_at IS NULL`,
+        [now, acc.id],
+      );
+      await this.db.run(
+        'UPDATE accounts SET pending_email_norm = ?, updated_at = ? WHERE id = ?',
+        [targetEmail, now, acc.id],
+      );
+      await this.db.run(
+        `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
+         VALUES (?, ?, 'verify_email', ?, ?, NULL, ?)`,
+        [tokenHash, acc.id, targetEmail, now + EMAIL_TOKEN_TTL_MS, now],
+      );
+    });
 
     const verifyUrl = `${params.originUrl.replace(/\/+$/, '')}/?verify_email=${rawVerifyToken}`;
     const mailRes = await this.opts.mailer.sendVerificationEmail(
@@ -718,12 +874,22 @@ export class AccountService {
       acc.username_display,
     );
     const profile = await this.loadProfilePayload(acc.profile_id);
+    if (!mailRes.sent && !mailRes.devPreviewLink) {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          message: '验证邮件投递失败，请稍后重试',
+          profile: profile ?? undefined,
+        },
+      };
+    }
     return {
       body: {
         ok: true,
         message: mailRes.sent
           ? '验证邮件已发送，请在 15 分钟内点击链接完成绑定（验证前原邮箱仍有效）'
-          : '邮件服务暂未配置，验证链接已记录在服务端日志中',
+          : '开发预览模式：已生成本地验证链接',
         profile: profile ?? undefined,
         ...(mailRes.devPreviewLink ? { devPreviewLink: mailRes.devPreviewLink } : {}),
       },
@@ -735,24 +901,43 @@ export class AccountService {
     if (!rawToken) return { status: 400, body: { ok: false, message: '无效的验证链接' } };
     const tokenHash = await sha256Hex(rawToken.trim());
     const now = this.now();
-    const row = await this.db.first<{
-      token_hash: string;
-      account_id: string;
-      purpose: string;
-      target_email: string;
-      expires_at: number;
-      used_at: number | null;
-    }>('SELECT * FROM email_tokens WHERE token_hash = ?', [tokenHash]);
 
-    if (!row || row.purpose !== 'verify_email' || row.used_at !== null || row.expires_at <= now) {
+    const outcome = await this.runTx(async (): Promise<'ok' | 'invalid' | 'stale_email'> => {
+      // Atomic single-use consumption (S5): at most 1 concurrent request succeeds
+      const consumed = await this.db.run(
+        `UPDATE email_tokens
+         SET used_at = ?
+         WHERE token_hash = ? AND purpose = 'verify_email' AND used_at IS NULL AND expires_at > ?`,
+        [now, tokenHash, now],
+      );
+      if (consumed.changes !== 1) {
+        return 'invalid';
+      }
+      const row = await this.db.first<{ account_id: string; target_email: string }>(
+        'SELECT account_id, target_email FROM email_tokens WHERE token_hash = ?',
+        [tokenHash],
+      );
+      if (!row) return 'invalid';
+
+      // Guard against stale verification links overwriting a newer pending email (S5)
+      const accUpdated = await this.db.run(
+        `UPDATE accounts
+         SET email_norm = ?, email_verified = 1, pending_email_norm = NULL, updated_at = ?
+         WHERE id = ? AND pending_email_norm = ?`,
+        [row.target_email, now, row.account_id, row.target_email],
+      );
+      if (accUpdated.changes !== 1) {
+        return 'stale_email';
+      }
+      return 'ok';
+    });
+
+    if (outcome === 'invalid') {
       return { status: 400, body: { ok: false, message: '验证链接已失效或已被使用' } };
     }
-
-    await this.db.run('UPDATE email_tokens SET used_at = ? WHERE token_hash = ?', [now, tokenHash]);
-    await this.db.run(
-      'UPDATE accounts SET email_norm = ?, email_verified = 1, pending_email_norm = NULL, updated_at = ? WHERE id = ?',
-      [row.target_email, now, row.account_id],
-    );
+    if (outcome === 'stale_email') {
+      return { status: 400, body: { ok: false, message: '验证链接与当前待验证邮箱不匹配，请使用最新邮件' } };
+    }
     return { body: { ok: true, message: '找回邮箱已验证并生效' } };
   }
 
@@ -766,6 +951,14 @@ export class AccountService {
     const allowed = await this.checkRateLimit(`forgot:${params.ipKey}`, 5, 15 * 60 * 1000);
     if (!allowed) {
       return { status: 429, body: { ok: false, message: '请求过于频繁，请稍后再试' } };
+    }
+
+    // Production safety (S5): refuse to issue/log reset tokens when mailer is disabled in production
+    if (!this.opts.mailer.isConfigured && !this.opts.mailer.devExposeLinks) {
+      return {
+        status: 503,
+        body: { ok: false, message: '当前服务器尚未启用邮件服务，暂不支持邮箱找回密码' },
+      };
     }
 
     const q = (params.identifier || '').trim().toLowerCase();
@@ -783,11 +976,18 @@ export class AccountService {
     const now = this.now();
     const rawResetToken = generateRandomToken(24);
     const tokenHash = await sha256Hex(rawResetToken);
-    await this.db.run(
-      `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
-       VALUES (?, ?, 'reset_password', ?, ?, NULL, ?)`,
-      [tokenHash, acc.id, acc.email_norm, now + EMAIL_TOKEN_TTL_MS, now],
-    );
+    await this.runTx(async () => {
+      // Revoke any prior unused password-reset tokens for this account
+      await this.db.run(
+        `UPDATE email_tokens SET used_at = ? WHERE account_id = ? AND purpose = 'reset_password' AND used_at IS NULL`,
+        [now, acc.id],
+      );
+      await this.db.run(
+        `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
+         VALUES (?, ?, 'reset_password', ?, ?, NULL, ?)`,
+        [tokenHash, acc.id, acc.email_norm, now + EMAIL_TOKEN_TTL_MS, now],
+      );
+    });
     const resetUrl = `${params.originUrl.replace(/\/+$/, '')}/?reset_token=${rawResetToken}`;
     const mailRes = await this.opts.mailer.sendPasswordResetEmail(
       acc.email_norm,
@@ -812,28 +1012,40 @@ export class AccountService {
     if (passErr) return { status: 400, body: { ok: false, message: passErr } };
 
     const tokenHash = await sha256Hex((params.token || '').trim());
+    // Compute PBKDF2 hash BEFORE entering DB write transaction
+    const nextHash = await hashPassword(params.newPassword);
     const now = this.now();
-    const row = await this.db.first<{
-      token_hash: string;
-      account_id: string;
-      purpose: string;
-      expires_at: number;
-      used_at: number | null;
-    }>('SELECT * FROM email_tokens WHERE token_hash = ?', [tokenHash]);
 
-    if (!row || row.purpose !== 'reset_password' || row.used_at !== null || row.expires_at <= now) {
+    const applied = await this.runTx(async (): Promise<boolean> => {
+      // Atomic single-use token claim (S5): among N concurrent calls, at most 1 sees changes === 1
+      const consumed = await this.db.run(
+        `UPDATE email_tokens
+         SET used_at = ?
+         WHERE token_hash = ? AND purpose = 'reset_password' AND used_at IS NULL AND expires_at > ?`,
+        [now, tokenHash, now],
+      );
+      if (consumed.changes !== 1) {
+        return false;
+      }
+      const row = await this.db.first<{ account_id: string }>(
+        'SELECT account_id FROM email_tokens WHERE token_hash = ?',
+        [tokenHash],
+      );
+      if (!row) return false;
+
+      await this.db.run('UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?', [
+        nextHash,
+        now,
+        row.account_id,
+      ]);
+      // Revoke ALL old sessions on password reset!
+      await this.db.run('UPDATE sessions SET revoked_at = ? WHERE account_id = ?', [now, row.account_id]);
+      return true;
+    });
+
+    if (!applied) {
       return { status: 400, body: { ok: false, message: '重置链接已过期或已使用，请重新申请' } };
     }
-
-    const nextHash = await hashPassword(params.newPassword);
-    await this.db.run('UPDATE email_tokens SET used_at = ? WHERE token_hash = ?', [now, tokenHash]);
-    await this.db.run('UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?', [
-      nextHash,
-      now,
-      row.account_id,
-    ]);
-    // Revoke ALL old sessions on password reset!
-    await this.db.run('UPDATE sessions SET revoked_at = ? WHERE account_id = ?', [now, row.account_id]);
     return { body: { ok: true, message: '密码已重置，请使用新密码重新登录' }, clearSession: true };
   }
 
@@ -886,12 +1098,28 @@ export class AccountService {
     }
 
     const now = this.now();
-    await this.db.run(
+    // Atomic Compare-And-Swap on profile_version (S4): prevents lost updates under concurrent writes
+    const versionToMatch =
+      typeof params.expectedVersion === 'number' ? params.expectedVersion : profile.profileVersion;
+    const upd = await this.db.run(
       `UPDATE profiles
        SET equipped_poster_id = ?, equipped_board_id = ?, display_name = ?, profile_version = profile_version + 1, updated_at = ?
-       WHERE id = ?`,
-      [nextPoster, nextBoard, nextName, now, profileId],
+       WHERE id = ? AND profile_version = ?`,
+      [nextPoster, nextBoard, nextName, now, profileId, versionToMatch],
     );
+    if (upd.changes !== 1) {
+      const latest = await this.loadProfilePayload(profileId);
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          conflict: true,
+          message: '其他设备已更新搭配，已为你刷新最新档案',
+          profile: latest ?? profile,
+        },
+        setSession,
+      };
+    }
 
     const updated = await this.loadProfilePayload(profileId);
     return { body: { ok: true, profile: updated ?? undefined }, setSession };
@@ -967,9 +1195,160 @@ export class AccountService {
     };
   }
 
+  private async resolveActiveProfileId(profileId: string): Promise<string | null> {
+    let cur = profileId;
+    for (let hop = 0; hop < 5; hop++) {
+      const row = await this.db.first<{ id: string; merged_into_profile_id: string | null }>(
+        'SELECT id, merged_into_profile_id FROM profiles WHERE id = ?',
+        [cur],
+      );
+      if (!row) return null;
+      if (!row.merged_into_profile_id) return row.id;
+      cur = row.merged_into_profile_id;
+    }
+    return cur;
+  }
+
+  private async settleSingleMatchReward(
+    idemKey: string,
+    ev: MatchParticipantRewardEvent,
+    targetProfileId: string,
+  ): Promise<{ profileId: string; newPosters: string[]; newBoards: string[] } | null> {
+    const now = this.now();
+    const featsEarned: string[] = [];
+    if (ev.wallsBrokenTotal >= 6) featsEarned.push('single_match_walls_6');
+    if (ev.maxWinStreak >= 4) featsEarned.push('win_streak_4');
+    if (ev.decisiveClutch10Pct) featsEarned.push('clutch_decisive_10pct');
+    if (ev.killsTotal >= 8) featsEarned.push('single_match_kills_8');
+    if (ev.tripleRicochetKills >= 1) featsEarned.push('triple_ricochet_kill');
+    if (ev.maxSingleRoundKills >= 2) featsEarned.push('single_round_double_kill');
+
+    const applyNonce = generateUuid();
+
+    try {
+      const applied = await this.runTx(async () => {
+        const ledgerRow = await this.db.first<{ status: string }>(
+          'SELECT status FROM match_reward_ledger WHERE idempotency_key = ?',
+          [idemKey],
+        );
+        if (!ledgerRow || ledgerRow.status === 'applied') {
+          return null;
+        }
+
+        // Single atomic batch (BEGIN IMMEDIATE..COMMIT on Node SQLite, native db.batch() tx on Cloudflare D1)
+        const coreStatements: SqlBatchStatement[] = [
+          {
+            sql: `UPDATE match_reward_ledger
+                  SET status = 'applied', apply_nonce = ?, applied_at = ?, attempts = attempts + 1, last_error = NULL
+                  WHERE idempotency_key = ? AND status = 'pending'`,
+            params: [applyNonce, now, idemKey],
+          },
+          {
+            sql: `UPDATE profiles
+                  SET wins_total = wins_total + ?,
+                      round_wins_total = round_wins_total + ?,
+                      captures_total = captures_total + ?,
+                      profile_version = profile_version + 1,
+                      updated_at = ?
+                  WHERE id = ?
+                    AND EXISTS (SELECT 1 FROM match_reward_ledger WHERE idempotency_key = ? AND apply_nonce = ?)`,
+            params: [
+              ev.wonMatch ? 1 : 0,
+              ev.roundWins,
+              ev.capturesTotal,
+              now,
+              targetProfileId,
+              idemKey,
+              applyNonce,
+            ],
+          },
+        ];
+
+        for (const awardId of ev.awardIds) {
+          coreStatements.push({
+            sql: `INSERT OR IGNORE INTO profile_achievements (profile_id, kind, achievement_key, achieved_at, match_id)
+                  SELECT ?, 'award', ?, ?, ?
+                  WHERE EXISTS (SELECT 1 FROM match_reward_ledger WHERE idempotency_key = ? AND apply_nonce = ?)`,
+            params: [targetProfileId, awardId, now, ev.matchId, idemKey, applyNonce],
+          });
+        }
+        for (const featKey of featsEarned) {
+          coreStatements.push({
+            sql: `INSERT OR IGNORE INTO profile_achievements (profile_id, kind, achievement_key, achieved_at, match_id)
+                  SELECT ?, 'feat', ?, ?, ?
+                  WHERE EXISTS (SELECT 1 FROM match_reward_ledger WHERE idempotency_key = ? AND apply_nonce = ?)`,
+            params: [targetProfileId, featKey, now, ev.matchId, idemKey, applyNonce],
+          });
+        }
+
+        const batchResults = await this.runBatch(coreStatements);
+        if (!batchResults[0] || batchResults[0].changes !== 1) {
+          return null;
+        }
+
+        const fresh = await this.loadProfilePayload(targetProfileId);
+        if (!fresh) {
+          return { profileId: targetProfileId, newPosters: [], newBoards: [] };
+        }
+
+        const newly = evaluateNewlyEarnedUnlockIds(
+          fresh.stats,
+          new Set(fresh.ownedPosters),
+          new Set(fresh.ownedBoards),
+        );
+        const cosmeticStatements: SqlBatchStatement[] = [];
+        for (const pid of newly.posters) {
+          cosmeticStatements.push({
+            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+                  VALUES (?, 'poster', ?, 'unlock', ?)`,
+            params: [targetProfileId, pid, now],
+          });
+        }
+        for (const bid of newly.boards) {
+          cosmeticStatements.push({
+            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+                  VALUES (?, 'board', ?, 'unlock', ?)`,
+            params: [targetProfileId, bid, now],
+          });
+        }
+        if (cosmeticStatements.length > 0) {
+          cosmeticStatements.push({
+            sql: 'UPDATE profiles SET profile_version = profile_version + 1, updated_at = ? WHERE id = ?',
+            params: [now, targetProfileId],
+          });
+          await this.runBatch(cosmeticStatements);
+        }
+
+        return {
+          profileId: targetProfileId,
+          newPosters: newly.posters,
+          newBoards: newly.boards,
+        };
+      });
+
+      return applied;
+    } catch (err) {
+      // Best-effort record attempt & error on the still-'pending' ledger row so recovery/retry can replay cleanly
+      const errText = (err instanceof Error ? err.message : String(err)).slice(0, 240);
+      try {
+        await this.db.run(
+          `UPDATE match_reward_ledger
+           SET attempts = attempts + 1, last_error = ?
+           WHERE idempotency_key = ? AND status = 'pending'`,
+          [errText, idemKey],
+        );
+      } catch {
+        // ignore secondary failure
+      }
+      throw err;
+    }
+  }
+
   /**
-   * Authoritative server-side match reward settlement (Section 6.4 & 7.4).
-   * Strictly idempotent per (matchId, profileId) via match_reward_ledger.
+   * Authoritative server-side match reward settlement (S3):
+   * 1. Persists a durable 'pending' ledger record with full event payload per (matchId, profileId).
+   * 2. Atomically credits stats, achievements, cosmetics, and marks ledger 'applied' (rolling back cleanly on any failure).
+   * 3. Follows merged_into_profile_id if a guest merged before late match settlement arrived.
    */
   async applyMatchRewards(events: readonly MatchParticipantRewardEvent[]): Promise<
     Array<{ profileId: string; newPosters: string[]; newBoards: string[] }>
@@ -977,86 +1356,73 @@ export class AccountService {
     await this.ensureSchema();
     const now = this.now();
     const grantedSummary: Array<{ profileId: string; newPosters: string[]; newBoards: string[] }> = [];
+    let firstError: unknown = null;
 
     for (const ev of events) {
       if (!ev.profileId) continue;
+      const targetProfileId = await this.resolveActiveProfileId(ev.profileId);
+      if (!targetProfileId) continue;
+
+      // Keyed by original matchId + original profileId so replays & retries map to the same ledger entry
       const idemKey = `${ev.matchId}:${ev.profileId}:match_settle`;
-      const ledgerIns = await this.db.run(
-        `INSERT OR IGNORE INTO match_reward_ledger (idempotency_key, profile_id, match_id, event_type, payload_json, created_at)
-         VALUES (?, ?, ?, 'match_settle', ?, ?)`,
-        [idemKey, ev.profileId, ev.matchId, JSON.stringify({ won: ev.wonMatch, roundWins: ev.roundWins }), now],
-      );
-      if (ledgerIns.changes === 0) continue; // Already settled for this match!
-
       await this.db.run(
-        `UPDATE profiles
-         SET wins_total = wins_total + ?,
-             round_wins_total = round_wins_total + ?,
-             captures_total = captures_total + ?,
-             updated_at = ?
-         WHERE id = ?`,
-        [ev.wonMatch ? 1 : 0, ev.roundWins, ev.capturesTotal, now, ev.profileId],
+        `INSERT OR IGNORE INTO match_reward_ledger
+         (idempotency_key, profile_id, match_id, event_type, payload_json, status, attempts, applied_at, apply_nonce, last_error, created_at)
+         VALUES (?, ?, ?, 'match_settle', ?, 'pending', 0, NULL, NULL, NULL, ?)`,
+        [idemKey, targetProfileId, ev.matchId, JSON.stringify(ev), now],
       );
 
-      for (const awardId of ev.awardIds) {
-        await this.db.run(
-          `INSERT OR IGNORE INTO profile_achievements (profile_id, kind, achievement_key, achieved_at, match_id)
-           VALUES (?, 'award', ?, ?, ?)`,
-          [ev.profileId, awardId, now, ev.matchId],
-        );
+      try {
+        const res = await this.settleSingleMatchReward(idemKey, ev, targetProfileId);
+        if (res) grantedSummary.push(res);
+      } catch (err) {
+        if (!firstError) firstError = err;
       }
-
-      const featsEarned: string[] = [];
-      if (ev.wallsBrokenTotal >= 6) featsEarned.push('single_match_walls_6');
-      if (ev.maxWinStreak >= 4) featsEarned.push('win_streak_4');
-      if (ev.decisiveClutch10Pct) featsEarned.push('clutch_decisive_10pct');
-      if (ev.killsTotal >= 8) featsEarned.push('single_match_kills_8');
-      if (ev.tripleRicochetKills >= 1) featsEarned.push('triple_ricochet_kill');
-      if (ev.maxSingleRoundKills >= 2) featsEarned.push('single_round_double_kill');
-
-      for (const featKey of featsEarned) {
-        await this.db.run(
-          `INSERT OR IGNORE INTO profile_achievements (profile_id, kind, achievement_key, achieved_at, match_id)
-           VALUES (?, 'feat', ?, ?, ?)`,
-          [ev.profileId, featKey, now, ev.matchId],
-        );
-      }
-
-      const fresh = await this.loadProfilePayload(ev.profileId);
-      if (!fresh) continue;
-
-      const newly = evaluateNewlyEarnedUnlockIds(
-        fresh.stats,
-        new Set(fresh.ownedPosters),
-        new Set(fresh.ownedBoards),
-      );
-      for (const pid of newly.posters) {
-        await this.db.run(
-          `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-           VALUES (?, 'poster', ?, 'unlock', ?)`,
-          [ev.profileId, pid, now],
-        );
-      }
-      for (const bid of newly.boards) {
-        await this.db.run(
-          `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-           VALUES (?, 'board', ?, 'unlock', ?)`,
-          [ev.profileId, bid, now],
-        );
-      }
-      if (newly.posters.length > 0 || newly.boards.length > 0) {
-        await this.db.run(
-          'UPDATE profiles SET profile_version = profile_version + 1, updated_at = ? WHERE id = ?',
-          [now, ev.profileId],
-        );
-      }
-      grantedSummary.push({
-        profileId: ev.profileId,
-        newPosters: newly.posters,
-        newBoards: newly.boards,
-      });
     }
 
+    if (firstError) {
+      throw firstError;
+    }
     return grantedSummary;
+  }
+
+  /**
+   * Replays any 'pending' match reward ledger entries left behind by transient DB errors or unclean shutdowns.
+   */
+  async retryPendingMatchRewards(limit = 50): Promise<number> {
+    await this.ensureSchema();
+    const pending = await this.db.all<{
+      idempotency_key: string;
+      profile_id: string;
+      payload_json: string;
+    }>(
+      `SELECT idempotency_key, profile_id, payload_json
+       FROM match_reward_ledger
+       WHERE status = 'pending'
+       ORDER BY created_at ASC
+       LIMIT ?`,
+      [limit],
+    );
+    let settled = 0;
+    for (const row of pending) {
+      try {
+        const ev = JSON.parse(row.payload_json) as MatchParticipantRewardEvent;
+        const targetProfileId = await this.resolveActiveProfileId(row.profile_id);
+        if (!targetProfileId) continue;
+        const res = await this.settleSingleMatchReward(row.idempotency_key, ev, targetProfileId);
+        if (res) settled++;
+      } catch {
+        // leave pending for next retry cycle
+      }
+    }
+    return settled;
+  }
+
+  async getPendingRewardCount(): Promise<number> {
+    await this.ensureSchema();
+    const row = await this.db.first<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM match_reward_ledger WHERE status = 'pending'`,
+    );
+    return Number(row?.cnt ?? 0);
   }
 }

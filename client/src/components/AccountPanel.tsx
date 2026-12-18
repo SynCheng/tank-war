@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { accountApi } from '../accountApi';
 
-export type AccountSyncState = 'syncing' | 'synced' | 'offline';
+export type AccountSyncState = 'syncing' | 'synced' | 'guest_pending' | 'offline';
 
 interface AccountPanelProps {
   open: boolean;
@@ -233,13 +233,17 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
               <span className={`sync-pill ${syncState}`}>
                 {syncState === 'synced' ? (
                   <>
-                    <Cloud size={12} /> 已同步
+                    <Cloud size={12} /> {isRegistered ? '云端已同步' : '游客已建档'}
+                  </>
+                ) : syncState === 'guest_pending' ? (
+                  <>
+                    <Cloud size={12} /> 开局前自动建档
                   </>
                 ) : syncState === 'syncing' ? (
                   '同步中…'
                 ) : (
                   <>
-                    <CloudOff size={12} /> 暂未同步
+                    <CloudOff size={12} /> 当前离线（不保存）
                   </>
                 )}
               </span>
@@ -247,7 +251,11 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
               {isRegistered
                 ? `已登录账号：${profile.username}${lastSyncedAt ? ` · 最近同步 ${new Date(lastSyncedAt).toLocaleTimeString()}` : ''}`
-                : '当前为游客档案（仅当前浏览器可用，清除站点数据或换设备可能无法找回）'}
+                : syncState === 'offline'
+                  ? '当前无法连接存档服务，对局仅作临时游玩，战绩与收藏不会被保存'
+                  : profile
+                    ? '本浏览器游客档案已就绪（胜场与收藏会自动保存；注册正式账号可跨设备保留全部进度）'
+                    : '尚未建档，点击开局或修改搭配前会自动为你创建本浏览器游客档案'}
             </div>
           </div>
           <button type="button" className="rules-close-btn" onClick={onClose} aria-label="关闭账号面板">

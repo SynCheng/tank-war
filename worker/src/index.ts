@@ -7,10 +7,23 @@ import {
 import { AccountService } from '../../server/src/account/accountService.js';
 import { handleAccountApiRequest } from '../../server/src/account/httpHandler.js';
 import { createMailer } from '../../server/src/account/mailer.js';
+import {
+  isWebSocketOriginAllowed,
+  parseAllowedOriginsEnv,
+  type OriginPolicyConfig,
+} from '../../server/src/account/originPolicy.js';
 import { D1SqlExecutor } from './d1Store.js';
 import { type Env, TankRoomDO } from './tankRoomDO.js';
 
 export { TankRoomDO };
+
+function getWorkerOriginPolicy(env: Env): OriginPolicyConfig {
+  return {
+    publicOrigin: env.PUBLIC_ORIGIN?.trim() || undefined,
+    allowedOrigins: parseAllowedOriginsEnv(env.ALLOWED_ORIGINS),
+    allowLocalhostDev: false,
+  };
+}
 
 function generateCryptoRoomCode(): string {
   const bytes = new Uint8Array(ROOM_CODE_LENGTH);
@@ -43,6 +56,7 @@ export default {
           service: 'tank-war-worker',
           runtime: 'cloudflare-workers',
           cloudAccountEnabled: Boolean(env.DB),
+          emailEnabled: Boolean(env.RESEND_API_KEY?.trim()),
         });
       }
 
@@ -65,7 +79,12 @@ export default {
           }),
         });
         const clientIp = request.headers.get('CF-Connecting-IP') || 'edge';
-        const res = await handleAccountApiRequest(request, service, clientIp);
+        const res = await handleAccountApiRequest(
+          request,
+          service,
+          clientIp,
+          getWorkerOriginPolicy(env),
+        );
         if (res) return res;
       }
 
@@ -85,6 +104,16 @@ export default {
       if (wsMatch) {
         if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
           return new Response('Expected WebSocket upgrade', { status: 426 });
+        }
+        if (
+          !isWebSocketOriginAllowed(
+            request.headers.get('Origin'),
+            request.headers.get('Sec-Fetch-Site'),
+            url,
+            getWorkerOriginPolicy(env),
+          )
+        ) {
+          return new Response('Forbidden origin', { status: 403 });
         }
         const roomCode = normalizeRoomCode(decodeURIComponent(wsMatch[1]));
         if (!isValidRoomCode(roomCode)) {

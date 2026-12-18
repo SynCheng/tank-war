@@ -27,8 +27,21 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+let inFlightGuestPromise: Promise<AuthMeResponse> | null = null;
+
 export const accountApi = {
   getMe: () => apiFetch<AuthMeResponse>('/api/me', { method: 'GET' }),
+
+  ensureGuest: (displayName?: string): Promise<AuthMeResponse> => {
+    if (inFlightGuestPromise) return inFlightGuestPromise;
+    inFlightGuestPromise = apiFetch<AuthMeResponse>('/api/auth/guest', {
+      method: 'POST',
+      body: JSON.stringify(displayName ? { displayName } : {}),
+    }).finally(() => {
+      inFlightGuestPromise = null;
+    });
+    return inFlightGuestPromise;
+  },
 
   register: (payload: {
     username: string;

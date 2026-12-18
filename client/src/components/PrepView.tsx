@@ -182,6 +182,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const [pendingRespecOpId, setPendingRespecOpId] = useState<string | null>(null);
   const [pendingBuildOpId, setPendingBuildOpId] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'build' | 'brain' | 'standings'>('build');
+  const [drawerTab, setDrawerTab] = useState<'build' | 'tactics'>('build');
   const [mobileRadarOpen, setMobileRadarOpen] = useState(false);
   const [undoStack, setUndoStack] = useState<Array<{ attrs: Attributes; strategy: BrainStrategy }>>([]);
   const [justUnlockedIds, setJustUnlockedIds] = useState<Set<string>>(() => new Set());
@@ -364,7 +365,14 @@ export const PrepView: React.FC<PrepViewProps> = ({
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key.toLowerCase() === 'r' && alive && isConnected && pendingRespecOpId === null && !respecDraftMode) {
+      if (
+        e.key.toLowerCase() === 'r' &&
+        alive &&
+        isConnected &&
+        !room.prepFastStartLocked &&
+        pendingRespecOpId === null &&
+        !respecDraftMode
+      ) {
         e.preventDefault();
         if (!isReady && pendingBuildOpIdRef.current !== null) {
           pendingReadyRef.current = true;
@@ -376,7 +384,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalBlocked, alive, isConnected, isReady, pendingRespecOpId, respecDraftMode, showRespecModal, touchBadge, room.round, selfPriv.buildVersion, onSetReady]);
+  }, [modalBlocked, alive, isConnected, room.prepFastStartLocked, isReady, pendingRespecOpId, respecDraftMode, showRespecModal, touchBadge, room.round, selfPriv.buildVersion, onSetReady]);
 
   const markNewlyUnlocked = (prevAttrs: Attributes, nextAttrs: Attributes) => {
     const newly = BADGES.filter(
@@ -525,7 +533,11 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const activeHumans = room.players.filter((p) => !p.isBot && p.aliveInMatch && p.connected);
   const readyHumans = activeHumans.filter((p) => p.ready).length;
   const readyDisabled =
-    !isConnected || pendingRespecOpId !== null || respecDraftMode || (!isReady && pendingBuildOpId !== null);
+    !isConnected ||
+    Boolean(room.prepFastStartLocked) ||
+    pendingRespecOpId !== null ||
+    respecDraftMode ||
+    (!isReady && pendingBuildOpId !== null);
 
   // Eliminated players' revealed builds for Spectator Prep View
   const revealedPlayers = useMemo(
@@ -676,23 +688,30 @@ export const PrepView: React.FC<PrepViewProps> = ({
     );
   }
 
+  const showDrawerBuild = !drawerMode || drawerTab === 'build';
+  const showDrawerTactics = !drawerMode || drawerTab === 'tactics';
+
   return (
-    <div className="prep-container">
+    <div className={`prep-container ${drawerMode ? 'prep-drawer-mode' : ''}`}>
       {/* Sticky Unified Tactical Stage Bar */}
       <div className="prep-header prep-editor-header">
         <div className="prep-header-info">
           <span className="stage-code-chip">R{String(room.round).padStart(2, '0')}</span>
-          <div style={{ fontWeight: 900, fontSize: 16 }}>准备阶段</div>
-          <span className="secret-pill" title="血量归零即被淘汰">
-            血量 <strong className="mono-num" style={{ color: myCommanderHp <= 30 ? '#dc2626' : 'var(--text-main)' }}>{myCommanderHp}</strong>
-          </span>
+          {!drawerMode && <div style={{ fontWeight: 900, fontSize: 16 }}>准备阶段</div>}
+          {!drawerMode && (
+            <span className="secret-pill" title="血量归零即被淘汰">
+              血量 <strong className="mono-num" style={{ color: myCommanderHp <= 30 ? '#dc2626' : 'var(--text-main)' }}>{myCommanderHp}</strong>
+            </span>
+          )}
           <span className="points-badge mono-num">
-            剩余 {available}/{totalBudget} 点
+            余 {available}/{totalBudget} 点
           </span>
-          <span className={`archetype-banner ${archetypeFlash ? 'prep-archetype-flash' : ''}`}>
-            <Sparkles size={13} /> {archetypeTitle}
-            <span style={{ fontSize: 11, opacity: 0.75 }}>({unlockedCount}章)</span>
-          </span>
+          {!drawerMode && (
+            <span className={`archetype-banner ${archetypeFlash ? 'prep-archetype-flash' : ''}`}>
+              <Sparkles size={13} /> {archetypeTitle}
+              <span style={{ fontSize: 11, opacity: 0.75 }}>({unlockedCount}章)</span>
+            </span>
+          )}
           {selfPriv.respecCoupons > 0 && !respecDraftMode && (
             <button
               className="btn btn-purple btn-sm"
@@ -728,12 +747,14 @@ export const PrepView: React.FC<PrepViewProps> = ({
             </button>
           )}
 
-          <PrepCountdown
-            phaseEndsAt={room.phaseEndsAt}
-            alive={alive}
-            isReady={isReady}
-            available={available}
-          />
+          {!drawerMode && (
+            <PrepCountdown
+              phaseEndsAt={room.phaseEndsAt}
+              alive={alive}
+              isReady={isReady}
+              available={available}
+            />
+          )}
 
           <span className="prep-mobile-points mono-num">余{available} · 息+{currentInterest}</span>
           <button
@@ -744,26 +765,57 @@ export const PrepView: React.FC<PrepViewProps> = ({
             <CheckCircle2 size={15} />
             {!isConnected
               ? '重连中...'
-              : pendingBuildOpId
-                ? '同步中...'
-                : isReady
-                  ? `已准备 (${readyHumans}/${activeHumans.length})`
-                  : '准备完毕'}
+              : room.prepFastStartLocked
+                ? '已锁定 · 即将开战'
+                : pendingBuildOpId
+                  ? '同步中...'
+                  : isReady
+                    ? `已准备 (${readyHumans}/${activeHumans.length})`
+                    : '准备完毕'}
             <span className="kbd-hint">R</span>
           </button>
         </div>
       </div>
 
-      {/* Continuous Match Stage & Event Timeline */}
-      <StageTimelineBar
-        round={room.round}
-        phase="prep"
-        mode={room.config.mode}
-        aliveUnits={room.players.filter((p) => p.aliveInMatch).length}
-      />
+      {/* V1: Compact 2-Tab Switcher inside Unified Stage Drawer (attributes always first!) */}
+      {drawerMode && (
+        <div className="prep-drawer-tabs" role="tablist" aria-label="整备抽屉切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'build'}
+            className={`prep-drawer-tab-btn ${drawerTab === 'build' ? 'active' : ''}`}
+            onClick={() => setDrawerTab('build')}
+          >
+            十维加点（余 {available} 点）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={drawerTab === 'tactics'}
+            className={`prep-drawer-tab-btn ${drawerTab === 'tactics' ? 'active' : ''}`}
+            onClick={() => setDrawerTab('tactics')}
+          >
+            大脑 · 底牌
+            {selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && !selfPriv.selectedModule && (
+              <span className="prep-drawer-tab-dot" title="本轮有可选战术模块" />
+            )}
+          </button>
+        </div>
+      )}
 
-      {/* Public Next-Arena Preview (walls + special rule anchors; spawns/checkpoints stay hidden) */}
-      {room.nextArena && (
+      {/* Continuous Match Stage & Event Timeline (standalone prep only; UnifiedMatchStage already has MatchTopBar) */}
+      {!drawerMode && (
+        <StageTimelineBar
+          round={room.round}
+          phase="prep"
+          mode={room.config.mode}
+          aliveUnits={room.players.filter((p) => p.aliveInMatch).length}
+        />
+      )}
+
+      {/* Public Next-Arena Preview (standalone prep only; UnifiedMatchStage displays the live full map beside the drawer!) */}
+      {!drawerMode && room.nextArena && (
         <ArenaPreviewCard
           arena={room.nextArena}
           labelPrefix={`R${room.round} 即将开战`}
@@ -821,8 +873,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
         </div>
       )}
 
-      {/* R1+ Commander Order Strip (1x per round tactical command; manual + optional smart auto-trigger) */}
-      {alive && (() => {
+      {/* R1+ Commander Order Strip (in drawerMode shown on Tactics tab so attributes stay on first screen) */}
+      {alive && showDrawerTactics && (() => {
         const orderCfg = cloneCommanderOrderConfig(selfPriv.commanderOrder);
         const activeMeta = COMMANDER_ORDER_META[orderCfg.orderId];
         const manualAllowed = room.config.allowManualCommanderOrder !== false;
@@ -928,7 +980,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
       })()}
 
       {/* R2+ Unified Single-Slot Round Tactical Module Picker (2-pick-1; underdogs get 3rd slot) */}
-      {alive && selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && (
+      {alive && showDrawerTactics && selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && (
         <div
           className="tactical-module-strip"
           style={{
@@ -1059,8 +1111,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
         </div>
       )}
 
-      {/* Multi-Rival Observation Reminders (up to 2 rivals + rolling 3-round public battlefield clues) */}
-      {watchNotes.length > 0 && (
+      {/* Multi-Rival Observation Reminders (in drawerMode shown on Tactics tab) */}
+      {showDrawerTactics && watchNotes.length > 0 && (
         <div className="prep-obs-stack" role="note">
           {watchNotes.map((wn) => {
             const matchingPlayerIds =
@@ -1103,7 +1155,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
         </div>
       )}
 
-      {/* Mobile Sub-Tabs (<1020px) */}
+      {/* Mobile Sub-Tabs (<1020px, standalone mode only; drawerMode uses prep-drawer-tabs) */}
+      {!drawerMode && (
       <div className="prep-mobile-tabs" role="tablist" aria-label="整备分区">
         <button
           type="button"
@@ -1133,12 +1186,14 @@ export const PrepView: React.FC<PrepViewProps> = ({
           对手排行
         </button>
       </div>
+      )}
 
       {/* Main 2-column Grid */}
       <div className="prep-grid">
         {/* Left: 10-Attribute & 30 Badges Builder (Compact 2x5 Grid on Desktop) */}
+        {showDrawerBuild && (
         <div
-          className={`panel-card prep-builder ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}
+          className={`panel-card prep-builder ${!drawerMode && mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}
         >
           <div className="panel-title" style={{ justifyContent: 'space-between', width: '100%' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -1358,49 +1413,55 @@ export const PrepView: React.FC<PrepViewProps> = ({
             })}
           </div>
         </div>
+        )}
 
         {/* Right: Economy Medallion + Radar + Strategy (+ 3rd col Standings on >=1680px) */}
+        {showDrawerTactics && (
         <div
-          className={`prep-right-col ${mobileTab === 'build' ? 'prep-right-build-mobile' : ''}`}
+          className={`prep-right-col ${!drawerMode && mobileTab === 'build' ? 'prep-right-build-mobile' : ''}`}
           style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
         >
-          <GoldPointsMedallion
-            availablePoints={available}
-            winStreak={selfPriv.winStreak}
-            lossStreak={selfPriv.lossStreak}
-            mode="prep"
-            inline
-          />
+          {!drawerMode && (
+            <GoldPointsMedallion
+              availablePoints={available}
+              winStreak={selfPriv.winStreak}
+              lossStreak={selfPriv.lossStreak}
+              mode="prep"
+              inline
+            />
+          )}
 
-          <div className={`panel-card radar-panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}>
-            <button
-              type="button"
-              className="radar-mobile-toggle"
-              onClick={() => setMobileRadarOpen((v) => !v)}
-              aria-expanded={mobileRadarOpen}
-            >
-              <span>十维构筑雷达 · {archetypeTitle}</span>
-              <span>{mobileRadarOpen ? '收起 ▲' : '展开 ▼'}</span>
-            </button>
-            <div className={`radar-body-collapsible ${mobileRadarOpen ? 'open' : ''}`}>
-              <RadarChart10
-                attributes={attrs}
-                previewAttributes={
-                  previewTarget &&
-                  previewTarget.level > attrs[previewTarget.key] &&
-                  !isHofBlockedFor(previewTarget.key, previewTarget.level) &&
-                  getAttrCostDelta(attrs[previewTarget.key], previewTarget.level) <= available
-                    ? { ...attrs, [previewTarget.key]: previewTarget.level }
-                    : null
-                }
-                archetypeTitle={archetypeTitle}
-                unlockedBadgesCount={unlockedCount}
-              />
+          {!drawerMode && (
+            <div className={`panel-card radar-panel-card ${mobileTab !== 'build' ? 'prep-col-hidden-mobile' : ''}`}>
+              <button
+                type="button"
+                className="radar-mobile-toggle"
+                onClick={() => setMobileRadarOpen((v) => !v)}
+                aria-expanded={mobileRadarOpen}
+              >
+                <span>十维构筑雷达 · {archetypeTitle}</span>
+                <span>{mobileRadarOpen ? '收起 ▲' : '展开 ▼'}</span>
+              </button>
+              <div className={`radar-body-collapsible ${mobileRadarOpen ? 'open' : ''}`}>
+                <RadarChart10
+                  attributes={attrs}
+                  previewAttributes={
+                    previewTarget &&
+                    previewTarget.level > attrs[previewTarget.key] &&
+                    !isHofBlockedFor(previewTarget.key, previewTarget.level) &&
+                    getAttrCostDelta(attrs[previewTarget.key], previewTarget.level) <= available
+                      ? { ...attrs, [previewTarget.key]: previewTarget.level }
+                      : null
+                  }
+                  archetypeTitle={archetypeTitle}
+                  unlockedBadgesCount={unlockedCount}
+                />
+              </div>
             </div>
-          </div>
+          )}
 
           <div
-            className={`panel-card ${mobileTab !== 'brain' ? 'prep-col-hidden-mobile' : ''}`}
+            className={`panel-card ${!drawerMode && mobileTab !== 'brain' ? 'prep-col-hidden-mobile' : ''}`}
             style={{ gap: 10 }}
           >
             <div className="panel-title">
@@ -1453,10 +1514,13 @@ export const PrepView: React.FC<PrepViewProps> = ({
             })}
           </div>
 
-          <div className={`prep-standings-col ${mobileTab !== 'standings' ? 'prep-col-hidden-mobile' : ''}`}>
-            {standingsPanel}
-          </div>
+          {!drawerMode && (
+            <div className={`prep-standings-col ${mobileTab !== 'standings' ? 'prep-col-hidden-mobile' : ''}`}>
+              {standingsPanel}
+            </div>
+          )}
         </div>
+        )}
       </div>
 
       {/* Desktop Badge Hover / Focus Micro-Animation Popover */}
@@ -1524,28 +1588,31 @@ export const PrepView: React.FC<PrepViewProps> = ({
                     border: '1px solid var(--border)',
                   }}
                 >
-                  预算预览：{formatSpendImpactHint(touchBadge.threshold - attrs[touchBadge.attr])}
+                  预算预览：{formatSpendImpactHint(getAttrCostDelta(attrs[touchBadge.attr], touchBadge.threshold))}
                 </div>
               )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTouchBadge(null)}>
                 关闭
               </button>
-              {attrs[touchBadge.attr] < touchBadge.threshold && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!canEdit || touchBadge.threshold - attrs[touchBadge.attr] > available}
-                  onClick={() => {
-                    setAttrDirect(touchBadge.attr, touchBadge.threshold);
-                    setTouchBadge(null);
-                  }}
-                >
-                  {touchBadge.threshold - attrs[touchBadge.attr] <= available
-                    ? `花 ${touchBadge.threshold - attrs[touchBadge.attr]} 点升至 ${touchBadge.threshold}`
-                    : `点数不足（缺 ${touchBadge.threshold - attrs[touchBadge.attr] - available} 点）`}
-                </button>
-              )}
+              {attrs[touchBadge.attr] < touchBadge.threshold && (() => {
+                const needPts = getAttrCostDelta(attrs[touchBadge.attr], touchBadge.threshold);
+                return (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!canEdit || needPts > available}
+                    onClick={() => {
+                      setAttrDirect(touchBadge.attr, touchBadge.threshold);
+                      setTouchBadge(null);
+                    }}
+                  >
+                    {needPts <= available
+                      ? `花 ${needPts} 点升至 ${touchBadge.threshold}`
+                      : `点数不足（缺 ${needPts - available} 点）`}
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>

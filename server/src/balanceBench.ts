@@ -246,7 +246,7 @@ function runBatch(
       }
       if (!sim.result) continue;
       totalDuration += sim.result.durationSec;
-      if (sim.result.durationSec >= 89.9) timeouts++;
+      if (sim.result.durationSec >= 79.9) timeouts++;
 
       const winnerId = sim.result.winnerOwnerKey;
       wins[winnerId] = (wins[winnerId] ?? 0) + 1;
@@ -277,7 +277,7 @@ function runBatch(
 
   const avgDuration = totalDuration / Math.max(1, games);
   console.log(
-    `\n=== ${label} (${games} 局 | AI=${aiDifficulty} | R${roundNum} | 均时 ${avgDuration.toFixed(1)}s | 超时 ${timeouts} | 过载致死 ${hazardDeaths}) ===`,
+    `\n=== ${label} (${games} 局 | AI=${aiDifficulty} | R${roundNum} | 均时 ${avgDuration.toFixed(1)}s | 超时(>=80s) ${timeouts} | 机关致死 ${hazardDeaths}) ===`,
   );
   console.log(
     '流派/姿态'.padEnd(26) +
@@ -307,7 +307,7 @@ function runBatch(
 }
 
 function printArenaMatrix(label: string, builds: BuildPreset[], summary: BatchSummary): void {
-  console.log(`\n--- ${label} · 场地规则交叉胜率矩阵 (6类场地) ---`);
+  console.log(`\n--- ${label} · 场地规则交叉胜率矩阵 (7类场地) ---`);
   console.log(
     '流派'.padEnd(22) +
       `经典(${summary.byRule.classic.games})`.padStart(10) +

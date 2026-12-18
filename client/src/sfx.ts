@@ -47,8 +47,8 @@ class SoundEngine {
    * Section 3.1: Crisp metallic bell strike for final 3, 2, 1 prep seconds.
    * Seconds 3 & 2 share the same pitch; second 1 is slightly brighter with longer resonance.
    */
-  playPrepBell(second: 3 | 2 | 1): void {
-    const ctx = this.ensureCtx();
+  playPrepBell(second: 3 | 2 | 1, bypassGlobalMute = false): void {
+    const ctx = this.ensureCtx(bypassGlobalMute);
     if (!ctx || this.bellVolume <= 0.01) return;
     const t = ctx.currentTime;
     const isFinal = second === 1;
@@ -80,6 +80,11 @@ class SoundEngine {
     }
   }
 
+  /** Preview countdown bell without changing global mute preference (F6) */
+  previewPrepBell(): void {
+    this.playPrepBell(1, true);
+  }
+
   toggleMute(): boolean {
     this.muted = !this.muted;
     try {
@@ -100,8 +105,8 @@ class SoundEngine {
     return this.hornMuted;
   }
 
-  private ensureCtx(): AudioContext | null {
-    if (this.muted) return null;
+  private ensureCtx(bypassMute = false): AudioContext | null {
+    if (this.muted && !bypassMute) return null;
     if (!this.ctx && typeof window !== 'undefined') {
       const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AC) this.ctx = new AC();

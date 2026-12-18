@@ -155,33 +155,46 @@ function runPerfBench() {
 
   // Fast-Forward Bots synchronous stress benchmark (Report §10.6 Cloudflare DO budget check)
   const ffTimes: number[] = [];
+  let ffCompleted = 0;
   for (let i = 0; i < 6; i++) {
-    const rm = new RoomManager({
-      sendRoomState() {},
-      sendBattleSnapshot() {},
-      sendBattlePrivate() {},
-      sendRaw() {},
-      sendError() {},
-    });
+    const rm = new RoomManager(
+      {
+        sendRoomState() {},
+        sendBattleSnapshot() {},
+        sendBattlePrivate() {},
+        sendRaw() {},
+        sendError() {},
+      },
+      { launchAnimMs: 0 },
+    );
     const created = rm.createQuickSoloRoom(`ff_${i}`, 'SpecHost', 5, 'ffa', undefined, i % 2 === 0 ? 'classic' : 'turbo');
     if (!created) continue;
-    rm.startMatch(`ff_${i}`);
     // Mark human eliminated so fastForwardBots resolves the ENTIRE remaining 5-bot match synchronously
     const internal = rm as unknown as {
-      rooms: Map<string, { players: Array<{ id: string; aliveInMatch: boolean; commanderHp: number }> }>;
+      rooms: Map<
+        string,
+        { phase: string; players: Array<{ id: string; aliveInMatch: boolean; commanderHp: number }> }
+      >;
     };
     const r = internal.rooms.get(created.roomCode)!;
+    if (r.phase === 'lobby') {
+      rm.startMatch(`ff_${i}`);
+    }
     r.players[0].aliveInMatch = false;
     r.players[0].commanderHp = 0;
 
     const t0 = performance.now();
     rm.fastForwardBots(`ff_${i}`);
     ffTimes.push(performance.now() - t0);
+    if (r.phase === 'match_end') ffCompleted++;
     rm.detachSocket(`ff_${i}`, true);
+  }
+  if (ffCompleted !== 6) {
+    throw new Error(`[perfBench] Expected 6/6 fastForwardBots matches to reach match_end, got ${ffCompleted}/6`);
   }
   ffTimes.sort((a, b) => a - b);
   console.log(
-    `fastForwardBots() 整场同步快进 (${ffTimes.length}场, 5 Bot 全机关): avg=${avg(ffTimes).toFixed(1)}ms | max=${(ffTimes[ffTimes.length - 1] ?? 0).toFixed(1)}ms`,
+    `fastForwardBots() 整场同步快进 (${ffCompleted}/${ffTimes.length}场完赛, 5 Bot 全机关): avg=${avg(ffTimes).toFixed(1)}ms | max=${(ffTimes[ffTimes.length - 1] ?? 0).toFixed(1)}ms`,
   );
 }
 

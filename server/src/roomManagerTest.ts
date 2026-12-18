@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   type BattlePrivateState,
+  type BattleSnapshot,
   computeBuildPointCost,
   computeInterestPoints,
   computeRoundHpLoss,
@@ -306,6 +307,7 @@ export function runRoomManagerTests(): void {
       // Re-join Guest2, verify match_end host transfer
       const joined2 = rm.joinRoom(created.roomCode, 'sGuest2', 'Guest2');
       assert(joined2);
+      rm.setRosterReady('sGuest2', true);
       rm.startMatch('sHost');
       assert.equal(latestState.get('sHost')?.phase, 'prep');
       // returnToLobby must be blocked during prep
@@ -393,6 +395,7 @@ export function runRoomManagerTests(): void {
       assert(created2);
       const joined2 = rm.joinRoom(created2.roomCode, 'pB', 'PB');
       assert(joined2);
+      rm.setRosterReady('pB', true);
       rm.startMatch('pA');
       rm.updateBuild('pA', { ...DEFAULT_ATTRIBUTES(), firepower: 7, armor: 3 }, DEFAULT_STRATEGY());
       const pbView = latestState.get('pB');
@@ -565,6 +568,7 @@ export function runRoomManagerTests(): void {
       assert(created);
       const joined = rm.joinRoom(created.roomCode, 'p1_guest', 'GuestB');
       assert(joined);
+      rm.setRosterReady('p1_guest', true);
       rm.startMatch('p1_host');
 
       const roomsMap = (rm as unknown as {
@@ -626,6 +630,7 @@ export function runRoomManagerTests(): void {
       assert(created);
       const joined = rm.joinRoom(created.roomCode, 'rm_guest', 'GuestR');
       assert(joined);
+      rm.setRosterReady('rm_guest', true);
       rm.startMatch('rm_host');
 
       // 8a. R1 prep announces nextArena; reconnect & early ready keep identical mazeId in battle
@@ -773,6 +778,7 @@ export function runRoomManagerTests(): void {
       const m2 = rm.joinRoom(multi.roomCode, 'm_h2', 'Human2');
       assert(m2);
       rm.updateConfig('m_h1', { pace: 'turbo' });
+      rm.setRosterReady('m_h2', true);
       rm.startMatch('m_h1');
       rm.setReady('m_h1', true, 1, latestState.get('m_h1')!.selfPrivate!.buildVersion);
       rm.setReady('m_h2', true, 1, latestState.get('m_h2')!.selfPrivate!.buildVersion);
@@ -866,6 +872,7 @@ export function runRoomManagerTests(): void {
 
       // 10a. Lobby toggle allowManualCommanderOrder & prep selection
       rm.updateConfig('v14_h', { allowManualCommanderOrder: true });
+      rm.setRosterReady('v14_g', true);
       rm.startMatch('v14_h');
       const prepH = latestState.get('v14_h')!;
       assert.equal(
@@ -1041,6 +1048,144 @@ export function runRoomManagerTests(): void {
       );
 
       rm.detachSocket('v15_h', true);
+    }
+
+    // 12. v2.0.1 P0 Regression Tests: S1 battle snapshot fog-of-war, F1 multiplayer roster gate,
+    //     F2 full prep-lock enforcement & F3 settled round_end interest accuracy
+    {
+      const p0States = new Map<string, RoomStatePayload>();
+      const p0Snaps = new Map<string, BattleSnapshot>();
+      const p0Privates = new Map<string, BattlePrivateState>();
+      const p0Rm = new RoomManager(
+        {
+          sendRoomState(socketId, payload) {
+            p0States.set(socketId, payload);
+          },
+          sendBattleSnapshot(socketId, snapshot) {
+            p0Snaps.set(socketId, snapshot);
+          },
+          sendBattlePrivate(socketId, state) {
+            p0Privates.set(socketId, state);
+          },
+          sendError() {},
+        },
+        { launchAnimMs: 0 },
+      );
+      const created = p0Rm.createRoom('p0_host', 'HostA');
+      assert(created);
+      const joined = p0Rm.joinRoom(created.roomCode, 'p0_guest', 'GuestB');
+      assert(joined);
+
+      // F1: Multiplayer startMatch MUST be rejected even while still in 'settings' if GuestB has not confirmed rosterReady
+      p0Rm.startMatch('p0_host');
+      assert.equal(
+        p0States.get('p0_host')?.phase,
+        'lobby',
+        'F1: Multiplayer startMatch from settings must be rejected until other humans confirm rosterReady',
+      );
+      assert.equal(
+        p0States.get('p0_host')?.lobbyStep,
+        'roster',
+        'F1: Attempting startMatch from settings should guide room to roster step',
+      );
+
+      // Guest confirms rosterReady -> now startMatch succeeds
+      p0Rm.setRosterReady('p0_guest', true);
+      p0Rm.startMatch('p0_host');
+      assert.equal(p0States.get('p0_host')?.phase, 'prep');
+
+      // Player B invests Armor 6 + Firepower 3 (total 12 pts -> maxHp=190) and Player A invests FireRate 6 (maxAmmo=5), leaves 3 pts (interest=0)
+      const bAttrs = { ...DEFAULT_ATTRIBUTES(), armor: 6, firepower: 3 };
+      const aAttrs = { ...DEFAULT_ATTRIBUTES(), fireRate: 6 };
+      p0Rm.updateBuild('p0_guest', bAttrs, DEFAULT_STRATEGY(), 1, 'op_b_1');
+      p0Rm.updateBuild('p0_host', aAttrs, DEFAULT_STRATEGY(), 1, 'op_a_1');
+
+      // F2: Both ready -> prepFastStartLocked activates -> module & commander order & ready undo MUST ALL be rejected
+      const aVer = p0States.get('p0_host')!.selfPrivate!.buildVersion;
+      const bVer = p0States.get('p0_guest')!.selfPrivate!.buildVersion;
+      p0Rm.setReady('p0_host', true, 1, aVer);
+      p0Rm.setReady('p0_guest', true, 1, bVer);
+      assert.equal(p0States.get('p0_host')?.prepFastStartLocked, true, 'F2: prep must lock once all humans ready');
+      const orderBeforeLock = p0States.get('p0_host')?.selfPrivate?.commanderOrder?.orderId;
+      p0Rm.setCommanderOrder('p0_host', 'focus_fire', false, 1);
+      assert.equal(
+        p0States.get('p0_host')?.selfPrivate?.commanderOrder?.orderId,
+        orderBeforeLock,
+        'F2: commander order change must be rejected after prepFastStartLocked',
+      );
+      p0Rm.setReady('p0_host', false, 1, aVer);
+      assert.equal(
+        p0States.get('p0_host')?.players.find((p) => p.id === created.playerId)?.ready,
+        true,
+        'F2: un-readying must be rejected after prepFastStartLocked',
+      );
+
+      // Advance 3.1s -> enters battle
+      clock.advance(3100);
+      assert.equal(p0States.get('p0_host')?.phase, 'battle');
+
+      // S1: Public battle:snapshot MUST normalize all tank maxHp=100 & maxAmmo=100 (zero Armor/FireRate leak!)
+      const pubSnapA = p0Snaps.get('p0_host');
+      assert(pubSnapA, 'HostA must receive battle:snapshot');
+      const enemyBinPub = pubSnapA.tanks.find((t) => t.id === joined.playerId);
+      const selfAinPub = pubSnapA.tanks.find((t) => t.id === created.playerId);
+      assert(enemyBinPub && selfAinPub);
+      assert.equal(enemyBinPub.maxHp, 100, 'S1: enemy maxHp in public snapshot must be normalized to 100 (not 190)');
+      assert.equal(enemyBinPub.hp, 100, 'S1: full-HP enemy in public snapshot must be normalized to 100');
+      assert.equal(enemyBinPub.maxAmmo, 100, 'S1: enemy maxAmmo in public snapshot must be normalized to 100');
+      assert.equal(selfAinPub.maxAmmo, 100, 'S1: public snapshot maxAmmo must be normalized to 100 (not 5)');
+
+      // S1: Exact selfVitals arrive ONLY in each player's own battle:private
+      const privB = p0Privates.get('p0_guest');
+      const privA = p0Privates.get('p0_host');
+      assert.equal(privB?.selfVitals?.maxHp, 190, 'S1: Player B own battle:private carries exact maxHp=190');
+      assert.equal(privA?.selfVitals?.maxAmmo, 5, 'S1: Player A own battle:private carries exact maxAmmo=5');
+      assert.equal(privA?.selfVitals?.maxHp, 100, 'S1: Player A battle:private must never contain Player B vitals');
+
+      // F3: Finish battle cleanly -> verify round_end settledInterestPoints matches placement pointsInterest (NOT post-payout balance!)
+      const internalP0 = p0Rm as unknown as {
+        rooms: Map<
+          string,
+          {
+            phase: string;
+            sim: { finished: boolean; step: (dt: number) => void; flushVfx: () => void } | null;
+          }
+        >;
+        finishBattle: (room: unknown) => void;
+      };
+      const p0Room = internalP0.rooms.get(created.roomCode)!;
+      assert(p0Room.sim);
+      let ticks = 0;
+      while (!p0Room.sim.finished && ticks < 30 * 85) {
+        p0Room.sim.step(1 / 30);
+        p0Room.sim.flushVfx();
+        ticks++;
+      }
+      internalP0.finishBattle(p0Room);
+      const hostRoundEnd = p0States.get('p0_host');
+      const guestRoundEnd = p0States.get('p0_guest');
+      assert.equal(hostRoundEnd?.phase, 'round_end');
+      const hostPl = hostRoundEnd?.lastRoundSummary?.placements.find((pl) => pl.id === created.playerId);
+      const guestPl = guestRoundEnd?.lastRoundSummary?.placements.find((pl) => pl.id === joined.playerId);
+      assert(hostPl && guestPl);
+      assert.equal(
+        hostRoundEnd?.selfPrivate?.settledInterestPoints,
+        hostPl.pointsInterest,
+        'F3: Host round_end settledInterestPoints must equal actual placement pointsInterest',
+      );
+      assert.equal(
+        hostRoundEnd?.selfPrivate?.lockedInterestPoints,
+        hostPl.pointsInterest,
+        'F3: Host round_end lockedInterestPoints must equal actual placement pointsInterest',
+      );
+      assert.equal(
+        guestRoundEnd?.selfPrivate?.settledInterestPoints,
+        guestPl.pointsInterest,
+        'F3: Guest round_end settledInterestPoints must equal actual placement pointsInterest',
+      );
+
+      p0Rm.detachSocket('p0_host', true);
+      p0Rm.detachSocket('p0_guest', true);
     }
 
     console.log('All RoomManager P0, security & v2 economy regression tests passed!');

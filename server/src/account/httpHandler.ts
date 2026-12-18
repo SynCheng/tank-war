@@ -1,4 +1,9 @@
 import type { AccountService, IssuedSessionCookie, ServiceResult } from './accountService.js';
+import {
+  isHttpMutationAllowed,
+  resolveCanonicalOrigin,
+  type OriginPolicyConfig,
+} from './originPolicy.js';
 
 export const SESSION_COOKIE_NAME = 'tankwar_sid';
 
@@ -39,25 +44,6 @@ export function buildSetCookieHeader(
   return parts.join('; ');
 }
 
-function isOriginAllowed(req: Request, url: URL): boolean {
-  const origin = req.headers.get('Origin');
-  if (!origin) return true; // Non-browser / same-origin navigation without Origin
-  try {
-    const parsed = new URL(origin);
-    if (parsed.origin === url.origin) return true;
-    // Allow local Vite dev server (localhost:5173 -> localhost:3001)
-    if (
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
-      (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 function toJsonResponse<T>(
   result: ServiceResult<T>,
   isHttps: boolean,
@@ -94,6 +80,7 @@ export async function handleAccountApiRequest(
   req: Request,
   service: AccountService,
   clientIp = 'local',
+  originPolicy?: OriginPolicyConfig,
 ): Promise<Response | null> {
   const url = new URL(req.url);
   const path = url.pathname;
@@ -107,15 +94,28 @@ export async function handleAccountApiRequest(
 
   const isHttps = url.protocol === 'https:' || req.headers.get('x-forwarded-proto') === 'https';
 
-  // CSRF Origin validation on all state-mutating endpoints
-  if (req.method !== 'GET' && req.method !== 'HEAD' && !isOriginAllowed(req, url)) {
+  // CSRF & Origin validation on all state-mutating endpoints (S6)
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !isHttpMutationAllowed(req, url, originPolicy)) {
     return toJsonResponse({ status: 403, body: { ok: false, message: '请求来源不受信任' } }, isHttps);
   }
 
+  const canonicalOrigin = resolveCanonicalOrigin(url, originPolicy);
   const sessionToken = extractSessionTokenFromCookie(req.headers.get('Cookie'));
 
   if (path === '/api/me' && req.method === 'GET') {
     return toJsonResponse(await service.getMe(sessionToken), isHttps);
+  }
+
+  if (path === '/api/auth/guest' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    return toJsonResponse(
+      await service.ensureGuestSession({
+        sessionToken,
+        displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
+        ipKey: clientIp,
+      }),
+      isHttps,
+    );
   }
 
   if (path === '/api/auth/register' && req.method === 'POST') {
@@ -176,6 +176,7 @@ export async function handleAccountApiRequest(
         sessionToken,
         currentPassword: String(body.currentPassword ?? ''),
         newPassword: String(body.newPassword ?? ''),
+        ipKey: clientIp,
       }),
       isHttps,
     );
@@ -188,7 +189,8 @@ export async function handleAccountApiRequest(
         sessionToken,
         currentPassword: String(body.currentPassword ?? ''),
         email: String(body.email ?? ''),
-        originUrl: url.origin,
+        originUrl: canonicalOrigin,
+        ipKey: clientIp,
       }),
       isHttps,
     );
@@ -204,7 +206,7 @@ export async function handleAccountApiRequest(
     return toJsonResponse(
       await service.requestPasswordReset({
         identifier: String(body.identifier ?? ''),
-        originUrl: url.origin,
+        originUrl: canonicalOrigin,
         ipKey: clientIp,
       }),
       isHttps,

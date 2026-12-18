@@ -59,12 +59,15 @@ function runRealRoomManagerBench(
     for (let m = 0; m < matches; m++) {
       Math.random = mulberry32(baseSeed + m * 7919);
 
-      const rm = new RoomManager({
-        sendRoomState: () => {},
-        sendBattleSnapshot: () => {},
-        sendBattlePrivate: () => {},
-        sendError: () => {},
-      });
+      const rm = new RoomManager(
+        {
+          sendRoomState: () => {},
+          sendBattleSnapshot: () => {},
+          sendBattlePrivate: () => {},
+          sendError: () => {},
+        },
+        { launchAnimMs: 0 },
+      );
 
       const created = rm.createRoom('bench_host', 'BotHost');
       if (!created) continue;
@@ -245,6 +248,12 @@ function runRealRoomManagerBench(
     }
   } finally {
     Math.random = origRand;
+  }
+
+  if (finishedMatches !== matches) {
+    throw new Error(
+      `[econBench] Expected ${matches}/${matches} completed matches for pace=${pace}, got ${finishedMatches}/${matches}`,
+    );
   }
 
   const preset = PACE_PRESETS[pace];

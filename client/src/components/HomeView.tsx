@@ -317,8 +317,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     {profile?.kind === 'registered'
                       ? syncState === 'synced'
                         ? `已同步 · ${profile.username}`
-                        : '同步中…'
-                      : '游客 · 登录 / 注册'}
+                        : syncState === 'offline'
+                          ? `离线 · ${profile.username}`
+                          : '同步中…'
+                      : syncState === 'offline'
+                        ? '离线临时游玩（不保存）'
+                        : profile
+                          ? '游客已存档 · 登录 / 注册'
+                          : '游客待建档 · 登录 / 注册'}
                   </button>
                   <button
                     type="button"

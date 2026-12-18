@@ -6,6 +6,8 @@ interface InterestBadgeProps {
   phase: RoomPhase;
   availablePoints: number;
   lockedInterestPoints: number;
+  /** F3: Actual settled interest from the just-finished round (`null` if viewer did not participate) */
+  settledInterestPoints?: number | null;
   /** Optional preview when hovering/changing an attribute spend */
   previewAfterSpend?: number | null;
 }
@@ -13,12 +15,13 @@ interface InterestBadgeProps {
 /**
  * Bottom-right interest badge (Section 3.4):
  * Prep: "余 11 点 · 预计 +1" with 2-line hover/focus/tap popover & threshold-crossing preview.
- * Battle: "已锁定 +1". Round end: "利息到账 +1".
+ * Battle: "已锁定 +1". Round end: "利息到账 +1" (or "—" when not participated).
  */
 export const InterestBadge: React.FC<InterestBadgeProps> = ({
   phase,
   availablePoints,
   lockedInterestPoints,
+  settledInterestPoints,
   previewAfterSpend = null,
 }) => {
   const [open, setOpen] = useState(false);
@@ -38,11 +41,16 @@ export const InterestBadge: React.FC<InterestBadgeProps> = ({
   const crossingThreshold =
     phase === 'prep' && previewInterest !== null && previewInterest !== expectedInterest;
 
+  const actualSettled =
+    settledInterestPoints !== undefined ? settledInterestPoints : lockedInterestPoints;
+
   const mainLabel =
     phase === 'battle'
       ? `已锁定 +${lockedInterestPoints}`
       : phase === 'round_end'
-        ? `利息到账 +${lockedInterestPoints}`
+        ? actualSettled === null
+          ? '本轮未参战 · 利息 —'
+          : `利息到账 +${actualSettled}`
         : expectedInterest >= maxInterest
           ? `余 ${availablePoints} 点 · 已达上限 +${maxInterest}`
           : `余 ${availablePoints} 点 · 预计 +${expectedInterest}`;
@@ -80,9 +88,13 @@ export const InterestBadge: React.FC<InterestBadgeProps> = ({
           <div style={{ marginTop: 3, color: '#fbbf24', fontWeight: 700 }}>
             {phase === 'battle'
               ? '开战已锁定本轮利息，战中击杀与打卡不重算。'
-              : availablePoints >= maxBank
-                ? `已留满 ${maxBank} 点，吃满本轮利息上限 +${maxInterest}。`
-                : `再留 ${nextTierNeed} 点，本轮就能拿 +${expectedInterest + 1}。`}
+              : phase === 'round_end'
+                ? actualSettled === null
+                  ? '本轮你未出战，无本轮利息入账。'
+                  : `本轮实际入账利息 +${actualSettled}（当前余 ${availablePoints} 点将用于下轮整备）。`
+                : availablePoints >= maxBank
+                  ? `已留满 ${maxBank} 点，吃满本轮利息上限 +${maxInterest}。`
+                  : `再留 ${nextTierNeed} 点，本轮就能拿 +${expectedInterest + 1}。`}
           </div>
         </div>
       )}

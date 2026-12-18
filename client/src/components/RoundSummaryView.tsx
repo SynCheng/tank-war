@@ -33,6 +33,8 @@ import { sfx } from '../sfx';
 interface RoundSummaryViewProps {
   room: RoomStatePayload;
   watchNotes?: OpponentWatchNote[];
+  /** F4: True when viewing a previous round's report from next round's prep phase */
+  historicalMode?: boolean;
   onToggleWatchNote?: (note: OpponentWatchNote) => void;
   onSkipSummary: () => void;
   onFastForwardBots?: () => void;
@@ -66,6 +68,7 @@ const SummaryCountdown: React.FC<{ phaseEndsAt: number; isFinalRound: boolean }>
 export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
   room,
   watchNotes = [],
+  historicalMode = false,
   onToggleWatchNote,
   onSkipSummary,
   onFastForwardBots,
@@ -243,8 +246,10 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <SummaryCountdown phaseEndsAt={room.phaseEndsAt} isFinalRound={isFinalRound} />
-          {canFastForwardBots && (
+          {!historicalMode && (
+            <SummaryCountdown phaseEndsAt={room.phaseEndsAt} isFinalRound={isFinalRound} />
+          )}
+          {!historicalMode && canFastForwardBots && (
             <button
               className="btn btn-secondary"
               onClick={onFastForwardBots}
@@ -253,18 +258,24 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
               <FastForward size={15} /> 快进至终局结果
             </button>
           )}
-          <button
-            className={`btn ${selfSkipped ? 'btn-secondary' : 'btn-primary'}`}
-            disabled={selfSkipped}
-            onClick={onSkipSummary}
-          >
-            <FastForward size={15} />
-            {selfSkipped
-              ? `等待其他玩家 (${skippedHumans}/${skipVotePool.length})`
-              : skipVotePool.length > 1
-                ? `${nextLabel} (${skippedHumans}/${skipVotePool.length})`
-                : nextLabel}
-          </button>
+          {historicalMode ? (
+            <button className="btn btn-primary" onClick={onSkipSummary}>
+              返回本轮整备
+            </button>
+          ) : (
+            <button
+              className={`btn ${selfSkipped ? 'btn-secondary' : 'btn-primary'}`}
+              disabled={selfSkipped}
+              onClick={onSkipSummary}
+            >
+              <FastForward size={15} />
+              {selfSkipped
+                ? `等待其他玩家 (${skippedHumans}/${skipVotePool.length})`
+                : skipVotePool.length > 1
+                  ? `${nextLabel} (${skippedHumans}/${skipVotePool.length})`
+                  : nextLabel}
+            </button>
+          )}
         </div>
       </div>
 

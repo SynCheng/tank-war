@@ -1,4 +1,4 @@
-import type { SqlExecutor, SqlParam } from '../../server/src/account/store.js';
+import type { SqlBatchStatement, SqlExecutor, SqlParam } from '../../server/src/account/store.js';
 
 export class D1SqlExecutor implements SqlExecutor {
   constructor(private readonly db: D1Database) {}
@@ -32,5 +32,18 @@ export class D1SqlExecutor implements SqlExecutor {
     if (prepared.length > 0) {
       await this.db.batch(prepared);
     }
+  }
+
+  async batch(statements: readonly SqlBatchStatement[]): Promise<Array<{ changes: number }>> {
+    if (statements.length === 0) return [];
+    const prepared = statements.map((s) =>
+      this.db.prepare(s.sql).bind(...(s.params ?? [])),
+    );
+    const results = await this.db.batch(prepared);
+    return results.map((r) => ({ changes: Number(r.meta?.changes ?? 0) }));
+  }
+
+  async transaction<T>(fn: () => Promise<T>): Promise<T> {
+    return fn();
   }
 }
