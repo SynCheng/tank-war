@@ -797,11 +797,6 @@ export class RoomManager {
       return null;
     }
 
-    if (opts?.profileId && this.isProfileInActiveSeat(opts.profileId, socketId)) {
-      this.broadcaster.sendError(socketId, '该账号正在对局中，暂无法在其他设备同时入座');
-      return null;
-    }
-
     this.detachSocket(socketId, true);
     if (room.emptyDestroyTimer) {
       clearTimeout(room.emptyDestroyTimer);
@@ -1964,10 +1959,18 @@ export class RoomManager {
     // Ultra reads publicly observed 3-round opponent clues to counter dominant threats
     if (diff === 'ultra' && room.recentPublicClues.length > 0) {
       const oppClues = room.recentPublicClues.filter((c) => c.targetId !== bot.id);
-      if (oppClues.some((c) => c.tag.includes('拆墙') || c.tag.includes('高爆'))) {
+      if (oppClues.some((c) => c.tag.includes('破墙') || c.tag.includes('拆墙') || c.tag.includes('高爆'))) {
         baseWeights.armor = Math.min(5, baseWeights.armor + 1);
       }
-      if (oppClues.some((c) => c.tag.includes('几何') || c.tag.includes('狙击'))) {
+      if (
+        oppClues.some(
+          (c) =>
+            c.tag.includes('磁吸') ||
+            c.tag.includes('折射') ||
+            c.tag.includes('几何') ||
+            c.tag.includes('狙击'),
+        )
+      ) {
         baseWeights.mobility = Math.min(5, baseWeights.mobility + 1);
       }
     }

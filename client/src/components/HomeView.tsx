@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   type GamePace,
   type ProfileSyncPayload,
@@ -19,17 +19,23 @@ import {
   Plus,
   Shuffle,
   Sparkles,
+  Volume2,
+  VolumeX,
   Zap,
 } from 'lucide-react';
 import { HomeSimCanvas } from './HomeSimCanvas';
 import { PosterAvatar } from './PosterAvatar';
 import type { AccountSyncState } from './AccountPanel';
+import { sfx } from '../sfx';
+import { safeLocalGet, safeLocalSet } from '../storage';
 
 interface HomeViewProps {
   initialRoomCode: string;
   profile: ProfileSyncPayload | null;
   syncState: AccountSyncState;
   equippedPosterId: string;
+  pendingAction?: 'create' | 'quick' | 'join' | null;
+  modalOpen?: boolean;
   onOpenAccount: () => void;
   onOpenCollection: () => void;
   onCreateRoom: (name: string) => void;
@@ -128,6 +134,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   profile,
   syncState,
   equippedPosterId,
+  pendingAction = null,
+  modalOpen = false,
   onOpenAccount,
   onOpenCollection,
   onCreateRoom,
@@ -137,7 +145,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const cleanedInitial = sanitizeRoomCode(initialRoomCode);
 
   const [name, setName] = useState(
-    () => localStorage.getItem('tankwar_name') || `指挥官${Math.floor(100 + Math.random() * 899)}`,
+    () => safeLocalGet('tankwar_name') || `指挥官${Math.floor(100 + Math.random() * 899)}`,
   );
   const [activeTab, setActiveTab] = useState<HomeTab>(cleanedInitial.length > 0 ? 'join' : 'quick');
   const [preset, setPreset] = useState<RoomPresetId>('classic');
@@ -148,9 +156,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
     cleanedInitial[3] || '',
   ]);
   const [simSeed, setSimSeed] = useState<number>(1);
-  const [paused, setPaused] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const [paused, setPaused] = useState(() =>
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+  );
   const [diceSpin, setDiceSpin] = useState<boolean>(false);
   const [codeNotice, setCodeNotice] = useState<string | null>(null);
+  const [muted, setMuted] = useState(() => sfx.isMuted());
 
   const joinCode = codeSlots.join('');
   const isCodeComplete = codeSlots.every((c) => c.length === 1);
@@ -158,10 +169,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const consoleRef = useRef<HTMLElement | null>(null);
   const heroRef = useRef<HTMLElement | null>(null);
   const codeInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const diceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const unsub = sfx.subscribe(() => setMuted(sfx.isMuted()));
+    return () => {
+      unsub();
+      if (diceTimerRef.current) window.clearTimeout(diceTimerRef.current);
+    };
+  }, []);
 
   const persistName = (val: string) => {
     setName(val);
-    localStorage.setItem('tankwar_name', val);
+    safeLocalSet('tankwar_name', val);
   };
 
   const handleRandomCallsign = () => {
@@ -170,7 +190,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
     const suffix = Math.random() < 0.35 ? `${Math.floor(10 + Math.random() * 89)}` : '';
     persistName(`${next}${suffix}`.slice(0, 14));
     setDiceSpin(true);
-    window.setTimeout(() => setDiceSpin(false), 320);
+    if (diceTimerRef.current) window.clearTimeout(diceTimerRef.current);
+    diceTimerRef.current = window.setTimeout(() => setDiceSpin(false), 320);
   };
 
   const applyCodeString = (raw: string) => {
@@ -196,6 +217,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const handleCellChange = (index: number, raw: string) => {
     setCodeNotice(null);
+    if (raw.length > 1) {
+      applyCodeString(raw);
+      return;
+    }
     const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
     if (!cleaned) {
       setCodeSlots((prev) => {
@@ -266,7 +291,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
   return (
     <div className="home-blueprint-root">
       {/* Live AI Ricochet Simulation Canvas Layer (z-index: 0) */}
-      <HomeSimCanvas consoleRef={consoleRef} heroRef={heroRef} simSeed={simSeed} paused={paused} />
+      <HomeSimCanvas
+        consoleRef={consoleRef}
+        heroRef={heroRef}
+        simSeed={simSeed}
+        paused={paused || modalOpen}
+      />
 
       {/* Subtle corner tactical blueprint telemetry */}
       <div className="home-corner-tag home-corner-tl" aria-hidden="true">
@@ -332,6 +362,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     onClick={onOpenCollection}
                   >
                     <Sparkles size={12} /> 收藏
+                  </button>
+                  <button
+                    type="button"
+                    className="home-collection-chip"
+                    onClick={() => sfx.toggleMute()}
+                    title={muted ? '开启声音 (M)' : '静音 (M)'}
+                    aria-label={muted ? '开启声音' : '静音'}
+                    aria-pressed={muted}
+                  >
+                    {muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
                   </button>
                 </div>
               </div>
@@ -434,6 +474,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       key={label}
                       type="button"
                       className={`tac-mode-btn ${mode === 'team' ? 'tac-mode-blue' : ''}`}
+                      disabled={pendingAction !== null}
                       onClick={() =>
                         onQuickSolo(name, players - 1, mode, ROOM_PRESET_META[preset].pace, preset)
                       }
@@ -441,7 +482,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       <span className="tac-mode-inner">
                         <FormationIcon players={players} team={mode === 'team'} />
                         <span>
-                          <span className="tac-mode-label">{label}</span>
+                          <span className="tac-mode-label">
+                            {pendingAction === 'quick' ? '正在进场…' : label}
+                          </span>
                           <span className="tac-mode-code">你 + {players - 1} AI</span>
                         </span>
                         <ChevronRight size={16} aria-hidden="true" />
@@ -462,11 +505,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <button
                     type="button"
                     className="tac-primary-btn"
+                    disabled={pendingAction !== null}
                     onClick={() => onCreateRoom(name)}
                   >
                     <span className="tac-primary-inner">
                       <Plus size={20} strokeWidth={2.5} />
-                      创建好友房间
+                      {pendingAction === 'create' ? '正在创建房间…' : '创建好友房间'}
                     </span>
                   </button>
                 </div>
@@ -502,7 +546,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           autoComplete="off"
                           autoCapitalize="characters"
                           spellCheck={false}
-                          maxLength={1}
+                          maxLength={6}
                           value={ch}
                           onChange={(e) => handleCellChange(idx, e.target.value)}
                           onKeyDown={(e) => handleCellKeyDown(idx, e)}
@@ -526,11 +570,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <button
                     type="button"
                     className="tac-primary-btn tac-primary-blue"
-                    disabled={!isCodeComplete}
+                    disabled={!isCodeComplete || pendingAction !== null}
                     onClick={() => onJoinRoom(joinCode, name)}
                   >
                     <span className="tac-primary-inner">
-                      进入房间大厅 <ArrowRight size={18} />
+                      {pendingAction === 'join' ? '正在连接房间…' : '进入房间大厅'}{' '}
+                      <ArrowRight size={18} />
                     </span>
                   </button>
                 </div>

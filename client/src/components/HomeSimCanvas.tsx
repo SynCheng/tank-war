@@ -617,6 +617,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
     let lastGenW = vw;
     let lastGenH = vh;
 
+    let scrollRaf = 0;
     const handleConsoleUpdate = () => {
       consoleBox = readConsoleRect();
       pruneWallsNearConsole();
@@ -624,6 +625,17 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
       rebuildWallsCache();
       pushTanksOutOfConsole();
       if (pausedRef.current) refresh.current?.();
+    };
+
+    const handleScrollThrottled = () => {
+      if (scrollRaf) return;
+      scrollRaf = window.requestAnimationFrame(() => {
+        scrollRaf = 0;
+        if (isDisposed) return;
+        consoleBox = readConsoleRect();
+        rebuildObstacleCaches();
+        pushTanksOutOfConsole();
+      });
     };
 
     const handleResize = () => {
@@ -651,7 +663,7 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
     }
 
     window.addEventListener('resize', handleResize);
-    window.addEventListener('scroll', handleConsoleUpdate, { passive: true });
+    window.addEventListener('scroll', handleScrollThrottled, { passive: true });
 
     // Helper: pick an aim angle (direct LOS, or 1-bounce off central console/bounds!)
     const computeAimAngle = (tank: DemoTank, obstacles: AABB[]): { angle: number; readyToShoot: boolean } => {
@@ -1362,9 +1374,10 @@ export const HomeSimCanvas: React.FC<HomeSimCanvasProps> = ({ consoleRef, heroRe
       isDisposed = true;
       refresh.current = null;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('resize', handleResize);
-      window.removeEventListener('scroll', handleConsoleUpdate);
+      window.removeEventListener('scroll', handleScrollThrottled);
       if (resizeObserver) {
         resizeObserver.disconnect();
       }

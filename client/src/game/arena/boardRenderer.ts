@@ -5,6 +5,7 @@ import {
   type MazeDef,
   type RoomPhase,
 } from '@tank-war/shared';
+import { safeLocalGet, safeLocalSet } from '../../storage';
 
 export interface BoardViewportLayout {
   totalWidth: number;
@@ -19,39 +20,69 @@ const imageCache = new Map<string, HTMLImageElement>();
 const imageFailed = new Set<string>();
 const imageListeners = new Map<string, Set<() => void>>();
 
-export function getBoardMotionDisabled(): boolean {
-  try {
-    if (typeof window === 'undefined') return false;
-    if (window.localStorage?.getItem('tankwar_board_motion_off') === '1') return true;
-    return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-  } catch {
-    return false;
+let boardPrefVersion = 0;
+let cachedMotionOff: boolean | null = null;
+let cachedForceClassic: boolean | null = null;
+let reducedMotionQueryBound = false;
+
+function initBoardPrefs(): void {
+  if (cachedMotionOff === null) {
+    const saved = safeLocalGet('tankwar_board_motion_off');
+    if (saved === '1') {
+      cachedMotionOff = true;
+    } else if (saved === '0') {
+      cachedMotionOff = false;
+    } else if (typeof window !== 'undefined') {
+      cachedMotionOff = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    } else {
+      cachedMotionOff = false;
+    }
   }
+  if (cachedForceClassic === null) {
+    cachedForceClassic = safeLocalGet('tankwar_force_classic_board') === '1';
+  }
+  if (!reducedMotionQueryBound && typeof window !== 'undefined' && window.matchMedia) {
+    reducedMotionQueryBound = true;
+    try {
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const onChange = (e: MediaQueryListEvent) => {
+        if (safeLocalGet('tankwar_board_motion_off') === null) {
+          cachedMotionOff = e.matches;
+          boardPrefVersion++;
+        }
+      };
+      mq.addEventListener?.('change', onChange);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function getBoardPrefVersion(): number {
+  initBoardPrefs();
+  return boardPrefVersion;
+}
+
+export function getBoardMotionDisabled(): boolean {
+  initBoardPrefs();
+  return Boolean(cachedMotionOff);
 }
 
 export function setBoardMotionDisabled(off: boolean): void {
-  try {
-    window.localStorage?.setItem('tankwar_board_motion_off', off ? '1' : '0');
-  } catch {
-    // ignore
-  }
+  cachedMotionOff = off;
+  boardPrefVersion++;
+  safeLocalSet('tankwar_board_motion_off', off ? '1' : '0');
 }
 
 export function getForceClassicBoard(): boolean {
-  try {
-    if (typeof window === 'undefined') return false;
-    return window.localStorage?.getItem('tankwar_force_classic_board') === '1';
-  } catch {
-    return false;
-  }
+  initBoardPrefs();
+  return Boolean(cachedForceClassic);
 }
 
 export function setForceClassicBoard(on: boolean): void {
-  try {
-    window.localStorage?.setItem('tankwar_force_classic_board', on ? '1' : '0');
-  } catch {
-    // ignore
-  }
+  cachedForceClassic = on;
+  boardPrefVersion++;
+  safeLocalSet('tankwar_force_classic_board', on ? '1' : '0');
 }
 
 /**
@@ -147,10 +178,7 @@ export function drawStaticBoardBackdrop(
   ctx.fillRect(0, 0, layout.totalWidth, layout.totalHeight);
 
   let imageLoaded = false;
-  if (img && img.complete && img.naturalWidth > 0 && !forceClassic) {
-    ctx.drawImage(img, 0, 0, layout.totalWidth, layout.totalHeight);
-    imageLoaded = true;
-  } else if (img && img.complete && img.naturalWidth > 0 && forceClassic) {
+  if (img && img.complete && img.naturalWidth > 0) {
     ctx.drawImage(img, 0, 0, layout.totalWidth, layout.totalHeight);
     imageLoaded = true;
   } else {
@@ -171,21 +199,19 @@ export function drawStaticBoardBackdrop(
   ctx.lineWidth = 2;
   ctx.strokeRect(layout.offsetX - 1, layout.offsetY - 1, maze.width + 2, maze.height + 2);
 
-  // Whisper-soft cell grid inside playfield
+  // Whisper-soft cell grid inside playfield (batched in a single path)
   ctx.strokeStyle = 'rgba(30, 41, 59, 0.055)';
   ctx.lineWidth = 1;
+  ctx.beginPath();
   for (let x = maze.cellSize; x < maze.width; x += maze.cellSize) {
-    ctx.beginPath();
     ctx.moveTo(layout.offsetX + x, layout.offsetY);
     ctx.lineTo(layout.offsetX + x, layout.offsetY + maze.height);
-    ctx.stroke();
   }
   for (let y = maze.cellSize; y < maze.height; y += maze.cellSize) {
-    ctx.beginPath();
     ctx.moveTo(layout.offsetX, layout.offsetY + y);
     ctx.lineTo(layout.offsetX + maze.width, layout.offsetY + y);
-    ctx.stroke();
   }
+  ctx.stroke();
   ctx.restore();
 
   return { def, imageLoaded };

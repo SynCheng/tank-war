@@ -7,6 +7,28 @@ import {
   type OverloadZoneSnap,
 } from '@tank-war/shared';
 
+const overloadSnapScratch = new Map<string, OverloadZoneSnap>();
+const absorberSetCache = new Map<number, ReadonlySet<string>>();
+const fragileSetCache = new Map<number, ReadonlySet<string>>();
+
+function getAbsorberSet(mazeId: number, ids: readonly string[]): ReadonlySet<string> {
+  let set = absorberSetCache.get(mazeId);
+  if (!set) {
+    set = new Set(ids);
+    absorberSetCache.set(mazeId, set);
+  }
+  return set;
+}
+
+function getFragileSet(mazeId: number, ids: readonly string[]): ReadonlySet<string> {
+  let set = fragileSetCache.get(mazeId);
+  if (!set) {
+    set = new Set(ids);
+    fragileSetCache.set(mazeId, set);
+  }
+  return set;
+}
+
 /**
  * Draws Overload Floor zones on the arena floor layer (above grid, below checkpoints/tanks).
  * Visual design prioritizes instant readability on mobile without flooding the screen with glow.
@@ -20,13 +42,13 @@ export function drawOverloadZonesLayer(
   const ruleCfg = getArenaRuleConfig(maze.id);
   if (ruleCfg.overloadZones.length === 0) return;
 
-  const snapById = new Map<string, OverloadZoneSnap>();
+  overloadSnapScratch.clear();
   if (zonesSnap) {
-    for (const s of zonesSnap) snapById.set(s.id, s);
+    for (const s of zonesSnap) overloadSnapScratch.set(s.id, s);
   }
 
   for (const anchor of ruleCfg.overloadZones) {
-    const state = snapById.get(anchor.id);
+    const state = overloadSnapScratch.get(anchor.id);
     const phase = state?.phase ?? 'idle';
     const progress = state?.progress ?? 0;
     const { x, y, radius } = anchor;
@@ -146,7 +168,7 @@ export function drawAbsorberWallsOverlay(
   const ruleCfg = getArenaRuleConfig(maze.id);
   if (ruleCfg.absorberWallIds.length === 0) return;
 
-  const absorberSet = new Set(ruleCfg.absorberWallIds);
+  const absorberSet = getAbsorberSet(maze.id, ruleCfg.absorberWallIds);
   const thick = GAME_CONSTANTS.WALL_THICKNESS;
 
   ctx.save();
@@ -200,7 +222,7 @@ export function drawFragileWallsOverlay(
   const ruleCfg = getArenaRuleConfig(maze.id);
   if (ruleCfg.fragileWallIds.length === 0) return;
 
-  const fragileSet = new Set(ruleCfg.fragileWallIds);
+  const fragileSet = getFragileSet(maze.id, ruleCfg.fragileWallIds);
   const thick = GAME_CONSTANTS.WALL_THICKNESS;
 
   ctx.save();

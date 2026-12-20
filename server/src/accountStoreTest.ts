@@ -7,7 +7,7 @@ import {
 } from '@tank-war/shared';
 import { AccountService } from './account/accountService.js';
 import { sha256Hex } from './account/crypto.js';
-import { handleAccountApiRequest } from './account/httpHandler.js';
+import { handleAccountApiRequest, parseCookieHeader } from './account/httpHandler.js';
 import { createMailer } from './account/mailer.js';
 import { isWebSocketOriginAllowed } from './account/originPolicy.js';
 import { NodeSqliteExecutor } from './account/sqliteStore.js';
@@ -661,6 +661,95 @@ async function run(): Promise<void> {
     assert.equal(g.body.ok, true, 'Legacy v2.0.0 DB must migrate cleanly without SQL error');
     assert.equal(await legacySvc.getPendingRewardCount(), 0);
     legacyDb.close();
+  }
+
+  // 5h. Malformed Cookie header safety + 413 body limit + D1 no-op transaction atomic batch parity
+  {
+    const parsedCookies = parseCookieHeader('broken=%ZZ; tankwar_sid=tok_ok');
+    assert.equal(parsedCookies.tankwar_sid, 'tok_ok', 'Malformed unrelated cookie must not throw URIError');
+
+    const bigReq = new Request('https://tankwar.bond/api/auth/guest', {
+      method: 'POST',
+      headers: { Origin: 'https://tankwar.bond', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'A'.repeat(40_000) }),
+    });
+    const bigRes = await handleAccountApiRequest(bigReq, svc, 's6-big', prodPolicy);
+    assert.equal(bigRes?.status, 413, 'Oversized JSON body must return 413 Payload Too Large');
+
+    // Simulate Cloudflare D1 executor: transaction() is a no-op, batch() is atomic
+    const rawD1 = new NodeSqliteExecutor(':memory:');
+    const d1Like: SqlExecutor = {
+      all: (sql, params) => rawD1.all(sql, params),
+      first: (sql, params) => rawD1.first(sql, params),
+      run: (sql, params) => rawD1.run(sql, params),
+      execStatements: (stmts) => rawD1.execStatements(stmts),
+      batch: (stmts) => rawD1.batch(stmts),
+      transaction: <T>(fn: () => Promise<T>) => fn(),
+    };
+    const d1Svc = new AccountService(d1Like, {
+      redeemCodeSha256: testRedeemSha256,
+      mailer: createMailer({ devExposeLinks: true }),
+    });
+    await d1Svc.ensureSchema();
+
+    // Register user A
+    const regA = await d1Svc.register({
+      username: 'd1_taken_user',
+      password: 'Password123!',
+      ipKey: 'd1-ip',
+    });
+    assert.equal(regA.body.ok, true);
+
+    // Create guest B with a win, then attempt register with conflicting username -> guest kind MUST remain 'guest'
+    const guestB = await d1Svc.ensureGuestSession({
+      sessionToken: null,
+      displayName: 'D1游客',
+      ipKey: 'd1-ip2',
+    });
+    const guestBToken = guestB.setSession!.token;
+    const guestBId = guestB.body.profile!.profileId;
+    await d1Svc.applyMatchRewards([
+      {
+        matchId: 'd1-match-1',
+        roomCode: 'D1RM',
+        playerId: 'p1',
+        profileId: guestBId,
+        wonMatch: true,
+        roundWins: 3,
+        capturesTotal: 2,
+        wallsBrokenTotal: 0,
+        maxWinStreak: 2,
+        killsTotal: 3,
+        maxSingleRoundKills: 1,
+        tripleRicochetKills: 0,
+        decisiveClutch10Pct: false,
+        awardIds: [],
+      },
+    ]);
+    const afterReward = await d1Svc.loadProfilePayload(guestBId);
+    assert.equal(afterReward?.stats.winsTotal, 1);
+    assert.ok(afterReward?.ownedPosters.includes('ai_gpt'), 'D1 single-batch reward must unlock ai_gpt atomically');
+
+    const conflictReg = await d1Svc.register({
+      sessionToken: guestBToken,
+      username: 'd1_taken_user',
+      password: 'Password123!',
+      ipKey: 'd1-ip2',
+    });
+    assert.equal(conflictReg.status, 409);
+
+    // Now retry with a free username -> must still upgrade the SAME guest profile and keep wins + ai_gpt!
+    const retryReg = await d1Svc.register({
+      sessionToken: guestBToken,
+      username: 'd1_fresh_user',
+      password: 'Password123!',
+      ipKey: 'd1-ip2',
+    });
+    assert.equal(retryReg.body.ok, true);
+    assert.equal(retryReg.body.profile?.profileId, guestBId, 'D1 conflict rollback must preserve guest profile for retry');
+    assert.equal(retryReg.body.profile?.stats.winsTotal, 1);
+    assert.ok(retryReg.body.profile?.ownedPosters.includes('ai_gpt'));
+    rawD1.close();
   }
 
   db.close();

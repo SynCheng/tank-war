@@ -33,7 +33,23 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
       : room.players.filter((p) => p.id === champ.id)
     : [];
   const leadChamp = champPlayers[0] ?? null;
-  const leadChampTopBadges = (leadChamp?.revealedBuild?.badges ?? [])
+  const champTeamTotals = champ?.isTeam
+    ? champPlayers.reduce(
+        (acc, p) => ({
+          kills: acc.kills + p.killsTotal,
+          captures: acc.captures + p.capturesTotal,
+          damage: acc.damage + p.damageTotal,
+        }),
+        { kills: 0, captures: 0, damage: 0 },
+      )
+    : null;
+  const leadChampTopBadges = (
+    champ?.isTeam
+      ? Array.from(
+          new Set(champPlayers.flatMap((p) => p.revealedBuild?.badges ?? [])),
+        )
+      : (leadChamp?.revealedBuild?.badges ?? [])
+  )
     .map((bid) => BADGE_BY_ID[bid])
     .filter((b): b is NonNullable<typeof b> => Boolean(b))
     .sort((a, b) => b.threshold - a.threshold)
@@ -63,10 +79,12 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
         <h1 style={{ fontSize: 34, fontWeight: 900, color: champ?.color || 'var(--text-main)' }}>
           {champ?.name || '最终胜者'}
         </h1>
-        {leadChamp?.revealedBuild && (
+        {(champTeamTotals || leadChamp?.revealedBuild) && (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, marginTop: 2 }}>
             <span className="archetype-banner">
-              {leadChamp.revealedBuild.archetypeTitle} · 击杀 {leadChamp.killsTotal} · 打卡 {leadChamp.capturesTotal} · 伤害 {leadChamp.damageTotal}
+              {champ?.isTeam && champTeamTotals
+                ? `${champPlayers.map((p) => `${p.name}(${p.revealedBuild?.archetypeTitle ?? '指挥官'})`).join(' + ')} · 全队击杀 ${champTeamTotals.kills} · 打卡 ${champTeamTotals.captures} · 伤害 ${champTeamTotals.damage}`
+                : `${leadChamp!.revealedBuild!.archetypeTitle} · 击杀 ${leadChamp!.killsTotal} · 打卡 ${leadChamp!.capturesTotal} · 伤害 ${leadChamp!.damageTotal}`}
             </span>
             {leadChampTopBadges.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'center' }}>

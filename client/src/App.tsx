@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type {
   Attributes,
   BrainStrategy,
@@ -16,22 +16,54 @@ import { AlertCircle, Sparkles, Wifi } from 'lucide-react';
 import { accountApi } from './accountApi';
 import { type ConnectionStatus, getTankClient } from './socket';
 import { sfx } from './sfx';
-import { AccountPanel, type AccountSyncState } from './components/AccountPanel';
-import { CollectionModal } from './components/CollectionModal';
+import {
+  safeLocalGet,
+  safeLocalSet,
+  safeSessionGet,
+  safeSessionRemove,
+  safeSessionSet,
+} from './storage';
+import type { AccountSyncState } from './components/AccountPanel';
+import type { OpponentWatchNote } from './components/PrepView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeView } from './components/HomeView';
-import { LobbyView } from './components/LobbyView';
-import { LaunchSequenceOverlay } from './components/LaunchSequenceOverlay';
-import { type OpponentWatchNote } from './components/PrepView';
-import { UnifiedMatchStage } from './components/UnifiedMatchStage';
-import { MatchEndView } from './components/MatchEndView';
 import { RulesButton, RulesContext } from './components/RulesButton';
-import { RulesModal } from './components/RulesModal';
+
+const loadLobbyView = () =>
+  import('./components/LobbyView').then((m) => ({ default: m.LobbyView }));
+const loadLaunchSequenceOverlay = () =>
+  import('./components/LaunchSequenceOverlay').then((m) => ({ default: m.LaunchSequenceOverlay }));
+const loadUnifiedMatchStage = () =>
+  import('./components/UnifiedMatchStage').then((m) => ({ default: m.UnifiedMatchStage }));
+const loadMatchEndView = () =>
+  import('./components/MatchEndView').then((m) => ({ default: m.MatchEndView }));
+const loadRulesModal = () =>
+  import('./components/RulesModal').then((m) => ({ default: m.RulesModal }));
+const loadAccountPanel = () =>
+  import('./components/AccountPanel').then((m) => ({ default: m.AccountPanel }));
+const loadCollectionModal = () =>
+  import('./components/CollectionModal').then((m) => ({ default: m.CollectionModal }));
+
+const LobbyView = lazy(loadLobbyView);
+const LaunchSequenceOverlay = lazy(loadLaunchSequenceOverlay);
+const UnifiedMatchStage = lazy(loadUnifiedMatchStage);
+const MatchEndView = lazy(loadMatchEndView);
+const RulesModal = lazy(loadRulesModal);
+const AccountPanel = lazy(loadAccountPanel);
+const CollectionModal = lazy(loadCollectionModal);
+
+const StageLoadingFallback: React.FC = () => (
+  <div className="stage-lazy-fallback" role="status" aria-live="polite">
+    正在加载战术视图…
+  </div>
+);
 
 export default function App() {
   const [room, setRoom] = useState<RoomStatePayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorSeq, setErrorSeq] = useState(0);
   const [connStatus, setConnStatus] = useState<ConnectionStatus>('idle');
+  const [pendingAction, setPendingAction] = useState<'create' | 'quick' | 'join' | null>(null);
   const [watchNotes, setWatchNotes] = useState<OpponentWatchNote[]>([]);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -40,14 +72,15 @@ export default function App() {
   const [syncState, setSyncState] = useState<AccountSyncState>('syncing');
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [equippedPosterId, setEquippedPosterId] = useState<string>(
-    () => localStorage.getItem('tankwar_poster') || DEFAULT_POSTER_ID,
+    () => safeLocalGet('tankwar_poster') || DEFAULT_POSTER_ID,
   );
   const [equippedBoardId, setEquippedBoardId] = useState<string>(
-    () => localStorage.getItem('tankwar_board') || DEFAULT_BOARD_ID,
+    () => safeLocalGet('tankwar_board') || DEFAULT_BOARD_ID,
   );
   const [unlockNotice, setUnlockNotice] = useState<string | null>(null);
   const [initialResetToken, setInitialResetToken] = useState<string | null>(null);
   const errorTimerRef = useRef<number | null>(null);
+  const unlockTimerRef = useRef<number | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
   const prevOwnedCountRef = useRef<number | null>(null);
   const profileRef = useRef<ProfileSyncPayload | null>(null);
@@ -63,22 +96,23 @@ export default function App() {
       if (prevOwnedCountRef.current !== null && totalOwned > prevOwnedCountRef.current) {
         const delta = totalOwned - prevOwnedCountRef.current;
         setUnlockNotice(`新收藏 +${delta} 件已解锁`);
-        window.setTimeout(() => setUnlockNotice(null), 5000);
+        if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
+        unlockTimerRef.current = window.setTimeout(() => setUnlockNotice(null), 5000);
       }
       prevOwnedCountRef.current = totalOwned;
       setEquippedPosterId(next.equippedPosterId);
       setEquippedBoardId(next.equippedBoardId);
-      localStorage.setItem('tankwar_poster', next.equippedPosterId);
-      localStorage.setItem('tankwar_board', next.equippedBoardId);
+      safeLocalSet('tankwar_poster', next.equippedPosterId);
+      safeLocalSet('tankwar_board', next.equippedBoardId);
       if (next.kind === 'registered' && next.displayName) {
-        localStorage.setItem('tankwar_name', next.displayName);
+        safeLocalSet('tankwar_name', next.displayName);
       }
     } else {
       prevOwnedCountRef.current = null;
       setEquippedPosterId(DEFAULT_POSTER_ID);
       setEquippedBoardId(DEFAULT_BOARD_ID);
-      localStorage.setItem('tankwar_poster', DEFAULT_POSTER_ID);
-      localStorage.setItem('tankwar_board', DEFAULT_BOARD_ID);
+      safeLocalSet('tankwar_poster', DEFAULT_POSTER_ID);
+      safeLocalSet('tankwar_board', DEFAULT_BOARD_ID);
     }
   };
 
@@ -104,6 +138,24 @@ export default function App() {
       return false;
     }
   };
+
+  // Gently prefetch Lobby & Match Stage chunks after Home first paint for instant launch
+  useEffect(() => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const prefetch = () => {
+      void loadLobbyView();
+      void loadUnifiedMatchStage();
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(prefetch, { timeout: 2200 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const id = window.setTimeout(prefetch, 1200);
+    return () => window.clearTimeout(id);
+  }, []);
 
   // Load cloud profile & handle optional ?verify_email= / ?reset_token= links on boot
   useEffect(() => {
@@ -190,11 +242,16 @@ export default function App() {
     return () => {
       for (const id of rewardSyncTimersRef.current) window.clearTimeout(id);
       rewardSyncTimersRef.current = [];
+      if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
+      if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
     };
   }, []);
 
-  // A new timed stage must never start behind the rulebook.
-  useEffect(() => setRulesOpen(false), [room?.phase]);
+  // A new timed stage must never start behind the rulebook or collection modal.
+  useEffect(() => {
+    setRulesOpen(false);
+    setCollectionOpen(false);
+  }, [room?.phase]);
 
   const initialRoomCode = (() => {
     const params = new URLSearchParams(window.location.search);
@@ -215,6 +272,7 @@ export default function App() {
       onRoomState(payload) {
         const prevPhase = prevPhaseRef.current;
         prevPhaseRef.current = payload.phase;
+        setPendingAction(null);
 
         // Clear in-match observation notes when returning to lobby or finishing match
         if (payload.phase === 'lobby' || payload.phase === 'match_end') {
@@ -252,7 +310,7 @@ export default function App() {
         setRoom(payload);
         // Save session for seamless page refresh reconnect (private token stays in sessionStorage only)
         if (payload.selfPrivate?.reconnectToken) {
-          sessionStorage.setItem(
+          safeSessionSet(
             'tankwar_session',
             JSON.stringify({
               roomCode: payload.roomCode,
@@ -269,19 +327,24 @@ export default function App() {
         }
       },
       onError(message) {
+        setPendingAction(null);
         showError(message);
       },
       onStatusChange(status) {
         setConnStatus(status);
+        if (status === 'idle' || status === 'connected' || status === 'disconnected') {
+          setPendingAction(null);
+        }
       },
       onSessionExpired() {
-        sessionStorage.removeItem('tankwar_session');
+        safeSessionRemove('tankwar_session');
+        setPendingAction(null);
         setRoom(null);
       },
     });
 
     // Attempt reconnect if matching authenticated session exists
-    const saved = sessionStorage.getItem('tankwar_session');
+    const saved = safeSessionGet('tankwar_session');
     if (saved) {
       try {
         const parsed = JSON.parse(saved) as {
@@ -298,15 +361,15 @@ export default function App() {
         ) {
           client.joinRoom(
             parsed.roomCode,
-            localStorage.getItem('tankwar_name') || '指挥官',
+            safeLocalGet('tankwar_name') || '指挥官',
             parsed.playerId,
             parsed.reconnectToken,
           );
         } else if (!parsed.reconnectToken) {
-          sessionStorage.removeItem('tankwar_session');
+          safeSessionRemove('tankwar_session');
         }
       } catch {
-        sessionStorage.removeItem('tankwar_session');
+        safeSessionRemove('tankwar_session');
       }
     }
 
@@ -315,9 +378,9 @@ export default function App() {
     };
   }, []);
 
-  // Global M shortcut to toggle sound outside BattleView (BattleView manages its own M state)
+  // Global M shortcut to toggle sound across all phases (Home, Lobby, Prep, Battle, Round End, Match End)
   useEffect(() => {
-    if (!room || room.phase === 'battle' || rulesOpen) return;
+    if (rulesOpen || accountOpen || collectionOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -329,7 +392,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [room, rulesOpen]);
+  }, [rulesOpen, accountOpen, collectionOpen]);
 
   const client = getTankClient();
 
@@ -339,6 +402,8 @@ export default function App() {
   });
 
   const handleCreateRoom = (name: string) => {
+    if (pendingAction) return;
+    setPendingAction('create');
     void ensureGuestReady(name).then(() => {
       void client.createRoom(name, getEquippedCosmetics());
     });
@@ -351,12 +416,16 @@ export default function App() {
     pace: GamePace = 'classic',
     preset?: RoomPresetId,
   ) => {
+    if (pendingAction) return;
+    setPendingAction('quick');
     void ensureGuestReady(name).then(() => {
       void client.quickSolo(name, botCount, mode, pace, preset, getEquippedCosmetics());
     });
   };
 
   const handleJoinRoom = (roomCode: string, name: string) => {
+    if (pendingAction) return;
+    setPendingAction('join');
     void ensureGuestReady(name).then(() => {
       client.joinRoom(roomCode, name, undefined, undefined, getEquippedCosmetics());
     });
@@ -364,13 +433,16 @@ export default function App() {
 
   const handleLeave = () => {
     client.leave();
-    sessionStorage.removeItem('tankwar_session');
+    safeSessionRemove('tankwar_session');
+    setPendingAction(null);
     setRoom(null);
     setWatchNotes([]);
     const url = new URL(window.location.href);
     url.searchParams.delete('room');
     window.history.replaceState({}, '', url.toString());
   };
+
+  const currentDisplayName = safeLocalGet('tankwar_name') || '指挥官';
 
   return (
     <RulesContext.Provider value={setRulesOpen}>
@@ -417,7 +489,7 @@ export default function App() {
       )}
 
       {errorMsg && (
-        <div className="toast-error">
+        <div className="toast-error" role="alert">
           <AlertCircle size={16} /> {errorMsg}
         </div>
       )}
@@ -446,6 +518,8 @@ export default function App() {
           profile={profile}
           syncState={syncState}
           equippedPosterId={equippedPosterId}
+          pendingAction={pendingAction}
+          modalOpen={rulesOpen || accountOpen || collectionOpen}
           onOpenAccount={() => setAccountOpen(true)}
           onOpenCollection={() => setCollectionOpen(true)}
           onCreateRoom={handleCreateRoom}
@@ -454,170 +528,187 @@ export default function App() {
         />
       )}
 
-      {room?.phase === 'lobby' && (
-        <LobbyView
-          room={room}
-          ownedPosters={profile?.ownedPosters ?? [DEFAULT_POSTER_ID]}
-          ownedBoards={profile?.ownedBoards ?? [DEFAULT_BOARD_ID]}
-          progressStats={profile?.stats}
-          onUpdateConfig={(partial: Partial<RoomConfig>) =>
-            client.send({ type: 'room:updateConfig', partial })
-          }
-          onSetLobbyStep={(step: LobbyStep) =>
-            client.send({ type: 'room:setLobbyStep', step })
-          }
-          onSetRosterReady={(ready: boolean) =>
-            client.send({ type: 'room:setRosterReady', ready })
-          }
-          onBalanceTeams={() => client.send({ type: 'room:balanceTeams' })}
-          onSetCosmetics={(posterId?: string, boardId?: string) => {
-            const prevPoster = equippedPosterId;
-            const prevBoard = equippedBoardId;
-            const nextPoster = posterId ?? prevPoster;
-            const nextBoard = boardId ?? prevBoard;
-            void accountApi
-              .equipCosmetics({
-                posterId: nextPoster,
-                boardId: nextBoard,
-                expectedVersion: profileRef.current?.profileVersion,
-              })
-              .then((res) => {
-                if (res.ok && res.profile) {
-                  applySyncedProfile(res.profile);
-                  client.send({
-                    type: 'room:setCosmetics',
-                    posterId: res.profile.equippedPosterId,
-                    boardId: res.profile.equippedBoardId,
-                  });
-                } else {
-                  if (res.profile) {
+      <Suspense fallback={<StageLoadingFallback />}>
+        {room?.phase === 'lobby' && (
+          <LobbyView
+            room={room}
+            ownedPosters={profile?.ownedPosters ?? [DEFAULT_POSTER_ID]}
+            ownedBoards={profile?.ownedBoards ?? [DEFAULT_BOARD_ID]}
+            progressStats={profile?.stats}
+            onUpdateConfig={(partial: Partial<RoomConfig>) =>
+              client.send({ type: 'room:updateConfig', partial })
+            }
+            onSetLobbyStep={(step: LobbyStep) =>
+              client.send({ type: 'room:setLobbyStep', step })
+            }
+            onSetRosterReady={(ready: boolean) =>
+              client.send({ type: 'room:setRosterReady', ready })
+            }
+            onBalanceTeams={() => client.send({ type: 'room:balanceTeams' })}
+            onSetCosmetics={(posterId?: string, boardId?: string) => {
+              const prevPoster = equippedPosterId;
+              const prevBoard = equippedBoardId;
+              const nextPoster = posterId ?? prevPoster;
+              const nextBoard = boardId ?? prevBoard;
+              void accountApi
+                .equipCosmetics({
+                  posterId: nextPoster,
+                  boardId: nextBoard,
+                  expectedVersion: profileRef.current?.profileVersion,
+                })
+                .then((res) => {
+                  if (res.ok && res.profile) {
                     applySyncedProfile(res.profile);
                     client.send({
                       type: 'room:setCosmetics',
                       posterId: res.profile.equippedPosterId,
                       boardId: res.profile.equippedBoardId,
                     });
+                  } else {
+                    if (res.profile) {
+                      applySyncedProfile(res.profile);
+                      client.send({
+                        type: 'room:setCosmetics',
+                        posterId: res.profile.equippedPosterId,
+                        boardId: res.profile.equippedBoardId,
+                      });
+                    }
+                    showError(res.message || '外观保存失败，已同步最新搭配');
                   }
-                  showError(res.message || '外观保存失败，已同步最新搭配');
-                }
-              })
-              .catch(() => {
-                showError('网络异常，外观未能保存到云端');
-              });
-          }}
-          onAddBot={() => client.send({ type: 'room:addBot' })}
-          onRemoveBot={(botId: string) => client.send({ type: 'room:removeBot', botId })}
-          onSetTeam={(targetId: string, teamId: number) =>
-            client.send({ type: 'room:setTeam', targetId, teamId })
-          }
-          onStartMatch={() => client.send({ type: 'room:start' })}
-          onLeave={handleLeave}
-          onOpenCollection={() => setCollectionOpen(true)}
-        />
-      )}
+                })
+                .catch(() => {
+                  showError('网络异常，外观未能保存到云端');
+                });
+            }}
+            onAddBot={() => client.send({ type: 'room:addBot' })}
+            onRemoveBot={(botId: string) => client.send({ type: 'room:removeBot', botId })}
+            onSetTeam={(targetId: string, teamId: number) =>
+              client.send({ type: 'room:setTeam', targetId, teamId })
+            }
+            onStartMatch={() => client.send({ type: 'room:start' })}
+            onLeave={handleLeave}
+            onOpenCollection={() => setCollectionOpen(true)}
+          />
+        )}
 
-      {room?.phase === 'launching' && <LaunchSequenceOverlay room={room} />}
+        {room?.phase === 'launching' && <LaunchSequenceOverlay room={room} />}
 
-      {room && (room.phase === 'prep' || room.phase === 'battle' || room.phase === 'round_end') && (
-        <UnifiedMatchStage
-          room={room}
-          connStatus={connStatus}
-          errorSeq={errorSeq}
-          modalBlocked={rulesOpen}
-          watchNotes={watchNotes}
-          equippedBoardId={equippedBoardId}
-          onRemoveWatchNote={(targetId: string) =>
-            setWatchNotes((prev) => prev.filter((n) => n.targetId !== targetId))
-          }
-          onToggleWatchNote={(note) =>
-            setWatchNotes((prev) => {
-              if (prev.some((n) => n.targetId === note.targetId)) {
-                return prev.filter((n) => n.targetId !== note.targetId);
+        {room && (room.phase === 'prep' || room.phase === 'battle' || room.phase === 'round_end') && (
+          <ErrorBoundary scope="match-stage" onResetHome={handleLeave}>
+            <UnifiedMatchStage
+              room={room}
+              connStatus={connStatus}
+              errorSeq={errorSeq}
+              modalBlocked={rulesOpen || collectionOpen}
+              watchNotes={watchNotes}
+              equippedBoardId={equippedBoardId}
+              onRemoveWatchNote={(targetId: string) =>
+                setWatchNotes((prev) => prev.filter((n) => n.targetId !== targetId))
               }
-              return [note, ...prev].slice(0, 2);
-            })
-          }
-          onUpdateBuild={(attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) =>
-            client.send({ type: 'prep:updateBuild', attributes, strategy, round, opId })
-          }
-          onUseRespec={(round: number, opId: string) =>
-            client.send({ type: 'prep:useRespec', round, opId })
-          }
-          onCommitRespec={(attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) =>
-            client.send({ type: 'prep:commitRespec', attributes, strategy, round, opId })
-          }
-          onSetReady={(ready: boolean, round: number, buildVersion: number) =>
-            client.send({ type: 'prep:setReady', ready, round, buildVersion })
-          }
-          onSelectModule={(moduleId: TacticalModuleId | null, round: number) =>
-            client.send({ type: 'prep:selectModule', moduleId, round })
-          }
-          onSetCommanderOrder={(orderId: CommanderOrderId, autoTrigger: boolean, round: number) =>
-            client.send({ type: 'prep:setCommanderOrder', orderId, autoTrigger, round })
-          }
-          onDraftStrategy={(strategy: BrainStrategy) =>
-            client.send({ type: 'battle:draftStrategy', strategy })
-          }
-          onTriggerCommanderOrder={() => client.send({ type: 'battle:triggerOrder' })}
-          onHonk={(doubleTap?: boolean) => client.send({ type: 'battle:honk', doubleTap })}
-          onSkipSummary={() => client.send({ type: 'round:skipSummary', round: room.round })}
-          onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
-        />
-      )}
+              onToggleWatchNote={(note) =>
+                setWatchNotes((prev) => {
+                  if (prev.some((n) => n.targetId === note.targetId)) {
+                    return prev.filter((n) => n.targetId !== note.targetId);
+                  }
+                  return [note, ...prev].slice(0, 2);
+                })
+              }
+              onUpdateBuild={(attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) =>
+                client.send({ type: 'prep:updateBuild', attributes, strategy, round, opId })
+              }
+              onUseRespec={(round: number, opId: string) =>
+                client.send({ type: 'prep:useRespec', round, opId })
+              }
+              onCommitRespec={(attributes: Attributes, strategy: BrainStrategy, round: number, opId: string) =>
+                client.send({ type: 'prep:commitRespec', attributes, strategy, round, opId })
+              }
+              onSetReady={(ready: boolean, round: number, buildVersion: number) =>
+                client.send({ type: 'prep:setReady', ready, round, buildVersion })
+              }
+              onSelectModule={(moduleId: TacticalModuleId | null, round: number) =>
+                client.send({ type: 'prep:selectModule', moduleId, round })
+              }
+              onSetCommanderOrder={(orderId: CommanderOrderId, autoTrigger: boolean, round: number) =>
+                client.send({ type: 'prep:setCommanderOrder', orderId, autoTrigger, round })
+              }
+              onDraftStrategy={(strategy: BrainStrategy) =>
+                client.send({ type: 'battle:draftStrategy', strategy })
+              }
+              onTriggerCommanderOrder={() => client.send({ type: 'battle:triggerOrder' })}
+              onHonk={(doubleTap?: boolean) => client.send({ type: 'battle:honk', doubleTap })}
+              onSkipSummary={() => client.send({ type: 'round:skipSummary', round: room.round })}
+              onFastForwardBots={() => client.send({ type: 'room:fastForwardBots' })}
+            />
+          </ErrorBoundary>
+        )}
 
-      {room?.phase === 'match_end' && (
-        <MatchEndView
-          room={room}
-          onVoteRematch={(ready: boolean) => client.send({ type: 'room:voteRematch', ready })}
-          onReturnLobby={() => client.send({ type: 'room:returnLobby' })}
-          onResetSeries={() => client.send({ type: 'room:resetSeries' })}
-          onLeave={handleLeave}
-        />
-      )}
+        {room?.phase === 'match_end' && (
+          <MatchEndView
+            room={room}
+            onVoteRematch={(ready: boolean) => client.send({ type: 'room:voteRematch', ready })}
+            onReturnLobby={() => client.send({ type: 'room:returnLobby' })}
+            onResetSeries={() => client.send({ type: 'room:resetSeries' })}
+            onLeave={handleLeave}
+          />
+        )}
+      </Suspense>
 
       {!room && <RulesButton home />}
-      <RulesModal
-        open={rulesOpen}
-        onOpenChange={setRulesOpen}
-        phase={room?.phase}
-        phaseEndsAt={room?.phaseEndsAt}
-        config={room?.config}
-        nextArena={room?.nextArena}
-        round={room?.round}
-      />
 
-      <AccountPanel
-        open={accountOpen && !room}
-        onClose={() => {
-          setAccountOpen(false);
-          setInitialResetToken(null);
-        }}
-        profile={profile}
-        syncState={syncState}
-        lastSyncedAt={lastSyncedAt}
-        currentDisplayName={localStorage.getItem('tankwar_name') || '指挥官'}
-        initialResetToken={initialResetToken}
-        onProfileUpdated={applySyncedProfile}
-      />
+      {rulesOpen && (
+        <Suspense fallback={null}>
+          <RulesModal
+            open={rulesOpen}
+            onOpenChange={setRulesOpen}
+            phase={room?.phase}
+            phaseEndsAt={room?.phaseEndsAt}
+            config={room?.config}
+            nextArena={room?.nextArena}
+            round={room?.round}
+          />
+        </Suspense>
+      )}
 
-      <CollectionModal
-        open={collectionOpen}
-        onClose={() => setCollectionOpen(false)}
-        profile={profile}
-        equippedPosterId={equippedPosterId}
-        equippedBoardId={equippedBoardId}
-        currentDisplayName={localStorage.getItem('tankwar_name') || '指挥官'}
-        onProfileUpdated={applySyncedProfile}
-        onEquippedChanged={(posterId, boardId) => {
-          setEquippedPosterId(posterId);
-          setEquippedBoardId(boardId);
-          localStorage.setItem('tankwar_poster', posterId);
-          localStorage.setItem('tankwar_board', boardId);
-          if (room?.phase === 'lobby' || room?.phase === 'match_end') {
-            client.send({ type: 'room:setCosmetics', posterId, boardId });
-          }
-        }}
-      />
+      {accountOpen && !room && (
+        <Suspense fallback={null}>
+          <AccountPanel
+            open={accountOpen && !room}
+            onClose={() => {
+              setAccountOpen(false);
+              setInitialResetToken(null);
+            }}
+            profile={profile}
+            syncState={syncState}
+            lastSyncedAt={lastSyncedAt}
+            currentDisplayName={currentDisplayName}
+            initialResetToken={initialResetToken}
+            onProfileUpdated={applySyncedProfile}
+          />
+        </Suspense>
+      )}
+
+      {collectionOpen && (
+        <Suspense fallback={null}>
+          <CollectionModal
+            open={collectionOpen}
+            onClose={() => setCollectionOpen(false)}
+            profile={profile}
+            equippedPosterId={equippedPosterId}
+            equippedBoardId={equippedBoardId}
+            currentDisplayName={currentDisplayName}
+            onProfileUpdated={applySyncedProfile}
+            onEquippedChanged={(posterId, boardId) => {
+              setEquippedPosterId(posterId);
+              setEquippedBoardId(boardId);
+              safeLocalSet('tankwar_poster', posterId);
+              safeLocalSet('tankwar_board', boardId);
+              if (room?.phase === 'lobby' || room?.phase === 'match_end') {
+                client.send({ type: 'room:setCosmetics', posterId, boardId });
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </RulesContext.Provider>
   );
 }

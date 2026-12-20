@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { LoginPreviewResponse, ProfileSyncPayload } from '@tank-war/shared';
 import {
   CheckCircle2,
@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { accountApi } from '../accountApi';
+import { safeSessionRemove } from '../storage';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 export type AccountSyncState = 'syncing' | 'synced' | 'guest_pending' | 'offline';
 
@@ -46,6 +48,8 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   );
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [bindEmailPwd, setBindEmailPwd] = useState('');
+  const [changePwdCurrent, setChangePwdCurrent] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [emailInput, setEmailInput] = useState('');
   const [forgotIdentifier, setForgotIdentifier] = useState('');
@@ -56,11 +60,23 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [mergeConfirm, setMergeConfirm] = useState<LoginPreviewResponse | null>(null);
   const [justRegisteredPromptEmail, setJustRegisteredPromptEmail] = useState(false);
+  const modalRef = useModalA11y(open, onClose);
+
+  useEffect(() => {
+    if (!open) return;
+    if (initialResetToken) {
+      setResetToken(initialResetToken);
+      setMode('reset');
+      setFeedback(null);
+    } else if (isRegistered && mode !== 'manage' && mode !== 'reset' && !justRegisteredPromptEmail) {
+      setMode('manage');
+    }
+  }, [open, initialResetToken, isRegistered]);
 
   if (!open) return null;
 
   const effectiveMode: PanelMode =
-    initialResetToken && mode === 'reset'
+    mode === 'reset'
       ? 'reset'
       : isRegistered && mode !== 'manage' && !justRegisteredPromptEmail
         ? 'manage'
@@ -149,11 +165,13 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
     setFeedback(null);
     try {
       const res = allDevices ? await accountApi.logoutAll() : await accountApi.logout();
-      sessionStorage.removeItem('tankwar_session');
+      safeSessionRemove('tankwar_session');
       onProfileUpdated(null);
       setMode('login');
       setJustRegisteredPromptEmail(false);
       setFeedback({ kind: 'ok', text: res.message || '已退出登录' });
+    } catch {
+      setFeedback({ kind: 'err', text: '网络异常，退出失败，请重试' });
     } finally {
       setBusy(false);
     }
@@ -164,12 +182,14 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await accountApi.changePassword(password, newPassword);
+      const res = await accountApi.changePassword(changePwdCurrent, newPassword);
       setFeedback({ kind: res.ok ? 'ok' : 'err', text: res.message || (res.ok ? '已更新密码' : '更新失败') });
       if (res.ok) {
-        setPassword('');
+        setChangePwdCurrent('');
         setNewPassword('');
       }
+    } catch {
+      setFeedback({ kind: 'err', text: '网络异常，密码更新失败，请稍后重试' });
     } finally {
       setBusy(false);
     }
@@ -180,14 +200,16 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await accountApi.bindEmail(password, emailInput);
+      const res = await accountApi.bindEmail(bindEmailPwd, emailInput);
       if (res.profile) onProfileUpdated(res.profile);
       setFeedback({ kind: res.ok ? 'ok' : 'err', text: res.message || '操作完成' });
       if (res.ok) {
-        setPassword('');
+        setBindEmailPwd('');
         setEmailInput('');
         setJustRegisteredPromptEmail(false);
       }
+    } catch {
+      setFeedback({ kind: 'err', text: '网络异常，邮箱绑定请求失败，请稍后重试' });
     } finally {
       setBusy(false);
     }
@@ -200,6 +222,8 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
     try {
       const res = await accountApi.forgotPassword(forgotIdentifier);
       setFeedback({ kind: res.ok ? 'ok' : 'err', text: res.message || '已提交找回请求' });
+    } catch {
+      setFeedback({ kind: 'err', text: '网络异常，找回请求发送失败，请稍后重试' });
     } finally {
       setBusy(false);
     }
@@ -218,6 +242,8 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
         onProfileUpdated(null);
         setMode('login');
       }
+    } catch {
+      setFeedback({ kind: 'err', text: '网络异常，重置密码失败，请稍后重试' });
     } finally {
       setBusy(false);
     }
@@ -225,7 +251,15 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
 
   return (
     <div className="cosmetic-modal-backdrop" onClick={onClose}>
-      <div className="account-modal-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={modalRef}
+        className="account-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="轻量账号与云端收藏"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="cosmetic-modal-head">
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -565,8 +599,8 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
               <input
                 type="password"
                 required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                value={bindEmailPwd}
+                onChange={(e) => setBindEmailPwd(e.target.value)}
                 placeholder="请输入当前密码确认本人操作"
               />
               <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
@@ -582,8 +616,8 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
               <input
                 type="password"
                 required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                value={changePwdCurrent}
+                onChange={(e) => setChangePwdCurrent(e.target.value)}
                 placeholder="当前密码"
               />
               <input

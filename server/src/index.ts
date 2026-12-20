@@ -19,6 +19,7 @@ import {
 } from './account/httpHandler.js';
 import { createMailer } from './account/mailer.js';
 import {
+  isHttpMutationAllowed,
   isOriginTrusted,
   isWebSocketOriginAllowed,
   parseAllowedOriginsEnv,
@@ -65,17 +66,61 @@ void accountService
 const inFlightSettlements = new Set<Promise<unknown>>();
 
 const app = express();
-app.set('trust proxy', 1);
+app.disable('x-powered-by');
+const rawTrustProxy = (process.env.TRUST_PROXY ?? '').trim().toLowerCase();
+if (rawTrustProxy === 'true') {
+  app.set('trust proxy', 1);
+} else if (rawTrustProxy && /^\d+$/.test(rawTrustProxy) && Number(rawTrustProxy) > 0) {
+  app.set('trust proxy', Number(rawTrustProxy));
+}
+const TRUST_PROXY_ENABLED = Boolean(app.get('trust proxy'));
+
+const CSP_POLICY =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('Content-Security-Policy', CSP_POLICY);
+  next();
+});
+
+const roomCreateHits = new Map<string, { count: number; resetAt: number }>();
+function checkRoomCreateRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxPerMin = 24;
+  if (roomCreateHits.size > 2048) {
+    for (const [k, v] of roomCreateHits) {
+      if (v.resetAt <= now) roomCreateHits.delete(k);
+    }
+  }
+  const cur = roomCreateHits.get(ip);
+  if (!cur || cur.resetAt <= now) {
+    roomCreateHits.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  cur.count++;
+  return cur.count <= maxPerMin;
+}
+
 app.use((req, res, next) => {
   const originHeader = req.headers.origin;
   if (!originHeader) {
     next();
     return;
   }
-  const rawProto = req.headers['x-forwarded-proto'];
-  const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
+  const proto = TRUST_PROXY_ENABLED ? req.protocol : 'http';
   const host = req.headers.host ?? `localhost:${PORT}`;
-  const reqUrl = new URL(`${proto}://${host}${req.originalUrl}`);
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL(`${proto}://${host}${req.originalUrl}`);
+  } catch {
+    res.status(400).json({ ok: false, message: '无效请求地址' });
+    return;
+  }
   if (isOriginTrusted(originHeader, reqUrl, ORIGIN_POLICY)) {
     cors({ origin: originHeader, credentials: true })(req, res, next);
     return;
@@ -86,7 +131,18 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json());
+app.use(express.json({ limit: '32kb' }));
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+    res.status(413).json({ ok: false, message: '请求体过大' });
+    return;
+  }
+  if (err instanceof SyntaxError) {
+    res.status(400).json({ ok: false, message: '无效 JSON 请求体' });
+    return;
+  }
+  next(err);
+});
 
 const sockets = new Map<string, WebSocket>();
 const socketProfiles = new Map<string, string>();
@@ -188,16 +244,41 @@ app.get('/api/health', async (_req, res) => {
   });
 });
 
-app.post('/api/rooms', (_req, res) => {
+app.post('/api/rooms', (req, res) => {
+  const proto = TRUST_PROXY_ENABLED ? req.protocol : 'http';
+  const host = req.headers.host ?? `localhost:${PORT}`;
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL(`${proto}://${host}${req.originalUrl}`);
+  } catch {
+    res.status(400).json({ ok: false, message: '无效请求地址' });
+    return;
+  }
+  const headers = new Headers();
+  if (typeof req.headers.origin === 'string') headers.set('origin', req.headers.origin);
+  if (typeof req.headers.referer === 'string') headers.set('referer', req.headers.referer);
+  if (typeof req.headers['sec-fetch-site'] === 'string') {
+    headers.set('sec-fetch-site', req.headers['sec-fetch-site']);
+  }
+  const checkReq = new Request(reqUrl.toString(), { method: 'POST', headers });
+  if (!isHttpMutationAllowed(checkReq, reqUrl, ORIGIN_POLICY)) {
+    res.status(403).json({ ok: false, message: '请求来源不受信任' });
+    return;
+  }
+  const ip = req.ip || req.socket.remoteAddress || 'local';
+  if (!checkRoomCreateRateLimit(ip)) {
+    res.status(429).json({ ok: false, message: '创建房间过于频繁，请稍后再试' });
+    return;
+  }
   const roomCode = roomManager.generateAvailableCode();
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ ok: true, roomCode });
 });
 
 // Bridge runtime-agnostic Account & Cosmetics Web Fetch handler onto Express
 app.all(['/api/me', '/api/auth/*', '/api/cosmetics/*'], async (req, res) => {
   try {
-    const rawProto = req.headers['x-forwarded-proto'];
-    const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
+    const proto = TRUST_PROXY_ENABLED ? req.protocol : 'http';
     const host = req.headers.host ?? `localhost:${PORT}`;
     const fullUrl = `${proto}://${host}${req.originalUrl}`;
     const headers = new Headers();
@@ -230,14 +311,30 @@ app.all(['/api/me', '/api/auth/*', '/api/cosmetics/*'], async (req, res) => {
   }
 });
 
-// Serve built client static files in production mode
+// Serve built client static files in production mode with layered Cache-Control
 const clientDistDir = path.resolve(__dirname, '../../client/dist');
 if (fs.existsSync(clientDistDir)) {
-  app.use(express.static(clientDistDir));
+  app.use(
+    express.static(clientDistDir, {
+      setHeaders(res, filePath) {
+        const normalized = filePath.replace(/\\/g, '/');
+        if (normalized.endsWith('/index.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        } else if (normalized.includes('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (normalized.includes('/cosmetics/')) {
+          res.setHeader('Cache-Control', 'public, max-age=2592000, stale-while-revalidate=86400');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+        }
+      },
+    }),
+  );
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/ws/') || req.path.startsWith('/api/')) {
       return next();
     }
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(path.join(clientDistDir, 'index.html'));
   });
 }
@@ -246,35 +343,44 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16384 });
 
 server.on('upgrade', (req, socket, head) => {
-  const rawProto = req.headers['x-forwarded-proto'];
-  const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
-  const url = new URL(req.url ?? '/', `${proto}://${req.headers.host ?? `localhost:${PORT}`}`);
+  let url: URL;
+  let roomCode: string;
+  let sessionToken: string | null;
+  try {
+    const rawProto = TRUST_PROXY_ENABLED ? req.headers['x-forwarded-proto'] : undefined;
+    const proto = rawProto ? String(rawProto).split(',')[0].trim() || 'http' : 'http';
+    url = new URL(req.url ?? '/', `${proto}://${req.headers.host ?? `localhost:${PORT}`}`);
 
-  // Enforce WebSocket Origin allowlist (S6)
-  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-  const secFetchSite =
-    typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
-  if (!isWebSocketOriginAllowed(originHeader, secFetchSite, url, ORIGIN_POLICY)) {
-    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-    socket.destroy();
-    return;
-  }
+    // Enforce WebSocket Origin allowlist (S6)
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const secFetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
+    if (!isWebSocketOriginAllowed(originHeader, secFetchSite, url, ORIGIN_POLICY)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
 
-  const match = url.pathname.match(/^\/ws\/room\/([^/]+)$/);
-  if (!match) {
-    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-    socket.destroy();
-    return;
-  }
+    const match = url.pathname.match(/^\/ws\/room\/([^/]+)$/);
+    if (!match) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
 
-  const roomCode = normalizeRoomCode(decodeURIComponent(match[1]));
-  if (!isValidRoomCode(roomCode)) {
+    roomCode = normalizeRoomCode(decodeURIComponent(match[1]));
+    if (!isValidRoomCode(roomCode)) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    sessionToken = extractSessionTokenFromCookie(req.headers.cookie);
+  } catch {
     socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
     socket.destroy();
     return;
   }
-
-  const sessionToken = extractSessionTokenFromCookie(req.headers.cookie);
 
   wss.handleUpgrade(req, socket, head, (ws) => {
     const socketId = crypto.randomUUID();
@@ -331,9 +437,26 @@ server.listen(PORT, () => {
   console.log(`[Tank War Server] Listening on http://localhost:${PORT}`);
 });
 
+let shuttingDown = false;
 function gracefulShutdown(signal: string): void {
-  console.log(`[Tank War Server] Received ${signal}, draining ${inFlightSettlements.size} settlement(s)...`);
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Tank War Server] Received ${signal}, closing ${sockets.size} socket(s) and draining ${inFlightSettlements.size} settlement(s)...`);
+
+  // Proactively close open WebSocket connections so server.close() finishes promptly
+  for (const [sid, ws] of Array.from(sockets.entries())) {
+    try {
+      ws.close(WS_CLOSE_CODES.NORMAL, 'Server shutting down');
+    } catch {
+      // ignore
+    }
+    cleanupSocket(sid);
+  }
+
+  let exited = false;
   const closeAndExit = () => {
+    if (exited) return;
+    exited = true;
     void Promise.allSettled(Array.from(inFlightSettlements)).finally(() => {
       try {
         sqliteExecutor.close();
@@ -344,16 +467,7 @@ function gracefulShutdown(signal: string): void {
     });
   };
   server.close(closeAndExit);
-  setTimeout(() => {
-    void Promise.allSettled(Array.from(inFlightSettlements)).finally(() => {
-      try {
-        sqliteExecutor.close();
-      } catch {
-        // ignore
-      }
-      process.exit(0);
-    });
-  }, 5000).unref();
+  setTimeout(closeAndExit, 5000).unref();
 }
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

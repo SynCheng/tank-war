@@ -23,6 +23,7 @@ import {
   setForceClassicBoard,
 } from '../game/arena/boardRenderer';
 import { PosterAvatar } from './PosterAvatar';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 const DEFAULT_STATS: ProgressStatsSnapshot = {
   winsTotal: 0,
@@ -47,7 +48,10 @@ interface CollectionModalProps {
  * Interactive maze clarity preview canvas inside Collection -> Boards tab (Section 6.1):
  * Lets players compare all 8 board backgrounds underneath a real sample maze with walls, tanks & projectiles!
  */
-const BoardClarityPreviewCanvas: React.FC<{ boardId: string }> = ({ boardId }) => {
+const BoardClarityPreviewCanvas: React.FC<{ boardId: string; classicOnly: boolean }> = ({
+  boardId,
+  classicOnly,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [imgTick, setImgTick] = useState(0);
 
@@ -124,7 +128,7 @@ const BoardClarityPreviewCanvas: React.FC<{ boardId: string }> = ({ boardId }) =
     ctx.fill();
 
     ctx.restore();
-  }, [boardId, imgTick]);
+  }, [boardId, classicOnly, imgTick]);
 
   return (
     <canvas
@@ -159,6 +163,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [motionOff, setMotionOff] = useState(() => getBoardMotionDisabled());
   const [classicOnly, setClassicOnly] = useState(() => getForceClassicBoard());
+  const modalRef = useModalA11y(open, onClose);
 
   useEffect(() => {
     if (open) {
@@ -211,10 +216,12 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
         setRedeemMsg({ kind: 'ok', text: '搭配已保存并同步，下局直接生效！' });
       } else if (res.conflict) {
         setRedeemMsg({ kind: 'err', text: res.message || '其他设备已更新搭配，已自动刷新' });
-      } else {
-        // Fallback local save if server DB is offline
+      } else if (res.message?.includes('暂未绑定') || res.message?.includes('服务响应异常')) {
+        // Fallback local save ONLY if server DB is offline/unavailable
         onEquippedChanged(activePoster.id, activeBoard.id);
         setRedeemMsg({ kind: 'err', text: res.message || '云端同步暂不可用，已保存在本机' });
+      } else {
+        setRedeemMsg({ kind: 'err', text: res.message || '外观保存失败，请先确认已解锁' });
       }
     } catch {
       onEquippedChanged(activePoster.id, activeBoard.id);
@@ -247,7 +254,15 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
 
   return (
     <div className="cosmetic-modal-backdrop" onClick={onClose}>
-      <div className="collection-modal-sheet" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={modalRef}
+        className="collection-modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="收藏馆 · 海报与棋盘背景"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="cosmetic-modal-head">
           <div>
             <strong style={{ fontSize: 18 }}>收藏馆 · 海报与棋盘背景</strong>
@@ -309,6 +324,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                   <img
                     src={activePoster.imageUrl}
                     alt={activePoster.name}
+                    decoding="async"
                     style={{ objectPosition: `50% ${activePoster.avatarCropY}%` }}
                   />
                   <div className="collection-avatar-inset">
@@ -343,7 +359,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
               </>
             ) : (
               <>
-                <BoardClarityPreviewCanvas boardId={activeBoard.id} />
+                <BoardClarityPreviewCanvas boardId={activeBoard.id} classicOnly={classicOnly} />
                 <div className="collection-meta-box">
                   <strong>{activeBoard.name}</strong>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{activeBoard.subtitle}</div>
@@ -444,8 +460,10 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                     >
                       <div className="quick-picker-thumb poster">
                         <img
-                          src={p.imageUrl}
+                          src={p.thumbUrl || p.imageUrl}
                           alt={p.name}
+                          loading="lazy"
+                          decoding="async"
                           style={{ objectPosition: `50% ${p.avatarCropY}%` }}
                         />
                         {!owned && (
@@ -476,7 +494,12 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                       onClick={() => setSelectedBoardId(b.id)}
                     >
                       <div className="quick-picker-thumb board">
-                        <img src={b.imageUrl} alt={b.name} />
+                        <img
+                          src={b.thumbUrl || b.imageUrl}
+                          alt={b.name}
+                          loading="lazy"
+                          decoding="async"
+                        />
                         {!owned && (
                           <span className="quick-lock-badge">
                             <Lock size={12} />

@@ -240,12 +240,21 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
                     <div
                       key={r.key}
                       className={`round-stat-row ${r.isTeamHeader ? 'team-sub' : ''} ${r.isSelf ? 'self' : ''}`}
+                      role={r.isTeamHeader ? undefined : 'button'}
+                      tabIndex={r.isTeamHeader ? undefined : 0}
+                      aria-expanded={r.isTeamHeader ? undefined : showDetail}
                       onMouseEnter={() => !r.isTeamHeader && setFocusedRowKey(r.key)}
                       onMouseLeave={() => setFocusedRowKey(null)}
                       onClick={() =>
                         !r.isTeamHeader &&
                         setFocusedRowKey((cur) => (cur === r.key ? null : r.key))
                       }
+                      onKeyDown={(e) => {
+                        if (!r.isTeamHeader && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          setFocusedRowKey((cur) => (cur === r.key ? null : r.key));
+                        }
+                      }}
                     >
                       <div className="round-stat-row-top">
                         <span className="round-stat-name" style={{ color: r.isTeamHeader ? r.color : undefined }}>

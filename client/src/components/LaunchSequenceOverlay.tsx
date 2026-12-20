@@ -13,25 +13,31 @@ interface LaunchSequenceOverlayProps {
 export const LaunchSequenceOverlay: React.FC<LaunchSequenceOverlayProps> = ({ room }) => {
   const [progress, setProgress] = useState(0);
   const [stalled, setStalled] = useState(false);
+  const [failedPosters, setFailedPosters] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     const startMs = performance.now();
     const durationMs = Math.max(400, room.phaseEndsAt - Date.now());
+    setStalled(false);
     let raf = 0;
+
+    const stallTimer = window.setTimeout(() => {
+      setStalled(true);
+    }, durationMs + 600);
 
     const tick = (now: number) => {
       const elapsed = now - startMs;
       const pct = Math.min(100, Math.round((elapsed / durationMs) * 100));
       setProgress(pct);
-      if (elapsed > durationMs + 600) {
-        setStalled(true);
-      }
       if (pct < 100) {
         raf = requestAnimationFrame(tick);
       }
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(stallTimer);
+    };
   }, [room.phaseEndsAt]);
 
   const participants = room.players.filter((p) => p.isBot || p.connected);
@@ -63,16 +69,28 @@ export const LaunchSequenceOverlay: React.FC<LaunchSequenceOverlayProps> = ({ ro
                 animationDelay: `${idx * 90}ms`,
               }}
             >
-              <img
-                src={poster.imageUrl}
-                alt={poster.name}
-                style={{
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'cover',
-                  objectPosition: `50% ${poster.avatarCropY}%`,
-                }}
-              />
+              {!failedPosters[p.id] ? (
+                <img
+                  src={poster.thumbUrl || poster.imageUrl}
+                  alt={poster.name}
+                  decoding="async"
+                  onError={() => setFailedPosters((prev) => ({ ...prev, [p.id]: true }))}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    objectPosition: `50% ${poster.avatarCropY}%`,
+                  }}
+                />
+              ) : (
+                <div
+                  className="roster-poster-fallback"
+                  style={{ background: borderColor, width: '100%', height: '100%' }}
+                >
+                  <span>{teamLetter ?? p.name.slice(0, 1)}</span>
+                  <small>{poster.name}</small>
+                </div>
+              )}
               <div className="launch-poster-grad" />
               {teamLetter && (
                 <span className="launch-team-badge" style={{ background: borderColor }}>

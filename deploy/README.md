@@ -10,7 +10,7 @@
 
 ### 1. 首次部署
 
-登录杭州云服务器，确认已安装 `git` 和 `Node.js >= 20`（`node -v`），然后执行：
+登录杭州云服务器，确认已安装 `git` 和 `Node.js >= 22`（`node -v`），然后执行：
 
 ```bash
 git clone https://github.com/SynCheng/tank-war.git /opt/tank-war

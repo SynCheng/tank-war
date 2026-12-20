@@ -18,6 +18,7 @@ import {
   computeBoardViewport,
   drawBoardOuterRimEffects,
   drawStaticBoardBackdrop,
+  getBoardPrefVersion,
 } from '../game/arena/boardRenderer';
 import {
   drawAbsorberWallsOverlay,
@@ -204,6 +205,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     mazeId: number;
     boardId: string;
     imgRev: number;
+    prefVer: number;
     destroyedCount: number;
     dpr: number;
   } | null>(null);
@@ -998,11 +1000,24 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     const prevBulletMap = new Map<number, BattleSnapshot['bullets'][number]>();
     const activeBulletIds = new Set<number>();
     const prevTankMap = new Map<string, TankSnap>();
+    const destroyedWallSet = new Set<string>();
+    const bounceEventByBullet = new Map<number, { x: number; y: number; subT: number }>();
+
+    let disposed = false;
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (disposed) return;
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
         lastFrame = performance.now();
         clearTransientVfx();
+        if (!rafId) {
+          rafId = requestAnimationFrame(render);
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1050,10 +1065,13 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
     };
 
     const render = (now: number) => {
+      rafId = 0;
+      if (disposed || document.hidden) return;
       rafId = requestAnimationFrame(render);
       const rawDtMs = now - lastFrame;
       lastFrame = now;
       if (rawDtMs <= 0) return;
+      if (hitstopUntilRef.current > now) return;
 
       const dtMs = Math.min(50, rawDtMs);
       const dt = dtMs / 1000;
@@ -1208,14 +1226,16 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         shakeY = (Math.random() * 2 - 1) * amp;
       }
 
-      // 1. Rebuild offscreen static board + maze cache only when maze/board/walls/image change
+      // 1. Rebuild offscreen static board + maze cache only when maze/board/walls/image/prefs change
       const activeBoardId = boardIdRef.current;
+      const prefVer = getBoardPrefVersion();
       const cache = mazeCacheRef.current;
       if (
         !cache ||
         cache.mazeId !== snap.mazeId ||
         cache.boardId !== activeBoardId ||
         cache.imgRev !== boardImgRevRef.current ||
+        cache.prefVer !== prefVer ||
         cache.destroyedCount !== snap.destroyedWallIds.length ||
         cache.dpr !== dpr
       ) {
@@ -1259,6 +1279,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
           mazeId: snap.mazeId,
           boardId: activeBoardId,
           imgRev: boardImgRevRef.current,
+          prefVer,
           destroyedCount: snap.destroyedWallIds.length,
           dpr,
         };
@@ -1659,7 +1680,10 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       }
 
       // 5. Intact Maze Walls (drawn above checkpoints/chests using cached Path2D)
-      const destroyedWallSet = new Set(snap.destroyedWallIds);
+      destroyedWallSet.clear();
+      for (let i = 0; i < snap.destroyedWallIds.length; i++) {
+        destroyedWallSet.add(snap.destroyedWallIds[i]);
+      }
       ctx.lineCap = 'square';
       ctx.strokeStyle = '#3A3D42';
       ctx.lineWidth = GAME_CONSTANTS.WALL_THICKNESS;
@@ -1725,7 +1749,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
         ctx.restore();
       }
       // Map sub-tick bounce events from nextSnap for exact wall-kiss piecewise interpolation
-      const bounceEventByBullet = new Map<number, { x: number; y: number; subT: number }>();
+      bounceEventByBullet.clear();
       if (nextSnap.bulletEvents && nextSnap.bulletEvents.length > 0) {
         for (const be of nextSnap.bulletEvents) {
           if (be.kind === 'bounce' && !bounceEventByBullet.has(be.bulletId)) {
@@ -2122,9 +2146,12 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       }
     };
 
-    rafId = requestAnimationFrame(render);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(render);
+    }
     return () => {
-      cancelAnimationFrame(rafId);
+      disposed = true;
+      if (rafId) cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);

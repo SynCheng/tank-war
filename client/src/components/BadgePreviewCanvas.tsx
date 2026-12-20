@@ -28,18 +28,16 @@ function drawArenaBg(ctx: CanvasRenderingContext2D) {
 
   ctx.strokeStyle = 'rgba(58, 61, 66, 0.06)';
   ctx.lineWidth = 1;
+  ctx.beginPath();
   for (let x = 22; x < W; x += 24) {
-    ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, H);
-    ctx.stroke();
   }
   for (let y = 20; y < H; y += 24) {
-    ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(W, y);
-    ctx.stroke();
   }
+  ctx.stroke();
 }
 
 function drawWall(
@@ -1138,6 +1136,16 @@ export const BadgePreviewCanvas: React.FC<BadgePreviewCanvasProps> = ({ badgeId 
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const reducedMotion = Boolean(
+      typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+    );
+    if (reducedMotion) {
+      ctx.clearRect(0, 0, W, H);
+      drawBadgeScene(ctx, badgeId, 0.55);
+      return;
+    }
 
     let rafId = 0;
     const startMs = performance.now();

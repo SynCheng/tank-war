@@ -320,6 +320,7 @@ export class TankClient {
     let openedOnce = false;
     let handshakeConfirmed = false;
     let receivedRoomError = false;
+    let localTimeoutClose = false;
     this.lastServerActivityAt = Date.now();
 
     ws.onopen = () => {
@@ -340,8 +341,9 @@ export class TankClient {
           this.ws === ws &&
           (typeof document === 'undefined' || document.visibilityState === 'visible')
         ) {
+          localTimeoutClose = true;
           try {
-            ws.close(WS_CLOSE_CODES.IDLE_TIMEOUT, 'Handshake timeout');
+            ws.close(WS_CLOSE_CODES.NORMAL, 'Client handshake timeout');
           } catch {
             // ignore
           }
@@ -353,8 +355,9 @@ export class TankClient {
         const isVisible =
           typeof document === 'undefined' || document.visibilityState === 'visible';
         if (isVisible && Date.now() - this.lastServerActivityAt > LIVENESS_TIMEOUT_MS) {
+          localTimeoutClose = true;
           try {
-            ws.close(WS_CLOSE_CODES.IDLE_TIMEOUT, 'Liveness timeout');
+            ws.close(WS_CLOSE_CODES.NORMAL, 'Client liveness timeout');
           } catch {
             // ignore
           }
@@ -435,10 +438,11 @@ export class TankClient {
       }
 
       if (
-        event.code === WS_CLOSE_CODES.ROOM_NOT_FOUND ||
-        event.code === WS_CLOSE_CODES.IDLE_TIMEOUT ||
-        event.code === WS_CLOSE_CODES.INVALID_ROOM_CODE ||
-        event.code === WS_CLOSE_CODES.SESSION_REPLACED
+        !localTimeoutClose &&
+        (event.code === WS_CLOSE_CODES.ROOM_NOT_FOUND ||
+          event.code === WS_CLOSE_CODES.IDLE_TIMEOUT ||
+          event.code === WS_CLOSE_CODES.INVALID_ROOM_CODE ||
+          event.code === WS_CLOSE_CODES.SESSION_REPLACED)
       ) {
         if (event.code === WS_CLOSE_CODES.SESSION_REPLACED) {
           this.listeners.onError?.('当前席位已在新标签页或设备重连，本窗口已断开');

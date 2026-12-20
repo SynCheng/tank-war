@@ -2079,7 +2079,8 @@ export class BattleSimulation {
         } else if (visibleEnemies.length > 0) {
           let bestEnemyEta = Infinity;
           for (const e of visibleEnemies) {
-            const eEta = dist(e.x, e.y, cp.x, cp.y) / Math.max(40, e.stats.moveSpeed);
+            // Use public baseline speed (strictly zero fog-of-war leak of enemy Mobility level)
+            const eEta = dist(e.x, e.y, cp.x, cp.y) / Math.max(40, GAME_CONSTANTS.BASE_SPEED);
             if (eEta < bestEnemyEta) bestEnemyEta = eEta;
           }
           const deltaEta = selfEta - bestEnemyEta;

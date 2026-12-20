@@ -26,7 +26,8 @@ function formatClock(sec: number): string {
  * Displays Round · Phase · MM:SS, 1-line nearest upcoming event, and deduplicated 3-2-1 metallic bell.
  */
 export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) => {
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const computeSecs = () => Math.ceil(Math.max(0, room.phaseEndsAt - Date.now()) / 1000);
+  const [secsLeft, setSecsLeft] = useState<number>(computeSecs);
   const [muted, setMuted] = useState(() => sfx.isMuted());
   const [hornMuted, setHornMuted] = useState(() => sfx.isHornMuted());
   const [bellVol, setBellVol] = useState(() => sfx.getBellVolume());
@@ -37,6 +38,34 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
   const rungKeysRef = useRef<Set<string>>(new Set());
   const prevSecRef = useRef<number | null>(null);
   const wasHiddenRef = useRef(false);
+  const audioMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return sfx.subscribe(() => {
+      setMuted(sfx.isMuted());
+      setHornMuted(sfx.isHornMuted());
+      setBellVol(sfx.getBellVolume());
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!audioMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (audioMenuWrapRef.current && !audioMenuWrapRef.current.contains(e.target as Node)) {
+        setAudioMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAudioMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [audioMenuOpen]);
 
   useEffect(() => {
     const onVis = () => {
@@ -45,12 +74,19 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
       }
     };
     document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 120);
+    const updateClock = () => {
+      const next = Math.ceil(Math.max(0, room.phaseEndsAt - Date.now()) / 1000);
+      setSecsLeft((cur) => (cur === next ? cur : next));
+    };
+    updateClock();
+    const id = window.setInterval(updateClock, 200);
     return () => window.clearInterval(id);
   }, [room.phase, room.phaseEndsAt, room.round]);
 
@@ -60,13 +96,11 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
     setPulseSec(null);
   }, [room.matchId, room.round, room.phase]);
 
-  const rawLeftMs = Math.max(0, room.phaseEndsAt - nowMs);
-  const secsLeft = Math.ceil(rawLeftMs / 1000);
-
   // 3-2-1 Prep Bell Trigger (Section 3.1)
   useEffect(() => {
     if (room.phase !== 'prep') return;
 
+    const rawLeftMs = Math.max(0, room.phaseEndsAt - Date.now());
     const keyPrefix = `${room.matchId ?? room.roomCode}:${room.round}`;
     if (wasHiddenRef.current) {
       // Returning from background tab: sync without catching up missed bells
@@ -89,13 +123,14 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
           sfx.playPrepBell(secsLeft);
         }
         setPulseSec(secsLeft);
-        window.setTimeout(() => {
+        if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+        pulseTimerRef.current = window.setTimeout(() => {
           setPulseSec((cur) => (cur === secsLeft ? null : cur));
         }, 420);
       }
     }
     prevSecRef.current = secsLeft;
-  }, [room.phase, room.matchId, room.roomCode, room.round, secsLeft, rawLeftMs]);
+  }, [room.phase, room.matchId, room.roomCode, room.round, room.phaseEndsAt, secsLeft]);
 
   const poisonActive = Boolean(room.phase === 'battle' && battleSnap?.poison?.active);
 
@@ -206,13 +241,14 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
       </div>
 
       <div className="match-topbar-right">
-        <div style={{ position: 'relative' }}>
+        <div ref={audioMenuWrapRef} style={{ position: 'relative' }}>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => setAudioMenuOpen((v) => !v)}
-            title="音效与倒计时钟声设置"
+            title="音效与倒计时钟声设置 (M 静音)"
             aria-label="音效与倒计时钟声设置"
+            aria-expanded={audioMenuOpen}
           >
             {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
           </button>

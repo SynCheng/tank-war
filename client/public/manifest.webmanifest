@@ -1,0 +1,24 @@
+{
+  "name": "Tank War · 策略自走棋坦克大战",
+  "short_name": "Tank War",
+  "description": "10 维构筑 × 30 枚质变徽章 × 2D 跳弹迷宫实时自走棋策略对战游戏",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F4F3EE",
+  "theme_color": "#F4F3EE",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

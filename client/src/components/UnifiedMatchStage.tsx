@@ -33,6 +33,7 @@ import { PrepMapCanvas } from './PrepMapCanvas';
 import { PrepView, type OpponentWatchNote } from './PrepView';
 import { RoundStatsDrawer } from './RoundStatsDrawer';
 import { RoundSummaryView } from './RoundSummaryView';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface UnifiedMatchStageProps {
   room: RoomStatePayload;
@@ -92,8 +93,16 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
   const [mobilePane, setMobilePane] = useState<'prep' | 'rank'>('prep');
   const [lastRoundModalOpen, setLastRoundModalOpen] = useState(false);
   const [showPerf, setShowPerf] = useState(false);
+  const [, setPerfTick] = useState(0);
   const [previewAfterSpend, setPreviewAfterSpend] = useState<number | null>(null);
   const lastHonkClickRef = useRef<number>(0);
+  const lastRoundModalRef = useModalA11y(lastRoundModalOpen, () => setLastRoundModalOpen(false));
+
+  useEffect(() => {
+    if (!showPerf || room.phase !== 'battle') return;
+    const id = window.setInterval(() => setPerfTick((n) => n + 1), 500);
+    return () => window.clearInterval(id);
+  }, [showPerf, room.phase]);
 
   const perfRef = useRef<BattlePerfStats>({
     fps: 60,
@@ -448,7 +457,15 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
       {/* Previous Round Details & 3-Second Highlight Replay Modal (accessible across next prep, auto-closes on battle) */}
       {lastRoundModalOpen && room.lastRoundSummary && (
         <div className="cosmetic-modal-backdrop" onClick={() => setLastRoundModalOpen(false)}>
-          <div className="last-round-modal-sheet" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={lastRoundModalRef}
+            className="last-round-modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`第 ${room.lastRoundSummary.round} 回合详细战报与高光回看`}
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="last-round-modal-head">
               <strong>第 {room.lastRoundSummary.round} 回合详细战报与高光回看（顶栏计时继续）</strong>
               <button

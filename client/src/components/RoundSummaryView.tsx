@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BADGE_BY_ID, GAME_CONSTANTS, type KillCause, type RoomStatePayload } from '@tank-war/shared';
+import { BADGE_BY_ID, GAME_CONSTANTS, type KillCause, PACE_PRESETS, type RoomStatePayload } from '@tank-war/shared';
 
 const DEATH_CAUSE_LABELS: Record<KillCause, string> = {
   direct: '被直射炮弹击毁',
@@ -74,13 +74,19 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
   onFastForwardBots,
 }) => {
   const summary = room.lastRoundSummary;
-  const [impacted, setImpacted] = useState(false);
-  const [stampReady, setStampReady] = useState(false);
-  const [rollProgress, setRollProgress] = useState(0);
+  const [impacted, setImpacted] = useState(Boolean(historicalMode));
+  const [stampReady, setStampReady] = useState(Boolean(historicalMode));
+  const [rollProgress, setRollProgress] = useState(historicalMode ? 1 : 0);
 
-  // Two-stage fighting-game style HP deduction timeline
+  // Two-stage fighting-game style HP deduction timeline (skipped in historical replay modal)
   useEffect(() => {
     if (!summary) return;
+    if (historicalMode) {
+      setImpacted(true);
+      setStampReady(true);
+      setRollProgress(1);
+      return;
+    }
     setImpacted(false);
     setStampReady(false);
     setRollProgress(0);
@@ -115,7 +121,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
       window.clearTimeout(stampTimer);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [summary?.round]);
+  }, [summary?.round, historicalMode]);
 
   const self = room.players.find((p) => p.id === room.selfId);
   const selfKey =
@@ -613,13 +619,17 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
             </thead>
             <tbody>
               {summary.placements.map((p) => {
+                const maxHp = room.config.mutators?.includes('one_life')
+                  ? 1
+                  : (PACE_PRESETS[room.config.pace ?? 'classic']?.commanderStartHp ??
+                      GAME_CONSTANTS.COMMANDER_START_HP);
                 const prevHp =
                   typeof p.previousHp === 'number'
                     ? p.previousHp
-                    : Math.min(GAME_CONSTANTS.COMMANDER_START_HP, p.remainingHp + p.hpLost);
+                    : Math.min(maxHp, p.remainingHp + p.hpLost);
                 const actualLoss = Math.max(0, prevHp - p.remainingHp);
-                const barPct = impacted ? p.remainingHp : prevHp;
-                const trailPct = impacted ? p.remainingHp : prevHp;
+                const barPct = ((impacted ? p.remainingHp : prevHp) / Math.max(1, maxHp)) * 100;
+                const trailPct = ((impacted ? p.remainingHp : prevHp) / Math.max(1, maxHp)) * 100;
                 const shownHp = impacted
                   ? Math.round(prevHp + (p.remainingHp - prevHp) * rollProgress)
                   : prevHp;

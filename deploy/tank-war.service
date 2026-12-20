@@ -15,6 +15,7 @@ User=root
 WorkingDirectory=/opt/tank-war
 Environment=NODE_ENV=production
 Environment=PORT=3001
+EnvironmentFile=-/etc/tank-war.env
 ExecStart=/usr/bin/env node /opt/tank-war/server/dist/index.js
 Restart=always
 RestartSec=3

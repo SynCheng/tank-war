@@ -219,13 +219,32 @@ const AutoBattleMiniDemo: React.FC<{
       ctx.fill();
       ctx.restore();
 
-      if (playing && !reducedMotion) {
+      if (playing && !reducedMotion && !document.hidden) {
         rafId = requestAnimationFrame(draw);
+      } else {
+        rafId = 0;
       }
     };
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (playing && !reducedMotion && !rafId) {
+        rafId = requestAnimationFrame(draw);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(draw);
+    }
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [playing, showRetreatPreview, seed]);
 
   return (

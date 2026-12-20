@@ -89,6 +89,8 @@ export interface AccountServiceOptions {
   redeemCodeSha256?: string;
   mailer: Mailer;
   now?: () => number;
+  /** Skip per-instance DDL/PRAGMA checks when schema is already verified in this isolate/deploy */
+  skipEnsureSchema?: boolean;
   /** Overrideable catalog for testing future cosmetic additions + re-redeem */
   getCatalog?: () => { posterIds: string[]; boardIds: string[] };
 }
@@ -118,6 +120,7 @@ function isValidEmail(raw: string): boolean {
 
 export class AccountService {
   private initialized = false;
+  private pruneCounter = 0;
   private readonly now: () => number;
   private readonly getCatalog: () => { posterIds: string[]; boardIds: string[] };
 
@@ -125,6 +128,7 @@ export class AccountService {
     private readonly db: SqlExecutor,
     private readonly opts: AccountServiceOptions,
   ) {
+    this.initialized = Boolean(opts.skipEnsureSchema);
     this.now = opts.now ?? (() => Date.now());
     this.getCatalog =
       opts.getCatalog ??
@@ -190,25 +194,42 @@ export class AccountService {
     return results;
   }
 
+  private async maybePruneExpired(): Promise<void> {
+    this.pruneCounter++;
+    if (this.pruneCounter % 64 !== 0) return;
+    const now = this.now();
+    try {
+      await this.runBatch([
+        { sql: 'DELETE FROM rate_limits WHERE reset_at <= ?', params: [now] },
+        {
+          sql: 'DELETE FROM email_tokens WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)',
+          params: [now, now - 24 * 3600 * 1000],
+        },
+        {
+          sql: 'DELETE FROM sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)',
+          params: [now, now - 7 * 24 * 3600 * 1000],
+        },
+      ]);
+    } catch {
+      // Best-effort housekeeping; never fail caller path
+    }
+  }
+
   private async checkRateLimit(bucketKey: string, maxHits: number, windowMs: number): Promise<boolean> {
     await this.ensureSchema();
+    void this.maybePruneExpired();
     const now = this.now();
     const nextReset = now + windowMs;
-    return this.runTx(async () => {
-      await this.db.run(
-        `INSERT INTO rate_limits (bucket_key, count, reset_at)
-         VALUES (?, 1, ?)
-         ON CONFLICT(bucket_key) DO UPDATE SET
-           count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
-           reset_at = CASE WHEN rate_limits.reset_at <= ? THEN ? ELSE rate_limits.reset_at END`,
-        [bucketKey, nextReset, now, now, nextReset],
-      );
-      const row = await this.db.first<{ count: number }>(
-        'SELECT count FROM rate_limits WHERE bucket_key = ?',
-        [bucketKey],
-      );
-      return (row?.count ?? 1) <= maxHits;
-    });
+    const row = await this.db.first<{ count: number }>(
+      `INSERT INTO rate_limits (bucket_key, count, reset_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET
+         count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+         reset_at = CASE WHEN rate_limits.reset_at <= ? THEN ? ELSE rate_limits.reset_at END
+       RETURNING count`,
+      [bucketKey, nextReset, now, now, nextReset],
+    );
+    return (row?.count ?? 1) <= maxHits;
   }
 
   private async checkPasswordAuthRateLimit(ipKey: string, normUser: string): Promise<boolean> {
@@ -240,13 +261,13 @@ export class AccountService {
     return sess?.profile_id ?? null;
   }
 
-  private async createSession(
+  private async buildCreateSessionStatement(
     profileId: string,
     accountId: string | null,
     kind: 'guest' | 'auth',
     rememberMe: boolean,
-  ): Promise<IssuedSessionCookie> {
-    const now = this.now();
+    now: number,
+  ): Promise<{ stmt: SqlBatchStatement; session: IssuedSessionCookie }> {
     const token = generateRandomToken(32);
     const tokenHash = await sha256Hex(token);
     const ttlMs =
@@ -255,15 +276,17 @@ export class AccountService {
         : rememberMe
           ? AUTH_SESSION_REMEMBER_TTL_MS
           : AUTH_SESSION_SHORT_TTL_MS;
-    await this.db.run(
-      `INSERT INTO sessions (id, token_hash, profile_id, account_id, kind, remember_me, expires_at, revoked_at, created_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-      [generateUuid(), tokenHash, profileId, accountId, kind, rememberMe ? 1 : 0, now + ttlMs, now, now],
-    );
     return {
-      token,
-      kind,
-      maxAgeSec: kind === 'auth' && !rememberMe ? undefined : Math.floor(ttlMs / 1000),
+      stmt: {
+        sql: `INSERT INTO sessions (id, token_hash, profile_id, account_id, kind, remember_me, expires_at, revoked_at, created_at, last_seen_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        params: [generateUuid(), tokenHash, profileId, accountId, kind, rememberMe ? 1 : 0, now + ttlMs, now, now],
+      },
+      session: {
+        token,
+        kind,
+        maxAgeSec: kind === 'auth' && !rememberMe ? undefined : Math.floor(ttlMs / 1000),
+      },
     };
   }
 
@@ -272,20 +295,29 @@ export class AccountService {
     const now = this.now();
     const profileId = generateUuid();
     const safeName = (displayName?.trim() || '指挥官').slice(0, 14);
-    await this.db.run(
-      `INSERT INTO profiles (id, kind, display_name, equipped_poster_id, equipped_board_id, profile_version, wins_total, round_wins_total, captures_total, merged_into_profile_id, created_at, updated_at)
-       VALUES (?, 'guest', ?, ?, ?, 1, 0, 0, 0, NULL, ?, ?)`,
-      [profileId, safeName, DEFAULT_POSTER_ID, DEFAULT_BOARD_ID, now, now],
+    const { stmt: sessionStmt, session } = await this.buildCreateSessionStatement(
+      profileId,
+      null,
+      'guest',
+      true,
+      now,
     );
-    await this.db.run(
-      `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'poster', ?, 'default', ?)`,
-      [profileId, DEFAULT_POSTER_ID, now],
-    );
-    await this.db.run(
-      `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'board', ?, 'default', ?)`,
-      [profileId, DEFAULT_BOARD_ID, now],
-    );
-    const session = await this.createSession(profileId, null, 'guest', true);
+    await this.runBatch([
+      {
+        sql: `INSERT INTO profiles (id, kind, display_name, equipped_poster_id, equipped_board_id, profile_version, wins_total, round_wins_total, captures_total, merged_into_profile_id, created_at, updated_at)
+              VALUES (?, 'guest', ?, ?, ?, 1, 0, 0, 0, NULL, ?, ?)`,
+        params: [profileId, safeName, DEFAULT_POSTER_ID, DEFAULT_BOARD_ID, now, now],
+      },
+      {
+        sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'poster', ?, 'default', ?)`,
+        params: [profileId, DEFAULT_POSTER_ID, now],
+      },
+      {
+        sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'board', ?, 'default', ?)`,
+        params: [profileId, DEFAULT_BOARD_ID, now],
+      },
+      sessionStmt,
+    ]);
     return { profileId, session };
   }
 
@@ -454,56 +486,71 @@ export class AccountService {
           throw new Error('USERNAME_CONFLICT');
         }
 
-        let pid: string | null = null;
+        let upgradingGuestProf: ProfileRow | null = null;
         if (currentSess && currentSess.kind === 'guest') {
           const prof = await this.db.first<ProfileRow>('SELECT * FROM profiles WHERE id = ?', [
             currentSess.profile_id,
           ]);
           if (prof && prof.kind === 'guest' && !prof.merged_into_profile_id) {
-            const safeDisplay = params.displayName?.trim()
-              ? params.displayName.trim().slice(0, 14)
-              : prof.display_name;
-            const claimed = await this.db.run(
-              `UPDATE profiles
-               SET kind = 'registered', display_name = ?, updated_at = ?
-               WHERE id = ? AND kind = 'guest' AND merged_into_profile_id IS NULL`,
-              [safeDisplay, now, prof.id],
-            );
-            if (claimed.changes === 1) {
-              pid = prof.id;
-            }
+            upgradingGuestProf = prof;
           }
         }
 
-        if (!pid) {
-          pid = generateUuid();
-          const safeName = (params.displayName?.trim() || '指挥官').slice(0, 14);
-          await this.db.run(
-            `INSERT INTO profiles (id, kind, display_name, equipped_poster_id, equipped_board_id, profile_version, wins_total, round_wins_total, captures_total, merged_into_profile_id, created_at, updated_at)
-             VALUES (?, 'registered', ?, ?, ?, 1, 0, 0, 0, NULL, ?, ?)`,
-            [pid, safeName, DEFAULT_POSTER_ID, DEFAULT_BOARD_ID, now, now],
-          );
-          await this.db.run(
-            `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'poster', ?, 'default', ?)`,
-            [pid, DEFAULT_POSTER_ID, now],
-          );
-          await this.db.run(
-            `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'board', ?, 'default', ?)`,
-            [pid, DEFAULT_BOARD_ID, now],
-          );
-        }
-
-        await this.db.run(
-          `INSERT INTO accounts (id, profile_id, username_norm, username_display, password_hash, email_norm, email_verified, pending_email_norm, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?)`,
-          [accountId, pid, usernameNorm, params.username.trim(), passwordHash, now, now],
+        const pid = upgradingGuestProf ? upgradingGuestProf.id : generateUuid();
+        const { stmt: sessionStmt, session } = await this.buildCreateSessionStatement(
+          pid,
+          accountId,
+          'auth',
+          params.rememberMe !== false,
+          now,
         );
+        const stmts: SqlBatchStatement[] = [];
 
-        if (currentSess) {
-          await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
+        if (upgradingGuestProf) {
+          const safeDisplay = params.displayName?.trim()
+            ? params.displayName.trim().slice(0, 14)
+            : upgradingGuestProf.display_name;
+          stmts.push({
+            sql: `UPDATE profiles
+                  SET kind = 'registered', display_name = ?, updated_at = ?
+                  WHERE id = ? AND kind = 'guest' AND merged_into_profile_id IS NULL`,
+            params: [safeDisplay, now, pid],
+          });
+        } else {
+          const safeName = (params.displayName?.trim() || '指挥官').slice(0, 14);
+          stmts.push(
+            {
+              sql: `INSERT INTO profiles (id, kind, display_name, equipped_poster_id, equipped_board_id, profile_version, wins_total, round_wins_total, captures_total, merged_into_profile_id, created_at, updated_at)
+                    VALUES (?, 'registered', ?, ?, ?, 1, 0, 0, 0, NULL, ?, ?)`,
+              params: [pid, safeName, DEFAULT_POSTER_ID, DEFAULT_BOARD_ID, now, now],
+            },
+            {
+              sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'poster', ?, 'default', ?)`,
+              params: [pid, DEFAULT_POSTER_ID, now],
+            },
+            {
+              sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at) VALUES (?, 'board', ?, 'default', ?)`,
+              params: [pid, DEFAULT_BOARD_ID, now],
+            },
+          );
         }
-        const sess = await this.createSession(pid, accountId, 'auth', params.rememberMe !== false);
-        return { profileId: pid, newSession: sess };
+
+        // Atomic single-batch commit (rolls back profiles.kind update on D1 & SQLite if username/profile_id collides!)
+        stmts.push({
+          sql: `INSERT INTO accounts (id, profile_id, username_norm, username_display, password_hash, email_norm, email_verified, pending_email_norm, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?)`,
+          params: [accountId, pid, usernameNorm, params.username.trim(), passwordHash, now, now],
+        });
+        if (currentSess) {
+          stmts.push({
+            sql: 'UPDATE sessions SET revoked_at = ? WHERE id = ?',
+            params: [now, currentSess.id],
+          });
+        }
+        stmts.push(sessionStmt);
+
+        await this.runBatch(stmts);
+        return { profileId: pid, newSession: session };
       });
 
       const profile = await this.loadProfilePayload(profileId);
@@ -610,15 +657,22 @@ export class AccountService {
     // No guest or blank guest -> sign in directly without confirmation modal
     if (!guestPayload || this.isBlankGuest(guestPayload)) {
       const now = this.now();
-      if (currentSess) {
-        await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
-      }
-      const newSess = await this.createSession(
+      const { stmt: sessionStmt, session: newSess } = await this.buildCreateSessionStatement(
         acc.profile_id,
         acc.id,
         'auth',
         params.rememberMe !== false,
+        now,
       );
+      const stmts: SqlBatchStatement[] = [];
+      if (currentSess) {
+        stmts.push({
+          sql: 'UPDATE sessions SET revoked_at = ? WHERE id = ?',
+          params: [now, currentSess.id],
+        });
+      }
+      stmts.push(sessionStmt);
+      await this.runBatch(stmts);
       return {
         body: {
           ok: true,
@@ -686,57 +740,86 @@ export class AccountService {
 
     const now = this.now();
     const currentSess = await this.resolveSession(params.sessionToken);
+    const { stmt: sessionStmt, session: issued } = await this.buildCreateSessionStatement(
+      acc.profile_id,
+      acc.id,
+      'auth',
+      params.rememberMe !== false,
+      now,
+    );
 
     const { mergedPosters, mergedBoards, newSess } = await this.runTx(async () => {
       const posters: string[] = [];
       const boards: string[] = [];
 
       if (currentSess && currentSess.kind === 'guest') {
-        // Atomic ownership claim (S4): at most ONE concurrent login-confirm can claim a guest profile
-        const claim = await this.db.run(
-          `UPDATE profiles
-           SET merged_into_profile_id = ?, updated_at = ?
-           WHERE id = ? AND kind = 'guest' AND merged_into_profile_id IS NULL`,
-          [acc.profile_id, now, currentSess.profile_id],
+        const guestItems = await this.db.all<{ item_type: string; item_id: string }>(
+          'SELECT item_type, item_id FROM profile_cosmetics WHERE profile_id = ?',
+          [currentSess.profile_id],
         );
-        if (claim.changes === 1) {
-          const guestItems = await this.db.all<{ item_type: string; item_id: string }>(
-            'SELECT item_type, item_id FROM profile_cosmetics WHERE profile_id = ?',
-            [currentSess.profile_id],
-          );
-          for (const item of guestItems) {
-            const ins = await this.db.run(
-              `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-               VALUES (?, ?, ?, 'guest_merge', ?)`,
-              [acc.profile_id, item.item_type, item.item_id, now],
-            );
-            if (ins.changes > 0) {
+        const targetItems = await this.db.all<{ item_type: string; item_id: string }>(
+          'SELECT item_type, item_id FROM profile_cosmetics WHERE profile_id = ?',
+          [acc.profile_id],
+        );
+        const targetKeys = new Set(targetItems.map((i) => `${i.item_type}:${i.item_id}`));
+        const itemsToCopy = guestItems.filter((i) => !targetKeys.has(`${i.item_type}:${i.item_id}`));
+
+        // Atomic single-batch guest claim + cosmetic copy + session rotation (S4 + D1 parity)
+        const stmts: SqlBatchStatement[] = [
+          {
+            sql: `UPDATE profiles
+                  SET merged_into_profile_id = ?, updated_at = ?
+                  WHERE id = ? AND kind = 'guest' AND merged_into_profile_id IS NULL`,
+            params: [acc.profile_id, now, currentSess.profile_id],
+          },
+        ];
+        const copyStartIdx = stmts.length;
+        for (const item of itemsToCopy) {
+          stmts.push({
+            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+                  SELECT ?, ?, ?, 'guest_merge', ?
+                  WHERE EXISTS (SELECT 1 FROM profiles WHERE id = ? AND merged_into_profile_id = ?)`,
+            params: [acc.profile_id, item.item_type, item.item_id, now, currentSess.profile_id, acc.profile_id],
+          });
+        }
+        stmts.push({
+          sql: `UPDATE sessions SET revoked_at = ?
+                WHERE profile_id = ?
+                  AND EXISTS (SELECT 1 FROM profiles WHERE id = ? AND merged_into_profile_id = ?)`,
+          params: [now, currentSess.profile_id, currentSess.profile_id, acc.profile_id],
+        });
+        if (itemsToCopy.length > 0) {
+          stmts.push({
+            sql: `UPDATE profiles SET profile_version = profile_version + 1, updated_at = ?
+                  WHERE id = ?
+                    AND EXISTS (SELECT 1 FROM profiles WHERE id = ? AND merged_into_profile_id = ?)`,
+            params: [now, acc.profile_id, currentSess.profile_id, acc.profile_id],
+          });
+        }
+        stmts.push(sessionStmt);
+
+        const results = await this.runBatch(stmts);
+        if (results[0]?.changes === 1) {
+          for (let i = 0; i < itemsToCopy.length; i++) {
+            if ((results[copyStartIdx + i]?.changes ?? 0) > 0) {
+              const item = itemsToCopy[i];
               if (item.item_type === 'poster') posters.push(item.item_id);
               else if (item.item_type === 'board') boards.push(item.item_id);
             }
           }
-          await this.db.run('UPDATE sessions SET revoked_at = ? WHERE profile_id = ?', [
-            now,
-            currentSess.profile_id,
-          ]);
         }
-      } else if (currentSess) {
-        await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [now, currentSess.id]);
+      } else {
+        const stmts: SqlBatchStatement[] = [];
+        if (currentSess) {
+          stmts.push({
+            sql: 'UPDATE sessions SET revoked_at = ? WHERE id = ?',
+            params: [now, currentSess.id],
+          });
+        }
+        stmts.push(sessionStmt);
+        await this.runBatch(stmts);
       }
 
-      if (posters.length > 0 || boards.length > 0) {
-        await this.db.run(
-          'UPDATE profiles SET profile_version = profile_version + 1, updated_at = ? WHERE id = ?',
-          [now, acc.profile_id],
-        );
-      }
-
-      const issued = await this.createSession(
-        acc.profile_id,
-        acc.id,
-        'auth',
-        params.rememberMe !== false,
-      );
       return { mergedPosters: posters, mergedBoards: boards, newSess: issued };
     });
 
@@ -798,15 +881,24 @@ export class AccountService {
 
     const now = this.now();
     const nextHash = await hashPassword(params.newPassword);
-    const rotated = await this.runTx(async () => {
-      await this.db.run('UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?', [
-        nextHash,
-        now,
-        acc.id,
-      ]);
-      await this.db.run('UPDATE sessions SET revoked_at = ? WHERE account_id = ?', [now, acc.id]);
-      return this.createSession(acc.profile_id, acc.id, 'auth', sess.remember_me === 1);
-    });
+    const { stmt: sessionStmt, session: rotated } = await this.buildCreateSessionStatement(
+      acc.profile_id,
+      acc.id,
+      'auth',
+      sess.remember_me === 1,
+      now,
+    );
+    await this.runBatch([
+      {
+        sql: 'UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?',
+        params: [nextHash, now, acc.id],
+      },
+      {
+        sql: 'UPDATE sessions SET revoked_at = ? WHERE account_id = ?',
+        params: [now, acc.id],
+      },
+      sessionStmt,
+    ]);
     return {
       body: { ok: true, message: '密码已更新，其他设备已退出登录' },
       setSession: rotated,
@@ -854,22 +946,21 @@ export class AccountService {
     const rawVerifyToken = generateRandomToken(24);
     const tokenHash = await sha256Hex(rawVerifyToken);
 
-    await this.runTx(async () => {
-      // Keep existing verified email intact until new email completes verification; revoke prior unused verify tokens
-      await this.db.run(
-        `UPDATE email_tokens SET used_at = ? WHERE account_id = ? AND purpose = 'verify_email' AND used_at IS NULL`,
-        [now, acc.id],
-      );
-      await this.db.run(
-        'UPDATE accounts SET pending_email_norm = ?, updated_at = ? WHERE id = ?',
-        [targetEmail, now, acc.id],
-      );
-      await this.db.run(
-        `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
-         VALUES (?, ?, 'verify_email', ?, ?, NULL, ?)`,
-        [tokenHash, acc.id, targetEmail, now + EMAIL_TOKEN_TTL_MS, now],
-      );
-    });
+    await this.runBatch([
+      {
+        sql: `UPDATE email_tokens SET used_at = ? WHERE account_id = ? AND purpose = 'verify_email' AND used_at IS NULL`,
+        params: [now, acc.id],
+      },
+      {
+        sql: 'UPDATE accounts SET pending_email_norm = ?, updated_at = ? WHERE id = ?',
+        params: [targetEmail, now, acc.id],
+      },
+      {
+        sql: `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
+              VALUES (?, ?, 'verify_email', ?, ?, NULL, ?)`,
+        params: [tokenHash, acc.id, targetEmail, now + EMAIL_TOKEN_TTL_MS, now],
+      },
+    ]);
 
     const verifyUrl = `${params.originUrl.replace(/\/+$/, '')}/?verify_email=${rawVerifyToken}`;
     const mailRes = await this.opts.mailer.sendVerificationEmail(
@@ -907,32 +998,31 @@ export class AccountService {
     const now = this.now();
 
     const outcome = await this.runTx(async (): Promise<'ok' | 'invalid' | 'stale_email'> => {
-      // Atomic single-use consumption (S5): at most 1 concurrent request succeeds
-      const consumed = await this.db.run(
-        `UPDATE email_tokens
-         SET used_at = ?
-         WHERE token_hash = ? AND purpose = 'verify_email' AND used_at IS NULL AND expires_at > ?`,
-        [now, tokenHash, now],
-      );
-      if (consumed.changes !== 1) {
-        return 'invalid';
-      }
       const row = await this.db.first<{ account_id: string; target_email: string }>(
-        'SELECT account_id, target_email FROM email_tokens WHERE token_hash = ?',
-        [tokenHash],
+        `SELECT account_id, target_email FROM email_tokens
+         WHERE token_hash = ? AND purpose = 'verify_email' AND used_at IS NULL AND expires_at > ?`,
+        [tokenHash, now],
       );
       if (!row) return 'invalid';
 
-      // Guard against stale verification links overwriting a newer pending email (S5)
-      const accUpdated = await this.db.run(
-        `UPDATE accounts
-         SET email_norm = ?, email_verified = 1, pending_email_norm = NULL, updated_at = ?
-         WHERE id = ? AND pending_email_norm = ?`,
-        [row.target_email, now, row.account_id, row.target_email],
-      );
-      if (accUpdated.changes !== 1) {
-        return 'stale_email';
-      }
+      // Atomic single-batch consume + account update (D1 & SQLite parity)
+      const [consumed, accUpdated] = await this.runBatch([
+        {
+          sql: `UPDATE email_tokens
+                SET used_at = ?
+                WHERE token_hash = ? AND purpose = 'verify_email' AND used_at IS NULL AND expires_at > ?`,
+          params: [now, tokenHash, now],
+        },
+        {
+          sql: `UPDATE accounts
+                SET email_norm = ?, email_verified = 1, pending_email_norm = NULL, updated_at = ?
+                WHERE id = ? AND pending_email_norm = ?
+                  AND EXISTS (SELECT 1 FROM email_tokens WHERE token_hash = ? AND used_at = ?)`,
+          params: [row.target_email, now, row.account_id, row.target_email, tokenHash, now],
+        },
+      ]);
+      if ((consumed?.changes ?? 0) !== 1) return 'invalid';
+      if ((accUpdated?.changes ?? 0) !== 1) return 'stale_email';
       return 'ok';
     });
 
@@ -980,18 +1070,17 @@ export class AccountService {
     const now = this.now();
     const rawResetToken = generateRandomToken(24);
     const tokenHash = await sha256Hex(rawResetToken);
-    await this.runTx(async () => {
-      // Revoke any prior unused password-reset tokens for this account
-      await this.db.run(
-        `UPDATE email_tokens SET used_at = ? WHERE account_id = ? AND purpose = 'reset_password' AND used_at IS NULL`,
-        [now, acc.id],
-      );
-      await this.db.run(
-        `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
-         VALUES (?, ?, 'reset_password', ?, ?, NULL, ?)`,
-        [tokenHash, acc.id, acc.email_norm, now + EMAIL_TOKEN_TTL_MS, now],
-      );
-    });
+    await this.runBatch([
+      {
+        sql: `UPDATE email_tokens SET used_at = ? WHERE account_id = ? AND purpose = 'reset_password' AND used_at IS NULL`,
+        params: [now, acc.id],
+      },
+      {
+        sql: `INSERT INTO email_tokens (token_hash, account_id, purpose, target_email, expires_at, used_at, created_at)
+              VALUES (?, ?, 'reset_password', ?, ?, NULL, ?)`,
+        params: [tokenHash, acc.id, acc.email_norm, now + EMAIL_TOKEN_TTL_MS, now],
+      },
+    ]);
     const resetUrl = `${params.originUrl.replace(/\/+$/, '')}/?reset_token=${rawResetToken}`;
     const mailRes = await this.opts.mailer.sendPasswordResetEmail(
       acc.email_norm,
@@ -1021,30 +1110,35 @@ export class AccountService {
     const now = this.now();
 
     const applied = await this.runTx(async (): Promise<boolean> => {
-      // Atomic single-use token claim (S5): among N concurrent calls, at most 1 sees changes === 1
-      const consumed = await this.db.run(
-        `UPDATE email_tokens
-         SET used_at = ?
-         WHERE token_hash = ? AND purpose = 'reset_password' AND used_at IS NULL AND expires_at > ?`,
-        [now, tokenHash, now],
-      );
-      if (consumed.changes !== 1) {
-        return false;
-      }
       const row = await this.db.first<{ account_id: string }>(
-        'SELECT account_id FROM email_tokens WHERE token_hash = ?',
-        [tokenHash],
+        `SELECT account_id FROM email_tokens
+         WHERE token_hash = ? AND purpose = 'reset_password' AND used_at IS NULL AND expires_at > ?`,
+        [tokenHash, now],
       );
       if (!row) return false;
 
-      await this.db.run('UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?', [
-        nextHash,
-        now,
-        row.account_id,
+      // Atomic single-batch token consumption + password update + session revocation (S5 + D1 parity)
+      const [consumed] = await this.runBatch([
+        {
+          sql: `UPDATE email_tokens
+                SET used_at = ?
+                WHERE token_hash = ? AND purpose = 'reset_password' AND used_at IS NULL AND expires_at > ?`,
+          params: [now, tokenHash, now],
+        },
+        {
+          sql: `UPDATE accounts SET password_hash = ?, updated_at = ?
+                WHERE id = ?
+                  AND EXISTS (SELECT 1 FROM email_tokens WHERE token_hash = ? AND used_at = ?)`,
+          params: [nextHash, now, row.account_id, tokenHash, now],
+        },
+        {
+          sql: `UPDATE sessions SET revoked_at = ?
+                WHERE account_id = ?
+                  AND EXISTS (SELECT 1 FROM email_tokens WHERE token_hash = ? AND used_at = ?)`,
+          params: [now, row.account_id, tokenHash, now],
+        },
       ]);
-      // Revoke ALL old sessions on password reset!
-      await this.db.run('UPDATE sessions SET revoked_at = ? WHERE account_id = ?', [now, row.account_id]);
-      return true;
+      return (consumed?.changes ?? 0) === 1;
     });
 
     if (!applied) {
@@ -1162,21 +1256,28 @@ export class AccountService {
     const addedPosters: string[] = [];
     const addedBoards: string[] = [];
 
+    const insertStmts: SqlBatchStatement[] = [];
     for (const pid of posterIds) {
-      const ins = await this.db.run(
-        `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-         VALUES (?, 'poster', ?, 'redeem', ?)`,
-        [profileId, pid, now],
-      );
-      if (ins.changes > 0) addedPosters.push(pid);
+      insertStmts.push({
+        sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+              VALUES (?, 'poster', ?, 'redeem', ?)`,
+        params: [profileId, pid, now],
+      });
     }
     for (const bid of boardIds) {
-      const ins = await this.db.run(
-        `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-         VALUES (?, 'board', ?, 'redeem', ?)`,
-        [profileId, bid, now],
-      );
-      if (ins.changes > 0) addedBoards.push(bid);
+      insertStmts.push({
+        sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+              VALUES (?, 'board', ?, 'redeem', ?)`,
+        params: [profileId, bid, now],
+      });
+    }
+
+    const batchRes = await this.runBatch(insertStmts);
+    for (let i = 0; i < posterIds.length; i++) {
+      if ((batchRes[i]?.changes ?? 0) > 0) addedPosters.push(posterIds[i]);
+    }
+    for (let i = 0; i < boardIds.length; i++) {
+      if ((batchRes[posterIds.length + i]?.changes ?? 0) > 0) addedBoards.push(boardIds[i]);
     }
 
     if (addedPosters.length > 0 || addedBoards.length > 0) {
@@ -1239,7 +1340,23 @@ export class AccountService {
           return null;
         }
 
-        // Single atomic batch (BEGIN IMMEDIATE..COMMIT on Node SQLite, native db.batch() tx on Cloudflare D1)
+        const preSnap = await this.loadProfilePayload(targetProfileId);
+        const projectedNewly = preSnap
+          ? evaluateNewlyEarnedUnlockIds(
+              {
+                winsTotal: preSnap.stats.winsTotal + (ev.wonMatch ? 1 : 0),
+                roundWinsTotal: preSnap.stats.roundWinsTotal + ev.roundWins,
+                capturesTotal: preSnap.stats.capturesTotal + ev.capturesTotal,
+                earnedAwards: Array.from(new Set([...preSnap.stats.earnedAwards, ...ev.awardIds])),
+                earnedFeats: Array.from(new Set([...preSnap.stats.earnedFeats, ...featsEarned])),
+              },
+              new Set(preSnap.ownedPosters),
+              new Set(preSnap.ownedBoards),
+            )
+          : { posters: [] as string[], boards: [] as string[] };
+
+        // Single atomic batch (BEGIN IMMEDIATE..COMMIT on Node SQLite, native db.batch() tx on Cloudflare D1):
+        // commits ledger 'applied' + stats + achievements + newly unlocked cosmetics together!
         const coreStatements: SqlBatchStatement[] = [
           {
             sql: `UPDATE match_reward_ledger
@@ -1285,48 +1402,47 @@ export class AccountService {
           });
         }
 
+        const posterStartIdx = coreStatements.length;
+        for (const pid of projectedNewly.posters) {
+          coreStatements.push({
+            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+                  SELECT ?, 'poster', ?, 'unlock', ?
+                  WHERE EXISTS (SELECT 1 FROM match_reward_ledger WHERE idempotency_key = ? AND apply_nonce = ?)`,
+            params: [targetProfileId, pid, now, idemKey, applyNonce],
+          });
+        }
+        const boardStartIdx = coreStatements.length;
+        for (const bid of projectedNewly.boards) {
+          coreStatements.push({
+            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
+                  SELECT ?, 'board', ?, 'unlock', ?
+                  WHERE EXISTS (SELECT 1 FROM match_reward_ledger WHERE idempotency_key = ? AND apply_nonce = ?)`,
+            params: [targetProfileId, bid, now, idemKey, applyNonce],
+          });
+        }
+
         const batchResults = await this.runBatch(coreStatements);
         if (!batchResults[0] || batchResults[0].changes !== 1) {
           return null;
         }
 
-        const fresh = await this.loadProfilePayload(targetProfileId);
-        if (!fresh) {
-          return { profileId: targetProfileId, newPosters: [], newBoards: [] };
+        const grantedPosters: string[] = [];
+        for (let i = 0; i < projectedNewly.posters.length; i++) {
+          if ((batchResults[posterStartIdx + i]?.changes ?? 0) > 0) {
+            grantedPosters.push(projectedNewly.posters[i]);
+          }
         }
-
-        const newly = evaluateNewlyEarnedUnlockIds(
-          fresh.stats,
-          new Set(fresh.ownedPosters),
-          new Set(fresh.ownedBoards),
-        );
-        const cosmeticStatements: SqlBatchStatement[] = [];
-        for (const pid of newly.posters) {
-          cosmeticStatements.push({
-            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-                  VALUES (?, 'poster', ?, 'unlock', ?)`,
-            params: [targetProfileId, pid, now],
-          });
-        }
-        for (const bid of newly.boards) {
-          cosmeticStatements.push({
-            sql: `INSERT OR IGNORE INTO profile_cosmetics (profile_id, item_type, item_id, source, granted_at)
-                  VALUES (?, 'board', ?, 'unlock', ?)`,
-            params: [targetProfileId, bid, now],
-          });
-        }
-        if (cosmeticStatements.length > 0) {
-          cosmeticStatements.push({
-            sql: 'UPDATE profiles SET profile_version = profile_version + 1, updated_at = ? WHERE id = ?',
-            params: [now, targetProfileId],
-          });
-          await this.runBatch(cosmeticStatements);
+        const grantedBoards: string[] = [];
+        for (let i = 0; i < projectedNewly.boards.length; i++) {
+          if ((batchResults[boardStartIdx + i]?.changes ?? 0) > 0) {
+            grantedBoards.push(projectedNewly.boards[i]);
+          }
         }
 
         return {
           profileId: targetProfileId,
-          newPosters: newly.posters,
-          newBoards: newly.boards,
+          newPosters: grantedPosters,
+          newBoards: grantedBoards,
         };
       });
 

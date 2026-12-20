@@ -83,13 +83,26 @@ export class TankRoomDO extends DurableObject<Env> {
       {
         onMatchSettled: (events) => {
           if (!this.accountService) return;
-          const settlePromise = this.accountService.applyMatchRewards(events).catch((err) => {
-            console.error('[TankRoomDO] applyMatchRewards failed:', err);
-          });
+          const settlePromise = this.accountService
+            .applyMatchRewards(events)
+            .catch((err) => {
+              console.error('[TankRoomDO] applyMatchRewards failed:', err);
+            });
           this.ctx.waitUntil(settlePromise);
         },
       },
     );
+
+    if (this.accountService) {
+      this.ctx.waitUntil(
+        this.accountService
+          .ensureSchema()
+          .then(() => this.accountService!.retryPendingMatchRewards())
+          .catch((err) => {
+            console.error('[TankRoomDO] startup pending reward replay failed:', err);
+          }),
+      );
+    }
   }
 
   isOccupied(roomCode: string): boolean {
@@ -118,6 +131,7 @@ export class TankRoomDO extends DurableObject<Env> {
     } catch {
       // ignore
     }
+    this.cleanupSocket(socketId);
   }
 
   private clearAuthTimer(socketId: string): void {
@@ -162,7 +176,13 @@ export class TankRoomDO extends DurableObject<Env> {
       return new Response('Invalid room path', { status: 404 });
     }
 
-    const roomCode = normalizeRoomCode(decodeURIComponent(match[1]));
+    let decodedRoom: string;
+    try {
+      decodedRoom = decodeURIComponent(match[1]);
+    } catch {
+      return new Response('Invalid room code', { status: 400 });
+    }
+    const roomCode = normalizeRoomCode(decodedRoom);
     if (!isValidRoomCode(roomCode)) {
       return new Response('Invalid room code', { status: 400 });
     }

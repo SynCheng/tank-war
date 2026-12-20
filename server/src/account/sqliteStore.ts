@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -5,8 +6,9 @@ import type { SqlBatchStatement, SqlExecutor, SqlParam } from './store.js';
 
 export class NodeSqliteExecutor implements SqlExecutor {
   private readonly db: DatabaseSync;
+  private readonly txContext = new AsyncLocalStorage<boolean>();
   private txTail: Promise<unknown> = Promise.resolve();
-  private txDepth = 0;
+  private savepointSeq = 0;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -63,10 +65,9 @@ export class NodeSqliteExecutor implements SqlExecutor {
   }
 
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
-    // Support nested calls inside the same serialized transaction via savepoints
-    if (this.txDepth > 0) {
-      const sp = `sp_${this.txDepth}`;
-      this.txDepth++;
+    // Only treat calls originating INSIDE the currently active transaction's async context as nested
+    if (this.txContext.getStore() === true) {
+      const sp = `sp_${++this.savepointSeq}`;
       this.db.exec(`SAVEPOINT ${sp};`);
       try {
         const result = await fn();
@@ -80,28 +81,25 @@ export class NodeSqliteExecutor implements SqlExecutor {
           // ignore rollback errors
         }
         throw err;
-      } finally {
-        this.txDepth--;
       }
     }
 
     const runExclusive = async (): Promise<T> => {
-      this.txDepth = 1;
-      this.db.exec('BEGIN IMMEDIATE;');
-      try {
-        const result = await fn();
-        this.db.exec('COMMIT;');
-        return result;
-      } catch (err) {
+      return this.txContext.run(true, async () => {
+        this.db.exec('BEGIN IMMEDIATE;');
         try {
-          this.db.exec('ROLLBACK;');
-        } catch {
-          // ignore rollback errors
+          const result = await fn();
+          this.db.exec('COMMIT;');
+          return result;
+        } catch (err) {
+          try {
+            this.db.exec('ROLLBACK;');
+          } catch {
+            // ignore rollback errors
+          }
+          throw err;
         }
-        throw err;
-      } finally {
-        this.txDepth = 0;
-      }
+      });
     };
 
     const next = this.txTail.then(runExclusive, runExclusive);

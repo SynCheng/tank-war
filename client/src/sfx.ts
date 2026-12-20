@@ -1,25 +1,54 @@
 import type { CommanderOrderId, HornVariant, VfxEvent, VfxType } from '@tank-war/shared';
+import { safeLocalGet, safeLocalSet } from './storage';
+
+type SoundListener = () => void;
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuf: AudioBuffer | null = null;
-  private muted =
-    typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_muted') === '1';
-  private hornMuted =
-    typeof window !== 'undefined' && window.localStorage?.getItem('tankwar_horn_muted') === '1';
+  private listeners = new Set<SoundListener>();
+  private unlockBound = false;
+  private muted = safeLocalGet('tankwar_muted') === '1';
+  private hornMuted = safeLocalGet('tankwar_horn_muted') === '1';
   private bellVolume: number = (() => {
-    try {
-      if (typeof window === 'undefined') return 0.75;
-      const raw = window.localStorage?.getItem('tankwar_bell_vol');
-      const n = raw !== null ? Number(raw) : 0.75;
-      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0.75;
-    } catch {
-      return 0.75;
-    }
+    const raw = safeLocalGet('tankwar_bell_vol');
+    const n = raw !== null ? Number(raw) : 0.75;
+    return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0.75;
   })();
   private activeHornVoices = 0;
   private lastPlayed = new Map<string, number>();
   private duckUntilMs = 0;
+
+  constructor() {
+    this.bindAutoUnlock();
+  }
+
+  private bindAutoUnlock(): void {
+    if (this.unlockBound || typeof window === 'undefined') return;
+    this.unlockBound = true;
+    const unlock = () => {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
+    };
+    window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
+    window.addEventListener('keydown', unlock, { capture: true, passive: true });
+  }
+
+  subscribe(listener: SoundListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
 
   isMuted(): boolean {
     return this.muted;
@@ -35,11 +64,8 @@ class SoundEngine {
 
   setBellVolume(vol: number): number {
     this.bellVolume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 0.75));
-    try {
-      window.localStorage?.setItem('tankwar_bell_vol', String(this.bellVolume));
-    } catch {
-      // ignore
-    }
+    safeLocalSet('tankwar_bell_vol', String(this.bellVolume));
+    this.emitChange();
     return this.bellVolume;
   }
 
@@ -87,21 +113,15 @@ class SoundEngine {
 
   toggleMute(): boolean {
     this.muted = !this.muted;
-    try {
-      window.localStorage?.setItem('tankwar_muted', this.muted ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
+    safeLocalSet('tankwar_muted', this.muted ? '1' : '0');
+    this.emitChange();
     return this.muted;
   }
 
   toggleHornMute(): boolean {
     this.hornMuted = !this.hornMuted;
-    try {
-      window.localStorage?.setItem('tankwar_horn_muted', this.hornMuted ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
+    safeLocalSet('tankwar_horn_muted', this.hornMuted ? '1' : '0');
+    this.emitChange();
     return this.hornMuted;
   }
 

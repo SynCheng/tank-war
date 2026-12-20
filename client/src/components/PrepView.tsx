@@ -20,6 +20,7 @@ import {
   generate2KArchetype,
   getAttrCostDelta,
   getAttrLevelStepCost,
+  PACE_PRESETS,
   type RoomStatePayload,
   STRATEGY_META,
   TACTICAL_MODULE_META,
@@ -545,6 +546,35 @@ export const PrepView: React.FC<PrepViewProps> = ({
     [room.players],
   );
 
+  const maxCommanderHp = room.config.mutators?.includes('one_life')
+    ? 1
+    : (PACE_PRESETS[room.config.pace ?? 'classic']?.commanderStartHp ??
+        GAME_CONSTANTS.COMMANDER_START_HP);
+
+  useEffect(() => {
+    if (!onPreviewPointsAfterSpend) return;
+    if (!previewTarget) {
+      onPreviewPointsAfterSpend(null);
+      return;
+    }
+    const curVal = attrs[previewTarget.key];
+    if (
+      previewTarget.level > curVal &&
+      !isHofBlockedFor(previewTarget.key, previewTarget.level)
+    ) {
+      const cost = getAttrCostDelta(curVal, previewTarget.level);
+      if (cost > 0 && cost <= available) {
+        onPreviewPointsAfterSpend(available - cost);
+        return;
+      }
+    }
+    onPreviewPointsAfterSpend(null);
+  }, [previewTarget, attrs, available, onPreviewPointsAfterSpend]);
+
+  useEffect(() => {
+    return () => onPreviewPointsAfterSpend?.(null);
+  }, [onPreviewPointsAfterSpend]);
+
   const standingsPanel = (
     <div className="panel-card" style={{ gap: 10 }}>
       <div className="panel-title">
@@ -573,7 +603,10 @@ export const PrepView: React.FC<PrepViewProps> = ({
                   <div className="hp-bar-track">
                     <div
                       className="hp-bar-fill"
-                      style={{ width: `${t.commanderHp}%`, background: t.color }}
+                      style={{
+                        width: `${Math.max(0, Math.min(100, (t.commanderHp / Math.max(1, maxCommanderHp)) * 100))}%`,
+                        background: t.color,
+                      }}
                     />
                   </div>
                 </div>
@@ -621,7 +654,10 @@ export const PrepView: React.FC<PrepViewProps> = ({
                 <div className="hp-bar-track">
                   <div
                     className="hp-bar-fill"
-                    style={{ width: `${p.commanderHp}%`, background: p.color }}
+                    style={{
+                      width: `${Math.max(0, Math.min(100, (p.commanderHp / Math.max(1, maxCommanderHp)) * 100))}%`,
+                      background: p.color,
+                    }}
                   />
                 </div>
               </div>
@@ -634,36 +670,48 @@ export const PrepView: React.FC<PrepViewProps> = ({
   // Eliminated spectator view in Prep Phase
   if (!alive) {
     return (
-      <div className="prep-container">
-        <div className="prep-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="stage-code-chip">R{String(room.round).padStart(2, '0')}</span>
-            <div style={{ fontWeight: 900, fontSize: 17 }}>观战席 · 等待存活指挥官整备</div>
-            <span className="secret-pill">
-              <Eye size={13} /> 已淘汰 · 可提前查看已亮牌流派
-            </span>
+      <div className={drawerMode ? 'prep-container prep-drawer-spectator' : 'prep-container'}>
+        {!drawerMode && (
+          <div className="prep-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span className="stage-code-chip">R{String(room.round).padStart(2, '0')}</span>
+              <div style={{ fontWeight: 900, fontSize: 17 }}>观战席 · 等待存活指挥官整备</div>
+              <span className="secret-pill">
+                <Eye size={13} /> 已淘汰 · 可提前查看已亮牌流派
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {activeHumans.length === 0 && onFastForwardBots && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onFastForwardBots}
+                  title="场上已无存活真人，立即快进至终局结果"
+                >
+                  快进至终局结果
+                </button>
+              )}
+              <PrepCountdown phaseEndsAt={room.phaseEndsAt} alive={false} isReady={true} available={0} />
+              <RulesButton />
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            {activeHumans.length === 0 && onFastForwardBots && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={onFastForwardBots}
-                title="场上已无存活真人，立即快进至终局结果"
-              >
-                快进至终局结果
-              </button>
-            )}
-            <PrepCountdown phaseEndsAt={room.phaseEndsAt} alive={false} isReady={true} available={0} />
-            <RulesButton />
-          </div>
-        </div>
+        )}
 
         <div className="prep-grid">
           <div className="panel-card">
             <div className="panel-title">
               <Award size={17} color="#6d28d9" /> 已淘汰流派亮牌 ({revealedPlayers.length})
             </div>
+            {drawerMode && activeHumans.length === 0 && onFastForwardBots && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ width: '100%', marginBottom: 10 }}
+                onClick={onFastForwardBots}
+              >
+                快进剩余电脑对局
+              </button>
+            )}
             {revealedPlayers.length > 0 ? (
               <div className="reveal-grid">
                 {revealedPlayers.map((p) => (
@@ -682,7 +730,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
               </p>
             )}
           </div>
-          {standingsPanel}
+          {!drawerMode && standingsPanel}
         </div>
       </div>
     );
@@ -1545,9 +1593,19 @@ export const PrepView: React.FC<PrepViewProps> = ({
       )}
 
       {/* Touch Device Badge Detail Bottom Sheet (prevents accidental point spending) */}
-      {touchBadge && (
+      {touchBadge && (() => {
+        const curVal = attrs[touchBadge.attr];
+        const needPts = curVal < touchBadge.threshold ? getAttrCostDelta(curVal, touchBadge.threshold) : 0;
+        const hofBlocked = curVal < touchBadge.threshold && isHofBlockedFor(touchBadge.attr, touchBadge.threshold);
+        return (
         <div className="badge-sheet-backdrop" onClick={() => setTouchBadge(null)}>
-          <div className="badge-sheet-card" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="badge-sheet-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${touchBadge.name} 徽章详情`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span className={`badge-popover-tier ${touchBadge.tier}`}>
@@ -1570,53 +1628,51 @@ export const PrepView: React.FC<PrepViewProps> = ({
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
               {touchBadge.desc}
             </p>
-            {attrs[touchBadge.attr] < touchBadge.threshold &&
-              touchBadge.threshold - attrs[touchBadge.attr] <= available && (
-                <div
-                  className="mono-num"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 700,
-                    color:
-                      computeInterestPoints(available - (touchBadge.threshold - attrs[touchBadge.attr])) <
-                      currentInterest
-                        ? '#b45309'
-                        : '#047857',
-                    background: 'var(--bg-card)',
-                    padding: '6px 9px',
-                    borderRadius: 4,
-                    border: '1px solid var(--border)',
-                  }}
-                >
-                  预算预览：{formatSpendImpactHint(getAttrCostDelta(attrs[touchBadge.attr], touchBadge.threshold))}
-                </div>
-              )}
+            {curVal < touchBadge.threshold && !hofBlocked && needPts <= available && (
+              <div
+                className="mono-num"
+                style={{
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color:
+                    computeInterestPoints(available - needPts) < currentInterest
+                      ? '#b45309'
+                      : '#047857',
+                  background: 'var(--bg-card)',
+                  padding: '6px 9px',
+                  borderRadius: 4,
+                  border: '1px solid var(--border)',
+                }}
+              >
+                预算预览：{formatSpendImpactHint(needPts)}
+              </div>
+            )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTouchBadge(null)}>
                 关闭
               </button>
-              {attrs[touchBadge.attr] < touchBadge.threshold && (() => {
-                const needPts = getAttrCostDelta(attrs[touchBadge.attr], touchBadge.threshold);
-                return (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!canEdit || needPts > available}
-                    onClick={() => {
-                      setAttrDirect(touchBadge.attr, touchBadge.threshold);
-                      setTouchBadge(null);
-                    }}
-                  >
-                    {needPts <= available
+              {curVal < touchBadge.threshold && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!canEdit || hofBlocked || needPts > available}
+                  onClick={() => {
+                    setAttrDirect(touchBadge.attr, touchBadge.threshold);
+                    setTouchBadge(null);
+                  }}
+                >
+                  {hofBlocked
+                    ? `名人堂紫章上限已满 (${GAME_CONSTANTS.MAX_HOF_LINES}/${GAME_CONSTANTS.MAX_HOF_LINES})`
+                    : needPts <= available
                       ? `花 ${needPts} 点升至 ${touchBadge.threshold}`
                       : `点数不足（缺 ${needPts - available} 点）`}
-                  </button>
-                );
-              })()}
+                </button>
+              )}
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Respec Confirmation Modal (Cost-transparent) */}
       {showRespecModal && (

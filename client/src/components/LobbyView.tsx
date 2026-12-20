@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AI_DIFFICULTY_META,
   BOARD_CATALOG,
@@ -40,8 +40,12 @@ import {
   Shuffle,
   Trash2,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
+import { sfx } from '../sfx';
+import { useModalA11y } from '../hooks/useModalA11y';
 import { RulesButton } from './RulesButton';
 import { AiStrengthSelector } from './AiStrengthSelector';
 
@@ -95,6 +99,18 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const [selfPickerOpen, setSelfPickerOpen] = useState(false);
   const [pickerTab, setPickerTab] = useState<'poster' | 'board'>('poster');
   const [failedImgs, setFailedImgs] = useState<Record<string, boolean>>({});
+  const [muted, setMuted] = useState(() => sfx.isMuted());
+  const copyTimerRef = useRef<number | null>(null);
+  const selfPickerRef = useModalA11y(selfPickerOpen, () => setSelfPickerOpen(false));
+  const previewModalRef = useModalA11y(Boolean(previewPlayer), () => setPreviewPlayer(null));
+
+  useEffect(() => {
+    const unsub = sfx.subscribe(() => setMuted(sfx.isMuted()));
+    return () => {
+      unsub();
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const ownedPosterSet = useMemo(() => new Set(ownedPosters), [ownedPosters]);
   const ownedBoardSet = useMemo(() => new Set(ownedBoards), [ownedBoards]);
@@ -129,7 +145,8 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         .then(() => {
           setCopied(true);
           setCopyFallbackUrl(null);
-          window.setTimeout(() => setCopied(false), 1800);
+          if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
         })
         .catch(() => setCopyFallbackUrl(inviteUrl));
     } else {
@@ -222,8 +239,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         <div className="roster-poster-media">
           {!failedImgs[posterImgKey] ? (
             <img
-              src={poster.imageUrl}
+              src={poster.thumbUrl || poster.imageUrl}
               alt={poster.name}
+              loading="lazy"
+              decoding="async"
               onError={() => markImgFailed(posterImgKey)}
               style={{
                 width: '100%',
@@ -286,8 +305,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           <div className="roster-board-thumb">
             {!failedImgs[boardImgKey] ? (
               <img
-                src={board.imageUrl}
+                src={board.thumbUrl || board.imageUrl}
                 alt={board.name}
+                loading="lazy"
+                decoding="async"
                 onError={() => markImgFailed(boardImgKey)}
                 style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               />
@@ -359,6 +380,16 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         </div>
 
         <div className="lobby-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => sfx.toggleMute()}
+            title={muted ? '开启声音 (M)' : '静音 (M)'}
+            aria-label={muted ? '开启声音' : '静音'}
+            aria-pressed={muted}
+          >
+            {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+          </button>
           <RulesButton />
           <button className="btn btn-secondary btn-sm" onClick={onLeave}>
             <LogOut size={14} /> 离开房间
@@ -726,7 +757,15 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       {/* ===== SELF QUICK COSMETIC PICKER MODAL ===== */}
       {selfPickerOpen && self && (
         <div className="cosmetic-modal-backdrop" onClick={() => setSelfPickerOpen(false)}>
-          <div className="cosmetic-modal-card" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={selfPickerRef}
+            className="cosmetic-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="我的出战搭配"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="cosmetic-modal-head">
               <div>
                 <strong>我的出战搭配（更换不取消确认状态）</strong>
@@ -778,8 +817,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     >
                       <div className="quick-picker-thumb poster">
                         <img
-                          src={p.imageUrl}
+                          src={p.thumbUrl || p.imageUrl}
                           alt={p.name}
+                          loading="lazy"
+                          decoding="async"
                           style={{ objectPosition: `50% ${p.avatarCropY}%` }}
                         />
                         {!owned && (
@@ -810,7 +851,12 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                       title={owned ? b.subtitle : `未解锁：${prog.text}`}
                     >
                       <div className="quick-picker-thumb board">
-                        <img src={b.imageUrl} alt={b.name} />
+                        <img
+                          src={b.thumbUrl || b.imageUrl}
+                          alt={b.name}
+                          loading="lazy"
+                          decoding="async"
+                        />
                         {!owned && (
                           <span className="quick-lock-badge">
                             <Lock size={12} />
@@ -838,7 +884,15 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         const boardProg = getUnlockProgressText(board.unlock, progressStats);
         return (
           <div className="cosmetic-modal-backdrop" onClick={() => setPreviewPlayer(null)}>
-            <div className="cosmetic-modal-card preview-other" onClick={(e) => e.stopPropagation()}>
+            <div
+              ref={previewModalRef}
+              className="cosmetic-modal-card preview-other"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`${previewPlayer.name} 的出战搭配预览`}
+              tabIndex={-1}
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="cosmetic-modal-head">
                 <div>
                   <strong>{previewPlayer.name} 的出战搭配预览</strong>
@@ -861,6 +915,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   <img
                     src={poster.imageUrl}
                     alt={poster.name}
+                    decoding="async"
                     style={{ objectPosition: `50% ${poster.avatarCropY}%` }}
                   />
                   <div className="other-preview-meta">
@@ -882,7 +937,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 </div>
 
                 <div className="other-preview-board">
-                  <img src={board.imageUrl} alt={board.name} />
+                  <img src={board.imageUrl} alt={board.name} decoding="async" />
                   <div className="other-preview-meta">
                     <strong>{board.name}</strong>
                     <span>{ownBoard ? '你已拥有此棋盘' : `解锁条件：${boardProg.text}`}</span>

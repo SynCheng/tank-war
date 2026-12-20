@@ -23,6 +23,10 @@ export default defineConfig({
         exportName: 'TankRoomDO',
       }),
       ASSETS: bindings.assets(),
+      DB: bindings.d1({
+        name: 'tank-war-db',
+      }),
+      PUBLIC_ORIGIN: bindings.text('https://tankwar.bond'),
     },
     observability: {
       enabled: true,

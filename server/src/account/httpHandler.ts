@@ -15,7 +15,12 @@ export function parseCookieHeader(cookieHeader: string | null | undefined): Reco
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -63,9 +68,29 @@ function toJsonResponse<T>(
   });
 }
 
+const MAX_JSON_BODY_BYTES = 32 * 1024;
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('PAYLOAD_TOO_LARGE');
+  }
+}
+
 async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
+  const lenHeader = req.headers.get('content-length');
+  if (lenHeader) {
+    const n = Number(lenHeader);
+    if (Number.isFinite(n) && n > MAX_JSON_BODY_BYTES) {
+      throw new BodyTooLargeError();
+    }
+  }
+  const raw = await req.text();
+  if (raw.length > MAX_JSON_BODY_BYTES) {
+    throw new BodyTooLargeError();
+  }
+  if (!raw.trim()) return {};
   try {
-    const parsed = await req.json();
+    const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
   } catch {
     return {};
@@ -92,7 +117,8 @@ export async function handleAccountApiRequest(
     return null;
   }
 
-  const isHttps = url.protocol === 'https:' || req.headers.get('x-forwarded-proto') === 'https';
+  const forwardedProto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  const isHttps = url.protocol === 'https:' || forwardedProto === 'https';
 
   // CSRF & Origin validation on all state-mutating endpoints (S6)
   if (req.method !== 'GET' && req.method !== 'HEAD' && !isHttpMutationAllowed(req, url, originPolicy)) {
@@ -102,6 +128,7 @@ export async function handleAccountApiRequest(
   const canonicalOrigin = resolveCanonicalOrigin(url, originPolicy);
   const sessionToken = extractSessionTokenFromCookie(req.headers.get('Cookie'));
 
+  try {
   if (path === '/api/me' && req.method === 'GET') {
     return toJsonResponse(await service.getMe(sessionToken), isHttps);
   }
@@ -255,4 +282,10 @@ export async function handleAccountApiRequest(
   }
 
   return toJsonResponse({ status: 404, body: { ok: false, message: '接口不存在' } }, isHttps);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return toJsonResponse({ status: 413, body: { ok: false, message: '请求体过大' } }, isHttps);
+    }
+    throw err;
+  }
 }

@@ -9,6 +9,8 @@ import {
   computeBoardViewport,
   drawBoardOuterRimEffects,
   drawStaticBoardBackdrop,
+  getBoardMotionDisabled,
+  getBoardPrefVersion,
 } from '../game/arena/boardRenderer';
 import {
   drawAbsorberWallsOverlay,
@@ -24,6 +26,8 @@ interface PrepMapCanvasProps {
   boardId: string;
 }
 
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
 /**
  * Live real-map Prep & Static Spawn Canvas (Section 2.2):
  * Renders the EXACT 16:9 board viewport, current round's real maze & arena mechanics,
@@ -32,8 +36,16 @@ interface PrepMapCanvasProps {
  */
 export const PrepMapCanvas: React.FC<PrepMapCanvasProps> = ({ room, boardId }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const staticCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    key: string;
+  } | null>(null);
   const [imgTick, setImgTick] = useState(0);
   const enteredAtRef = useRef<number>(performance.now());
+  const playersRef = useRef(room.players);
+  playersRef.current = room.players;
+  const spawnsRef = useRef(room.roundSpawns);
+  spawnsRef.current = room.roundSpawns;
 
   useEffect(() => {
     enteredAtRef.current = performance.now();
@@ -48,14 +60,16 @@ export const PrepMapCanvas: React.FC<PrepMapCanvasProps> = ({ room, boardId }) =
 
     const layout = computeBoardViewport(maze);
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    canvas.width = Math.round(layout.totalWidth * dpr);
-    canvas.height = Math.round(layout.totalHeight * dpr);
+    const targetW = Math.round(layout.totalWidth * dpr);
+    const targetH = Math.round(layout.totalHeight * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const selfPlayer = room.players.find((p) => p.id === room.selfId);
-    const selfTeamId = room.config.mode === 'team' ? (selfPlayer?.teamId ?? null) : null;
     const preview: ArenaPreview | undefined = room.nextArena;
     const intactCanisters = (preview?.energyCanisters ?? []).map((c) => ({
       id: c.id,
@@ -67,13 +81,61 @@ export const PrepMapCanvas: React.FC<PrepMapCanvasProps> = ({ room, boardId }) =
       chainDepth: 0,
     }));
 
-    let rafId = 0;
+    const ensureStaticBackdrop = (): HTMLCanvasElement => {
+      const prefVer = getBoardPrefVersion();
+      const cacheKey = `${maze.id}|${boardId}|${dpr}|${prefVer}|${imgTick}`;
+      const existing = staticCacheRef.current;
+      if (existing && existing.key === cacheKey) {
+        return existing.canvas;
+      }
+      const off = existing?.canvas ?? document.createElement('canvas');
+      if (off.width !== targetW || off.height !== targetH) {
+        off.width = targetW;
+        off.height = targetH;
+      }
+      const octx = off.getContext('2d');
+      if (octx) {
+        octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const { imageLoaded } = drawStaticBoardBackdrop(octx, maze, layout, boardId, () =>
+          setImgTick((n) => n + 1),
+        );
+        // Bake static intact maze walls & wall overlays into offscreen canvas
+        octx.save();
+        octx.translate(layout.offsetX, layout.offsetY);
+        octx.strokeStyle = '#3A3D42';
+        octx.lineWidth = 6;
+        octx.lineCap = 'square';
+        octx.beginPath();
+        for (const w of maze.walls) {
+          octx.moveTo(w.x1, w.y1);
+          octx.lineTo(w.x2, w.y2);
+        }
+        octx.stroke();
+        drawAbsorberWallsOverlay(octx, maze, EMPTY_STRING_SET);
+        drawFragileWallsOverlay(octx, maze, EMPTY_STRING_SET);
+        octx.restore();
+        staticCacheRef.current = {
+          canvas: off,
+          key: imageLoaded ? cacheKey : `${cacheKey}|pending`,
+        };
+      }
+      return off;
+    };
 
-    const render = (now: number) => {
+    let rafId = 0;
+    let disposed = false;
+
+    const drawFrame = (now: number) => {
+      const selfPlayer = playersRef.current.find((p) => p.id === room.selfId);
+      const selfTeamId = room.config.mode === 'team' ? (selfPlayer?.teamId ?? null) : null;
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const cachedBackdrop = ensureStaticBackdrop();
+      ctx.drawImage(cachedBackdrop, 0, 0);
+
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // 1. 16:9 Board Backdrop + Outer Rim Theme FX
-      drawStaticBoardBackdrop(ctx, maze, layout, boardId, () => setImgTick((n) => n + 1));
+      // 1. Outer Rim Theme FX (dimmed/disabled cleanly when motion is off)
       drawBoardOuterRimEffects(ctx, layout, boardId, now, {
         phase: room.phase,
         winStreak: selfPlayer?.winStreak ?? 0,
@@ -91,26 +153,9 @@ export const PrepMapCanvas: React.FC<PrepMapCanvasProps> = ({ room, boardId }) =
         drawEnergyCanistersLayer(ctx, intactCanisters, now);
       }
 
-      // Intact maze walls
-      ctx.save();
-      ctx.strokeStyle = '#3A3D42';
-      ctx.lineWidth = 6;
-      ctx.lineCap = 'square';
-      ctx.beginPath();
-      for (const w of maze.walls) {
-        ctx.moveTo(w.x1, w.y1);
-        ctx.lineTo(w.x2, w.y2);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      // Special wall overlays (Absorber & Fragile)
-      drawAbsorberWallsOverlay(ctx, maze, new Set());
-      drawFragileWallsOverlay(ctx, maze, new Set());
-
       // 3. Public Frozen Spawn Circles & Uniform Tanks (ZERO private build info!)
       const sinceEntrySec = (now - enteredAtRef.current) / 1000;
-      const spawns = room.roundSpawns ?? [];
+      const spawns = spawnsRef.current ?? [];
       for (const sp of spawns) {
         const isSelf = sp.playerId === room.selfId;
         const isTeammate =
@@ -186,12 +231,45 @@ export const PrepMapCanvas: React.FC<PrepMapCanvasProps> = ({ room, boardId }) =
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
-  }, [room.nextArena, room.currentMazeId, room.roundSpawns, room.selfId, room.config.mode, room.phase, room.players, boardId, imgTick]);
+    const scheduleNext = () => {
+      if (disposed || document.hidden) return;
+      if (getBoardMotionDisabled() && performance.now() - enteredAtRef.current >= 2600) {
+        return;
+      }
+      rafId = requestAnimationFrame(loop);
+    };
+
+    const loop = (now: number) => {
+      rafId = 0;
+      if (disposed || document.hidden) return;
+      drawFrame(now);
+      scheduleNext();
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!disposed && !rafId) {
+        drawFrame(performance.now());
+        scheduleNext();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    drawFrame(performance.now());
+    scheduleNext();
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [room.nextArena, room.currentMazeId, room.roundSpawns, room.selfId, room.config.mode, room.phase, boardId, imgTick]);
 
   return (
     <canvas

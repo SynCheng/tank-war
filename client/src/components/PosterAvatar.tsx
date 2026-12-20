@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { getPosterOrDefault, TEAM_META } from '@tank-war/shared';
 
 interface PosterAvatarProps {
@@ -20,6 +20,11 @@ export const PosterAvatar: React.FC<PosterAvatarProps> = React.memo(
   ({ posterId, name, color, teamId, size = 34, isDead = false, isSelf = false, className = '' }) => {
     const [imgFailed, setImgFailed] = useState(false);
     const poster = getPosterOrDefault(posterId);
+    const src = poster.thumbUrl || poster.imageUrl;
+
+    useEffect(() => {
+      setImgFailed(false);
+    }, [src]);
     const teamLetter =
       teamId !== null && teamId !== undefined ? String.fromCharCode(65 + teamId) : null;
     const borderCol =
@@ -37,9 +42,10 @@ export const PosterAvatar: React.FC<PosterAvatarProps> = React.memo(
       >
         {!imgFailed ? (
           <img
-            src={poster.imageUrl}
+            src={src}
             alt={poster.name}
             loading="lazy"
+            decoding="async"
             onError={() => setImgFailed(true)}
             style={{
               width: '100%',
