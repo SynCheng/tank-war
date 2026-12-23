@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ARENA_RULE_META,
-  COMMANDER_ORDER_META,
   DEFAULT_BOARD_ID,
-  STRATEGY_META,
   type Attributes,
   type BattlePrivateState,
   type BattleSnapshot,
@@ -19,12 +17,12 @@ import {
   FastForward,
   Film,
   Megaphone,
-  Radio,
   SkipForward,
   X,
 } from 'lucide-react';
 import type { ConnectionStatus } from '../socket';
 import { getTankClient } from '../socket';
+import { BattleDesk, SpawnGuide, Settlement } from './BattleDesk';
 import { BattleArena, type BattlePerfStats } from './BattleArena';
 import { CommanderRankRail } from './CommanderRankRail';
 import { InterestBadge } from './InterestBadge';
@@ -33,7 +31,19 @@ import { PrepMapCanvas } from './PrepMapCanvas';
 import { PrepView, type OpponentWatchNote } from './PrepView';
 import { RoundStatsDrawer } from './RoundStatsDrawer';
 import { RoundSummaryView } from './RoundSummaryView';
-import { useModalA11y } from '../hooks/useModalA11y';
+import { BlueprintDialog } from './ui/BlueprintOverlay';
+
+function ReviewClock({room}: {room: RoomStatePayload}) {
+  const seconds = () => Math.max(0, Math.ceil((room.phaseEndsAt - Date.now()) / 1000));
+  const [remaining, setRemaining] = useState(seconds);
+  useEffect(() => {
+    const update = () => setRemaining(seconds());
+    update();
+    const handle = window.setInterval(update, 200);
+    return () => window.clearInterval(handle);
+  }, [room.phaseEndsAt]);
+  return <span className="mono-num">{room.phase === 'prep' ? '整备' : room.phase === 'battle' ? '交战' : '结算'}剩余 {remaining} 秒</span>;
+}
 
 interface UnifiedMatchStageProps {
   room: RoomStatePayload;
@@ -96,7 +106,6 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
   const [, setPerfTick] = useState(0);
   const [previewAfterSpend, setPreviewAfterSpend] = useState<number | null>(null);
   const lastHonkClickRef = useRef<number>(0);
-  const lastRoundModalRef = useModalA11y(lastRoundModalOpen, () => setLastRoundModalOpen(false));
 
   useEffect(() => {
     if (!showPerf || room.phase !== 'battle') return;
@@ -125,6 +134,9 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
   // Auto-open prep drawer when entering prep; auto-close last-round modal when battle starts!
   useEffect(() => {
     if (room.phase === 'prep') {
+      setFocusedTankId(null);
+      setHudSnap(null);
+      setBattlePrivate(null);
       setPrepDrawerCollapsed(false);
       setMobilePane('prep');
       setPreviewAfterSpend(null);
@@ -135,6 +147,10 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
     }
   }, [room.phase, room.round]);
 
+  const ownState = battlePrivate?.round === room.round ? battlePrivate : null;
+  const currentSnap = hudSnap?.round === room.round ? hudSnap : null;
+  const canTrigger = Boolean(ownState?.commanderOrder?.canManualTrigger && !currentSnap?.postBattleBanner && connStatus === 'connected');
+
   // Keyboard shortcuts during battle: Q (commander order), H (horn), F3 (perf)
   useEffect(() => {
     if (room.phase !== 'battle' || modalBlocked || lastRoundModalOpen) return;
@@ -143,7 +159,7 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const k = e.key.toLowerCase();
-      if (k === 'q' && room.config.allowManualCommanderOrder !== false) {
+      if (k === 'q' && canTrigger && room.config.allowManualCommanderOrder !== false) {
         e.preventDefault();
         onTriggerCommanderOrder();
       } else if (k === 'h') {
@@ -159,7 +175,7 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [room.phase, room.config.allowManualCommanderOrder, modalBlocked, lastRoundModalOpen, onTriggerCommanderOrder, onHonk]);
+  }, [room.phase, canTrigger, room.config.allowManualCommanderOrder, modalBlocked, lastRoundModalOpen, onTriggerCommanderOrder, onHonk]);
 
   const selfPub = room.players.find((p) => p.id === room.selfId);
   const selfBoardId = equippedBoardId || selfPub?.boardId || DEFAULT_BOARD_ID;
@@ -179,11 +195,6 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
 
   const aliveHumansExist = room.players.some((p) => !p.isBot && p.aliveInMatch && p.connected);
   const canFastForward = !aliveHumansExist;
-
-  const orderState =
-    battlePrivate?.round === room.round ? battlePrivate.commanderOrder : undefined;
-  const selfDeathRecap =
-    battlePrivate?.round === room.round ? battlePrivate.selfDeathRecap : undefined;
 
   const justWonRound = useMemo(() => {
     if (room.phase !== 'round_end' || !room.lastRoundSummary || !selfPub) return false;
@@ -205,10 +216,46 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
 
   const showPrepDrawer = room.phase === 'prep' && !prepDrawerCollapsed;
 
+  const tools = <>
+    <button
+      type="button"
+      className="btn btn-secondary btn-sm"
+      onClick={() => {
+        const now = performance.now();
+        const isDouble = now - lastHonkClickRef.current <= 360;
+        lastHonkClickRef.current = now;
+        onHonk(isDouble);
+      }}
+      title="鸣笛互动（快捷键 H，双击连按触发双响）"
+    >
+      <Megaphone size={13} /> 喇叭 (H)
+    </button>
+
+    <button
+      type="button"
+      className="btn btn-secondary btn-sm"
+      onClick={() => setShowPerf((v) => !v)}
+      title="显示/隐藏帧率与网络监控 (F3)"
+    >
+      <Activity size={13} />
+    </button>
+
+    {canFastForward && (
+      <button
+        type="button"
+        className="btn btn-primary btn-sm"
+        onClick={onFastForwardBots}
+      >
+        <FastForward size={13} /> 快进剩余电脑对局
+      </button>
+    )}
+
+  </>;
+
   return (
     <div className={`unified-stage-shell phase-${room.phase}`}>
       {/* Centered Persistent Top Bar */}
-      <MatchTopBar room={room} battleSnap={hudSnap} />
+      <MatchTopBar room={room} battleSnap={currentSnap} />
 
       {/* Main Three-Zone Arena Workspace */}
       <div className={`unified-stage-body mobile-pane-${mobilePane}`}>
@@ -293,61 +340,6 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
               />
             )}
 
-            {/* Subtle Battle Action Bar (floating top-left inside center canvas area during battle) */}
-            {room.phase === 'battle' && (
-              <div className="battle-float-controls">
-                {orderState && room.config.allowManualCommanderOrder !== false && (
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${orderState.activeRemainingSec > 0 ? 'btn-primary' : 'btn-secondary'}`}
-                    disabled={orderState.used && orderState.activeRemainingSec <= 0}
-                    onClick={onTriggerCommanderOrder}
-                    title={`快捷键 Q · ${COMMANDER_ORDER_META[orderState.orderId].shortDesc}`}
-                  >
-                    <Radio size={13} />
-                    {orderState.activeRemainingSec > 0
-                      ? `${COMMANDER_ORDER_META[orderState.orderId].shortLabel} ${orderState.activeRemainingSec.toFixed(1)}s`
-                      : orderState.used
-                        ? '底牌已用'
-                        : `${COMMANDER_ORDER_META[orderState.orderId].shortLabel} (Q)`}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    const now = performance.now();
-                    const isDouble = now - lastHonkClickRef.current <= 360;
-                    lastHonkClickRef.current = now;
-                    onHonk(isDouble);
-                  }}
-                  title="鸣笛互动（快捷键 H，双击连按触发双响）"
-                >
-                  <Megaphone size={13} /> 喇叭 (H)
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setShowPerf((v) => !v)}
-                  title="显示/隐藏帧率与网络监控 (F3)"
-                >
-                  <Activity size={13} />
-                </button>
-
-                {canFastForward && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={onFastForwardBots}
-                  >
-                    <FastForward size={13} /> 快进剩余电脑对局
-                  </button>
-                )}
-              </div>
-            )}
-
             {/* Lightweight FPS/WS Monitor */}
             {room.phase === 'battle' && showPerf && (
               <div className="battle-perf-overlay mono-num">
@@ -355,45 +347,19 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
               </div>
             )}
 
-            {/* Private Death Recap + Pre-draft Strategy Floating Card when tank falls mid-round */}
-            {room.phase === 'battle' && selfDeathRecap && selfPub?.aliveInMatch && (
-              <div className="battle-death-recap-chip">
-                <div style={{ fontWeight: 800, fontSize: 12 }}>
-                  本轮已阵亡（{selfDeathRecap.eliminatedAtSec.toFixed(1)}s · 击毁者：{selfDeathRecap.killerName}）
-                </div>
-                <div className="battle-predraft-row">
-                  <span style={{ fontSize: 11, color: '#cbd5e1' }}>预调下轮姿态：</span>
-                  {STRATEGY_META.engageStance.options.map((opt) => {
-                    const current =
-                      room.pendingDraftStrategy?.engageStance ??
-                      room.selfPrivate?.strategy.engageStance ??
-                      'kite';
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={`battle-predraft-btn ${current === opt.value ? 'active' : ''}`}
-                        onClick={() =>
-                          onDraftStrategy({
-                            ...(room.pendingDraftStrategy ?? room.selfPrivate!.strategy),
-                            engageStance: opt.value,
-                          })
-                        }
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
           </div>
+          {room.phase === 'prep' && <SpawnGuide room={room} />}
+          {room.phase === 'battle' && <BattleDesk key={room.round} room={room} state={ownState}
+            snap={currentSnap} connected={connStatus === 'connected'} onSelect={setFocusedTankId}
+            onDraft={onDraftStrategy} onOrder={onTriggerCommanderOrder} controls={tools} />}
+          {room.phase === 'round_end' && <Settlement room={room} />}
         </main>
 
         {/* Right Side Rail: Inner-Left Expandable Round Stats + Commander HP Standings */}
         <div className="unified-right-rail-wrap">
           <RoundStatsDrawer room={room} />
-          <CommanderRankRail room={room} battleSnap={hudSnap} />
+          <CommanderRankRail room={room} battleSnap={currentSnap}
+            focused={focusedTankId} onSelect={setFocusedTankId} />
         </div>
       </div>
 
@@ -406,7 +372,7 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
               className="btn btn-secondary btn-sm"
               onClick={() => setLastRoundModalOpen(true)}
             >
-              <Film size={14} /> 上轮详情 / 高光 (R{room.lastRoundSummary.round})
+              <Film size={14} /> {room.phase === 'round_end' ? '本轮' : '上轮'}详情 / 高光 (R{room.lastRoundSummary.round})
             </button>
           )}
           {room.phase === 'round_end' && (
@@ -431,13 +397,13 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
               </strong>
               （{room.nextArena.tacticalTip}）
             </span>
-          ) : arenaRuleMeta ? (
+          ) : room.phase === 'battle' && arenaRuleMeta ? (
             <span title={arenaRuleMeta.summary}>
               <strong style={{ color: arenaRuleMeta.accentColor }}>{arenaRuleMeta.name}</strong>：
               {arenaRuleMeta.tacticalTip}
             </span>
           ) : (
-            <span>观察全员出生位置，结合地形决定本轮加点与策略。</span>
+            <span>{room.phase === 'prep' ? '整备结束后，坦克自动移动和开火。' : ''}</span>
           )}
         </div>
 
@@ -455,19 +421,21 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
       </footer>
 
       {/* Previous Round Details & 3-Second Highlight Replay Modal (accessible across next prep, auto-closes on battle) */}
-      {lastRoundModalOpen && room.lastRoundSummary && (
-        <div className="cosmetic-modal-backdrop" onClick={() => setLastRoundModalOpen(false)}>
-          <div
-            ref={lastRoundModalRef}
-            className="last-round-modal-sheet"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`第 ${room.lastRoundSummary.round} 回合详细战报与高光回看`}
-            tabIndex={-1}
-            onClick={(e) => e.stopPropagation()}
-          >
+      <BlueprintDialog
+        open={lastRoundModalOpen && Boolean(room.lastRoundSummary)}
+        onOpenChange={setLastRoundModalOpen}
+        ariaLabel={
+          room.lastRoundSummary
+            ? `第 ${room.lastRoundSummary.round} 回合详细战报与高光回看`
+            : '回合战报详情'
+        }
+        className="last-round-modal-sheet"
+      >
+        {room.lastRoundSummary && (
+          <>
             <div className="last-round-modal-head">
-              <strong>第 {room.lastRoundSummary.round} 回合详细战报与高光回看（顶栏计时继续）</strong>
+              <strong>第 {room.lastRoundSummary.round} 回合战报</strong>
+              <ReviewClock room={room} />
               <button
                 type="button"
                 className="rules-close-btn"
@@ -490,9 +458,9 @@ export const UnifiedMatchStage: React.FC<UnifiedMatchStageProps> = ({
               }}
               onFastForwardBots={onFastForwardBots}
             />
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </BlueprintDialog>
     </div>
   );
 };

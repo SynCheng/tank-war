@@ -39,9 +39,11 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import NumberFlow from '@number-flow/react';
+import clsx from 'clsx';
 import { sfx } from '../sfx';
 import type { ConnectionStatus } from '../socket';
-import { BadgeHoverPopover } from './BadgeHoverPopover';
+import { BadgeTooltipCard } from './BadgeHoverPopover';
 import { BadgePreviewCanvas } from './BadgePreviewCanvas';
 import {
   AttrIcon,
@@ -49,12 +51,14 @@ import {
   RespecTicketIcon,
   StrategyIcon,
 } from './BlueprintIcons';
+import { BuildShelf } from './BuildShelf';
 import { BuildCard } from './BuildCard';
 import { GoldPointsMedallion } from './GoldPointsMedallion';
 import { RadarChart10 } from './RadarChart10';
 import { StageTimelineBar } from './StageTimelineBar';
 import { RulesButton } from './RulesButton';
 import { ArenaPreviewCard } from './ArenaPreviewCard';
+import { BlueprintDialog, BlueprintDrawer, BlueprintTooltip } from './ui/BlueprintOverlay';
 
 export interface OpponentWatchNote {
   targetId: string;
@@ -171,11 +175,6 @@ export const PrepView: React.FC<PrepViewProps> = ({
 
   const [attrs, setAttrs] = useState<Attributes>(() => normalizeAttrs(selfPriv.attributes));
   const [strategy, setStrategy] = useState<BrainStrategy>({ ...selfPriv.strategy });
-  const [hoveredBadgeInfo, setHoveredBadgeInfo] = useState<{
-    badge: BadgeDef;
-    el: HTMLElement;
-    rect: DOMRect;
-  } | null>(null);
   const [touchBadge, setTouchBadge] = useState<BadgeDef | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{ key: AttrKey; level: number } | null>(null);
   const [showRespecModal, setShowRespecModal] = useState(false);
@@ -188,6 +187,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const [undoStack, setUndoStack] = useState<Array<{ attrs: Attributes; strategy: BrainStrategy }>>([]);
   const [justUnlockedIds, setJustUnlockedIds] = useState<Set<string>>(() => new Set());
   const [archetypeFlash, setArchetypeFlash] = useState(false);
+  const scrubRef = useRef<{ key: AttrKey; pointerId: number; lastLevel: number } | null>(null);
 
   const serverLockedFloor = useMemo(
     () => normalizeAttrs(selfPriv.lockedAttributes ?? selfPriv.attributes),
@@ -214,6 +214,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   const fastStartLocked = Boolean(room.prepFastStartLocked);
   const canEdit = alive && isConnected && pendingRespecOpId === null && !fastStartLocked;
 
+  const canAllocate = canEdit && !room.mirrorOpeningLocked;
   const isCoarsePointer = useMemo(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
     return window.matchMedia('(pointer: coarse)').matches;
@@ -247,7 +248,6 @@ export const PrepView: React.FC<PrepViewProps> = ({
       setRespecDraftMode(false);
       preDraftSnapshotRef.current = null;
       setTouchBadge(null);
-      setHoveredBadgeInfo(null);
       setUndoStack([]);
       setAttrs(normalizeAttrs(selfPriv.attributes));
       setStrategy({ ...selfPriv.strategy });
@@ -448,7 +448,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
     targetVal >= 9 && attrs[key] < 9 && hofLineCount >= GAME_CONSTANTS.MAX_HOF_LINES;
 
   const adjustAttr = (key: AttrKey, delta: number) => {
-    if (!canEdit) return;
+    if (!canAllocate) return;
     const cur = attrs[key];
     const min = lockedFloor[key];
     const nextVal = cur + delta;
@@ -462,7 +462,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
   };
 
   const setAttrDirect = (key: AttrKey, targetVal: number) => {
-    if (!canEdit) return;
+    if (!canAllocate) return;
     const cur = attrs[key];
     const min = lockedFloor[key];
     const clamped = Math.max(min, Math.min(GAME_CONSTANTS.MAX_ATTR_LEVEL, targetVal));
@@ -473,6 +473,37 @@ export const PrepView: React.FC<PrepViewProps> = ({
     const nextAttrs = { ...attrs, [key]: clamped };
     markNewlyUnlocked(attrs, nextAttrs);
     commitChange(nextAttrs, strategy, true);
+  };
+
+  // Pointer-capture scrubbing helper for 10-segment attribute bars (1:1 horizontal drag allocation)
+  const levelFromSegPointer = (bar: HTMLElement, clientX: number): number => {
+    const rect = bar.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(0.999, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Math.min(GAME_CONSTANTS.MAX_ATTR_LEVEL, Math.max(1, Math.floor(ratio * 10) + 1));
+  };
+
+  const handleSegPointerDown = (key: AttrKey, e: React.PointerEvent<HTMLDivElement>) => {
+    if (!canAllocate) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const targetLevel = levelFromSegPointer(e.currentTarget, e.clientX);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    scrubRef.current = { key, pointerId: e.pointerId, lastLevel: targetLevel };
+    setAttrDirect(key, targetLevel);
+  };
+
+  const handleSegPointerMove = (key: AttrKey, e: React.PointerEvent<HTMLDivElement>) => {
+    const active = scrubRef.current;
+    if (!active || active.key !== key || active.pointerId !== e.pointerId) return;
+    const targetLevel = levelFromSegPointer(e.currentTarget, e.clientX);
+    if (targetLevel === active.lastLevel) return;
+    active.lastLevel = targetLevel;
+    setAttrDirect(key, targetLevel);
+  };
+
+  const handleSegPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (scrubRef.current?.pointerId === e.pointerId) {
+      scrubRef.current = null;
+    }
   };
 
   const handleUndoStep = () => {
@@ -604,7 +635,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
                     <div
                       className="hp-bar-fill"
                       style={{
-                        width: `${Math.max(0, Math.min(100, (t.commanderHp / Math.max(1, maxCommanderHp)) * 100))}%`,
+                        transform: `scaleX(${Math.max(0, Math.min(1, t.commanderHp / Math.max(1, maxCommanderHp)))})`,
                         background: t.color,
                       }}
                     />
@@ -655,7 +686,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
                   <div
                     className="hp-bar-fill"
                     style={{
-                      width: `${Math.max(0, Math.min(100, (p.commanderHp / Math.max(1, maxCommanderHp)) * 100))}%`,
+                      transform: `scaleX(${Math.max(0, Math.min(1, p.commanderHp / Math.max(1, maxCommanderHp)))})`,
                       background: p.color,
                     }}
                   />
@@ -752,7 +783,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
             </span>
           )}
           <span className="points-badge mono-num">
-            余 {available}/{totalBudget} 点
+            余 <NumberFlow value={available} />/{totalBudget} 点
           </span>
           {!drawerMode && (
             <span className={`archetype-banner ${archetypeFlash ? 'prep-archetype-flash' : ''}`}>
@@ -836,6 +867,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
             onClick={() => setDrawerTab('build')}
           >
             十维加点（余 {available} 点）
+            {!!selfPriv.offeredModules?.length && !selfPriv.selectedModule && <span className="prep-drawer-tab-dot" title="可选战术模块" />}
           </button>
           <button
             type="button"
@@ -845,9 +877,6 @@ export const PrepView: React.FC<PrepViewProps> = ({
             onClick={() => setDrawerTab('tactics')}
           >
             大脑 · 底牌
-            {selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && !selfPriv.selectedModule && (
-              <span className="prep-drawer-tab-dot" title="本轮有可选战术模块" />
-            )}
           </button>
         </div>
       )}
@@ -920,6 +949,16 @@ export const PrepView: React.FC<PrepViewProps> = ({
           </span>
         </div>
       )}
+
+      {showDrawerBuild && !room.mirrorOpeningLocked && <BuildShelf
+        attrs={attrs} strategy={strategy} budget={totalBudget} floor={lockedFloor}
+        disabled={!canAllocate || !!pendingBuildOpId}
+        opening={room.round === 1 && !room.config.mutators?.includes('one_life')}
+        onApply={(next, brain) => {
+          markNewlyUnlocked(attrs, next);
+          commitChange(next, brain, true);
+        }}
+      />}
 
       {/* R1+ Commander Order Strip (in drawerMode shown on Tactics tab so attributes stay on first screen) */}
       {alive && showDrawerTactics && (() => {
@@ -1028,7 +1067,8 @@ export const PrepView: React.FC<PrepViewProps> = ({
       })()}
 
       {/* R2+ Unified Single-Slot Round Tactical Module Picker (2-pick-1; underdogs get 3rd slot) */}
-      {alive && showDrawerTactics && selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && (
+      {alive && showDrawerBuild && selfPriv.offeredModules && selfPriv.offeredModules.length > 0 && (
+        <details className="module-picks"><summary>战术模块 · {selfPriv.selectedModule ? TACTICAL_MODULE_META[selfPriv.selectedModule].name : selfPriv.offeredModules.length + " 选 1（免费）"}</summary>
         <div
           className="tactical-module-strip"
           style={{
@@ -1126,6 +1166,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
             )}
           </div>
         </div>
+        </details>
       )}
 
       {/* Local Respec Draft Banner (atomic commit — zero accidental empty-tank round) */}
@@ -1303,7 +1344,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
                       <button
                         type="button"
                         className="step-btn"
-                        disabled={!canEdit || val <= floor}
+                        disabled={!canAllocate || val <= floor}
                         onClick={() => adjustAttr(key, -1)}
                         aria-label={`减少${meta.name}`}
                       >
@@ -1315,7 +1356,7 @@ export const PrepView: React.FC<PrepViewProps> = ({
                       <button
                         type="button"
                         className="step-btn"
-                        disabled={!canEdit || nextStepBlocked}
+                        disabled={!canAllocate || nextStepBlocked}
                         onClick={() => adjustAttr(key, 1)}
                         title={
                           isHofBlockedFor(key, val + 1)
@@ -1331,8 +1372,16 @@ export const PrepView: React.FC<PrepViewProps> = ({
                     </div>
                   </div>
 
-                  {/* 10-segment accessible clickable bar */}
-                  <div className="seg-bar" role="group" aria-label={`${meta.name}点数刻度`}>
+                  {/* 10-segment accessible clickable & pointer-scrubbable bar */}
+                  <div
+                    className={clsx('seg-bar', { scrubbable: canAllocate })}
+                    role="group"
+                    aria-label={`${meta.name}点数刻度`}
+                    onPointerDown={(e) => handleSegPointerDown(key, e)}
+                    onPointerMove={(e) => handleSegPointerMove(key, e)}
+                    onPointerUp={handleSegPointerEnd}
+                    onPointerCancel={handleSegPointerEnd}
+                  >
                     {Array.from({ length: 10 }, (_, idx) => {
                       const segLevel = idx + 1;
                       const filled = segLevel <= val;
@@ -1355,8 +1404,11 @@ export const PrepView: React.FC<PrepViewProps> = ({
                         <button
                           key={segLevel}
                           type="button"
-                          className={`seg-cell ${thresholdClass} ${filled && isLocked ? 'seg-locked' : ''} ${isInPreview ? 'seg-preview' : ''}`}
-                          disabled={!canEdit || segLevel < floor || (!filled && !affordableJump)}
+                          className={clsx('seg-cell', thresholdClass, {
+                            'seg-locked': filled && isLocked,
+                            'seg-preview': isInPreview,
+                          })}
+                          disabled={!canAllocate || segLevel < floor || (!filled && !affordableJump)}
                           onMouseEnter={() => {
                             if (!isCoarsePointer && segLevel > val && affordableJump) {
                               setPreviewTarget({ key, level: segLevel });
@@ -1365,7 +1417,12 @@ export const PrepView: React.FC<PrepViewProps> = ({
                           onMouseLeave={() => {
                             setPreviewTarget((prev) => (prev?.key === key ? null : prev));
                           }}
-                          onClick={() => setAttrDirect(key, segLevel)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setAttrDirect(key, segLevel);
+                            }
+                          }}
                           style={{
                             background: filled
                               ? isLocked
@@ -1397,36 +1454,31 @@ export const PrepView: React.FC<PrepViewProps> = ({
                       const unlocked = val >= b.threshold;
                       const need = unlocked ? 0 : getAttrCostDelta(val, b.threshold);
                       const hofBlocked = !unlocked && isHofBlockedFor(key, b.threshold);
-                      const canJump = canEdit && !unlocked && !hofBlocked && need <= available;
+                      const canJump = canAllocate && !unlocked && !hofBlocked && need <= available;
                       const justPop = justUnlockedIds.has(b.id);
-                      return (
+                      const badgeCostHint = unlocked
+                        ? '已解锁生效'
+                        : hofBlocked
+                          ? `已达 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章上限，可用洗点券换线`
+                          : need <= available
+                            ? `点击花 ${need} 点解锁 · ${formatSpendImpactHint(need)}`
+                            : `还差 ${need - available} 点可解锁（需 ${need} 点）`;
+                      const badgeBtn = (
                         <button
-                          key={b.id}
                           type="button"
-                          className={`badge-pill ${unlocked ? `unlocked ${b.tier}` : ''} ${canJump ? 'affordable' : ''} ${justPop ? 'just-unlocked' : ''}`}
-                          onMouseEnter={(e) => {
-                            if (isCoarsePointer) return;
-                            setHoveredBadgeInfo({
-                              badge: b,
-                              el: e.currentTarget,
-                              rect: e.currentTarget.getBoundingClientRect(),
-                            });
-                            if (canJump) setPreviewTarget({ key, level: b.threshold });
-                          }}
-                          onFocus={(e) => {
-                            if (isCoarsePointer) return;
-                            setHoveredBadgeInfo({
-                              badge: b,
-                              el: e.currentTarget,
-                              rect: e.currentTarget.getBoundingClientRect(),
-                            });
+                          className={clsx('badge-pill', {
+                            unlocked,
+                            [b.tier]: unlocked,
+                            affordable: canJump,
+                            'just-unlocked': justPop,
+                          })}
+                          onMouseEnter={() => {
+                            if (!isCoarsePointer && canJump) {
+                              setPreviewTarget({ key, level: b.threshold });
+                            }
                           }}
                           onMouseLeave={() => {
-                            setHoveredBadgeInfo((prev) => (prev?.badge.id === b.id ? null : prev));
                             setPreviewTarget((prev) => (prev?.key === key ? null : prev));
-                          }}
-                          onBlur={() => {
-                            setHoveredBadgeInfo((prev) => (prev?.badge.id === b.id ? null : prev));
                           }}
                           onClick={() => {
                             if (isCoarsePointer) {
@@ -1453,6 +1505,18 @@ export const PrepView: React.FC<PrepViewProps> = ({
                             </span>
                           )}
                         </button>
+                      );
+                      return (
+                        <BlueprintTooltip
+                          key={b.id}
+                          disabled={isCoarsePointer}
+                          side="top"
+                          align="center"
+                          sideOffset={10}
+                          popupClassName={clsx('badge-popover', `tier-${b.tier}`)}
+                          trigger={badgeBtn}
+                          content={<BadgeTooltipCard badge={b} costHint={badgeCostHint} />}
+                        />
                       );
                     })}
                   </div>
@@ -1571,194 +1635,174 @@ export const PrepView: React.FC<PrepViewProps> = ({
         )}
       </div>
 
-      {/* Desktop Badge Hover / Focus Micro-Animation Popover */}
-      {!isCoarsePointer && hoveredBadgeInfo && (
-        <BadgeHoverPopover
-          badge={hoveredBadgeInfo.badge}
-          anchorEl={hoveredBadgeInfo.el}
-          anchorRect={hoveredBadgeInfo.rect}
-          costHint={(() => {
-            const b = hoveredBadgeInfo.badge;
-            if (attrs[b.attr] >= b.threshold) return '已解锁生效';
-            if (isHofBlockedFor(b.attr, b.threshold)) {
-              return `已达 ${GAME_CONSTANTS.MAX_HOF_LINES} 条名人堂紫章上限，可用洗点券换线`;
-            }
-            const need = getAttrCostDelta(attrs[b.attr], b.threshold);
-            if (need <= available) {
-              return `点击花 ${need} 点解锁 · ${formatSpendImpactHint(need)}`;
-            }
-            return `还差 ${need - available} 点可解锁（需 ${need} 点）`;
-          })()}
-        />
-      )}
-
-      {/* Touch Device Badge Detail Bottom Sheet (prevents accidental point spending) */}
-      {touchBadge && (() => {
-        const curVal = attrs[touchBadge.attr];
-        const needPts = curVal < touchBadge.threshold ? getAttrCostDelta(curVal, touchBadge.threshold) : 0;
-        const hofBlocked = curVal < touchBadge.threshold && isHofBlockedFor(touchBadge.attr, touchBadge.threshold);
-        return (
-        <div className="badge-sheet-backdrop" onClick={() => setTouchBadge(null)}>
-          <div
-            className="badge-sheet-card"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${touchBadge.name} 徽章详情`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className={`badge-popover-tier ${touchBadge.tier}`}>
-                  {ATTRIBUTES_META[touchBadge.attr].name} {touchBadge.threshold}点
-                </span>
-                <strong style={{ fontSize: 15 }}>{touchBadge.name}</strong>
-              </div>
-              <button
-                type="button"
-                className="rules-close-btn"
-                onClick={() => setTouchBadge(null)}
-                aria-label="关闭徽章详情"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="badge-preview-stage" style={{ display: 'flex', justifyContent: 'center' }}>
-              <BadgePreviewCanvas badgeId={touchBadge.id} />
-            </div>
-            <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              {touchBadge.desc}
-            </p>
-            {curVal < touchBadge.threshold && !hofBlocked && needPts <= available && (
-              <div
-                className="mono-num"
-                style={{
-                  fontSize: 12,
-                  fontWeight: 700,
-                  color:
-                    computeInterestPoints(available - needPts) < currentInterest
-                      ? '#b45309'
-                      : '#047857',
-                  background: 'var(--bg-card)',
-                  padding: '6px 9px',
-                  borderRadius: 4,
-                  border: '1px solid var(--border)',
-                }}
-              >
-                预算预览：{formatSpendImpactHint(needPts)}
-              </div>
-            )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTouchBadge(null)}>
-                关闭
-              </button>
-              {curVal < touchBadge.threshold && (
+      {/* Touch Device Badge Detail Bottom Drawer (Base UI Drawer: 1:1 drag, momentum flick, rubber-band) */}
+      <BlueprintDrawer
+        open={Boolean(touchBadge)}
+        onOpenChange={(next) => {
+          if (!next) setTouchBadge(null);
+        }}
+        ariaLabel={touchBadge ? `${touchBadge.name} 徽章详情` : '徽章详情'}
+      >
+        {touchBadge && (() => {
+          const curVal = attrs[touchBadge.attr];
+          const needPts = curVal < touchBadge.threshold ? getAttrCostDelta(curVal, touchBadge.threshold) : 0;
+          const hofBlocked = curVal < touchBadge.threshold && isHofBlockedFor(touchBadge.attr, touchBadge.threshold);
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className={`badge-popover-tier ${touchBadge.tier}`}>
+                    {ATTRIBUTES_META[touchBadge.attr].name} {touchBadge.threshold}点
+                  </span>
+                  <strong style={{ fontSize: 15 }}>{touchBadge.name}</strong>
+                </div>
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!canEdit || hofBlocked || needPts > available}
-                  onClick={() => {
-                    setAttrDirect(touchBadge.attr, touchBadge.threshold);
-                    setTouchBadge(null);
+                  className="rules-close-btn"
+                  onClick={() => setTouchBadge(null)}
+                  aria-label="关闭徽章详情"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="badge-preview-stage" style={{ display: 'flex', justifyContent: 'center' }}>
+                <BadgePreviewCanvas badgeId={touchBadge.id} />
+              </div>
+              <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                {touchBadge.desc}
+              </p>
+              {curVal < touchBadge.threshold && !hofBlocked && needPts <= available && (
+                <div
+                  className="mono-num"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color:
+                      computeInterestPoints(available - needPts) < currentInterest
+                        ? '#b45309'
+                        : '#047857',
+                    background: 'var(--bg-card)',
+                    padding: '6px 9px',
+                    borderRadius: 4,
+                    border: '1px solid var(--border)',
                   }}
                 >
-                  {hofBlocked
-                    ? `名人堂紫章上限已满 (${GAME_CONSTANTS.MAX_HOF_LINES}/${GAME_CONSTANTS.MAX_HOF_LINES})`
-                    : needPts <= available
-                      ? `花 ${needPts} 点升至 ${touchBadge.threshold}`
-                      : `点数不足（缺 ${needPts - available} 点）`}
-                </button>
+                  预算预览：{formatSpendImpactHint(needPts)}
+                </div>
               )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTouchBadge(null)}>
+                  关闭
+                </button>
+                {curVal < touchBadge.threshold && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!canAllocate || hofBlocked || needPts > available}
+                    onClick={() => {
+                      setAttrDirect(touchBadge.attr, touchBadge.threshold);
+                      setTouchBadge(null);
+                    }}
+                  >
+                    {hofBlocked
+                      ? `名人堂紫章上限已满 (${GAME_CONSTANTS.MAX_HOF_LINES}/${GAME_CONSTANTS.MAX_HOF_LINES})`
+                      : needPts <= available
+                        ? `花 ${needPts} 点升至 ${touchBadge.threshold}`
+                        : `点数不足（缺 ${needPts - available} 点）`}
+                  </button>
+                )}
+              </div>
             </div>
+          );
+        })()}
+      </BlueprintDrawer>
+
+      {/* Respec Confirmation Modal (Base UI Dialog: true focus trap, Escape/backdrop dismiss, centered enter/exit) */}
+      <BlueprintDialog
+        open={showRespecModal}
+        onOpenChange={setShowRespecModal}
+        ariaLabel="确认使用洗点券"
+        className="modal-card"
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <div className="panel-title" style={{ color: '#6d28d9' }}>
+            <AlertTriangle size={18} /> 确认使用洗点券？
+          </div>
+          <ModalCountdown phaseEndsAt={room.phaseEndsAt} />
+        </div>
+
+        <div
+          style={{
+            background: 'var(--bg-card)',
+            border: '1px solid var(--border)',
+            borderRadius: 4,
+            padding: '10px 12px',
+            fontSize: 12.5,
+            lineHeight: 1.6,
+            color: 'var(--text-main)',
+          }}
+        >
+          <div>
+            当前状态：已锁定 <strong className="mono-num">{lockedSpent}</strong> 点 + 本轮新增{' '}
+            <strong className="mono-num">{roundSpent}</strong> 点 + 剩余{' '}
+            <strong className="mono-num">{available}</strong> 点
+          </div>
+          <div>
+            洗点结果：清空返还全部{' '}
+            <strong className="mono-num" style={{ color: '#047857' }}>
+              {totalBudget} 点
+            </strong>
+            可重新分配，消耗 <strong>1 张洗点券</strong>（剩余 {selfPriv.respecCoupons - 1} 张），大脑策略保留不变。
           </div>
         </div>
-        );
-      })()}
 
-      {/* Respec Confirmation Modal (Cost-transparent) */}
-      {showRespecModal && (
-        <div className="modal-backdrop" onClick={() => setShowRespecModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="确认使用洗点券">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <div className="panel-title" style={{ color: '#6d28d9' }}>
-                <AlertTriangle size={18} /> 确认使用洗点券？
-              </div>
-              <ModalCountdown phaseEndsAt={room.phaseEndsAt} />
-            </div>
+        {lockedSpent === 0 && (
+          <div
+            style={{
+              fontSize: 12,
+              color: '#b45309',
+              background: '#fffbeb',
+              border: '1px solid rgba(180,83,9,0.3)',
+              borderRadius: 4,
+              padding: '7px 10px',
+              fontWeight: 700,
+            }}
+          >
+            提示：你当前还没有已锁定的历史加点，直接点「撤本轮」即可免费重配，无需消耗洗点券！
+          </div>
+        )}
 
-            <div
-              style={{
-                background: 'var(--bg-card)',
-                border: '1px solid var(--border)',
-                borderRadius: 4,
-                padding: '10px 12px',
-                fontSize: 12.5,
-                lineHeight: 1.6,
-                color: 'var(--text-main)',
+        <p style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+          点击下方将先进入<strong>本地洗点草稿模式</strong>（不立刻扣券）：重配完成后点击「确认洗点生效」才会一次性消耗 1 张洗点券；若中途取消或倒计时结束，将自动保留原构筑且不扣券。
+        </p>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 2, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowRespecModal(false)}>
+            取消
+          </button>
+          {lockedSpent === 0 && hasRoundEdits && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={!canEdit}
+              onClick={() => {
+                handleRevertRoundPoints();
+                setShowRespecModal(false);
               }}
             >
-              <div>
-                当前状态：已锁定 <strong className="mono-num">{lockedSpent}</strong> 点 + 本轮新增{' '}
-                <strong className="mono-num">{roundSpent}</strong> 点 + 剩余{' '}
-                <strong className="mono-num">{available}</strong> 点
-              </div>
-              <div>
-                洗点结果：清空返还全部{' '}
-                <strong className="mono-num" style={{ color: '#047857' }}>
-                  {totalBudget} 点
-                </strong>
-                可重新分配，消耗 <strong>1 张洗点券</strong>（剩余 {selfPriv.respecCoupons - 1} 张），大脑策略保留不变。
-              </div>
-            </div>
-
-            {lockedSpent === 0 && (
-              <div
-                style={{
-                  fontSize: 12,
-                  color: '#b45309',
-                  background: '#fffbeb',
-                  border: '1px solid rgba(180,83,9,0.3)',
-                  borderRadius: 4,
-                  padding: '7px 10px',
-                  fontWeight: 700,
-                }}
-              >
-                提示：你当前还没有已锁定的历史加点，直接点「撤本轮」即可免费重配，无需消耗洗点券！
-              </div>
-            )}
-
-            <p style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-              点击下方将先进入<strong>本地洗点草稿模式</strong>（不立刻扣券）：重配完成后点击「确认洗点生效」才会一次性消耗 1 张洗点券；若中途取消或倒计时结束，将自动保留原构筑且不扣券。
-            </p>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 2, flexWrap: 'wrap' }}>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowRespecModal(false)}>
-                取消
-              </button>
-              {lockedSpent === 0 && hasRoundEdits && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!canEdit}
-                  onClick={() => {
-                    handleRevertRoundPoints();
-                    setShowRespecModal(false);
-                  }}
-                >
-                  免费撤回本轮（不耗券）
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-purple btn-sm"
-                disabled={!canEdit}
-                onClick={startRespecDraft}
-              >
-                <RotateCcw size={14} /> 进入洗点草稿（确认后扣 1 券）
-              </button>
-            </div>
-          </div>
+              免费撤回本轮（不耗券）
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-purple btn-sm"
+            disabled={!canEdit}
+            onClick={startRespecDraft}
+          >
+            <RotateCcw size={14} /> 进入洗点草稿（确认后扣 1 券）
+          </button>
         </div>
-      )}
+      </BlueprintDialog>
       {/* GoldPointsMedallion is now docked inline in the right column to eliminate desktop occlusion */}
     </div>
   );

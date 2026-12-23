@@ -88,6 +88,7 @@ import {
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
 import {
+  type CombatTuning,
   assignParticipantSpawns,
   BattleSimulation,
   type SimParticipant,
@@ -189,6 +190,7 @@ interface Room {
   champion?: RoomStatePayload['champion'];
   matchAwards?: MatchFunAward[];
   seriesMatchCount: number;
+  seriesRoster?: string;
   seriesRecords: Map<string, SeriesRecordEntry>;
   nextHornEventId: number;
   eliminationCounter: number;
@@ -257,7 +259,16 @@ export interface MatchParticipantRewardEvent {
   awardIds: string[];
 }
 
+/** Offline bench only. Never read from a room config or client message. */
+export interface BalanceTrial extends CombatTuning {
+  mvpPoints?: number;
+  maxWinBonus?: number;
+  uniformBrain?: boolean;
+  swapSpawns?: boolean;
+}
+
 export interface RoomManagerOptions {
+  trial?: BalanceTrial;
   launchAnimMs?: number;
   onMatchSettled?: (events: MatchParticipantRewardEvent[]) => void;
 }
@@ -265,6 +276,7 @@ export interface RoomManagerOptions {
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
   private readonly socketToRoom = new Map<string, { roomCode: string; playerId: string }>();
+  private readonly trial?: BalanceTrial;
   private readonly launchAnimMs: number;
   private readonly onMatchSettled?: (events: MatchParticipantRewardEvent[]) => void;
 
@@ -272,6 +284,7 @@ export class RoomManager {
     private readonly broadcaster: RoomBroadcaster,
     options?: RoomManagerOptions,
   ) {
+    this.trial = options?.trial;
     this.launchAnimMs = options?.launchAnimMs ?? GAME_CONSTANTS.LAUNCH_ANIM_MS;
     this.onMatchSettled = options?.onMatchSettled;
   }
@@ -953,6 +966,12 @@ export class RoomManager {
     const { room, player } = ctx;
     if (!player.isHost || room.phase !== 'lobby') return;
 
+    if (partial.seriesLength === 0 || partial.seriesLength === 3 || partial.seriesLength === 5) {
+      if ((room.config.seriesLength ?? 0) !== partial.seriesLength) {
+        this.clearSeries(room);
+        room.config.seriesLength = partial.seriesLength;
+      }
+    }
     const prevTeamCount = room.config.teamCount;
     if (partial.mode === 'ffa' || partial.mode === 'team') {
       room.config.mode = partial.mode;
@@ -1218,6 +1237,13 @@ export class RoomManager {
       }
     }
 
+    if (room.config.seriesLength && new Set(room.players.map(p =>
+      room.config.mode === 'team' ? p.teamId : p.id)).size !== 2) {
+      this.broadcaster.sendError(socketId, '固定赛制仅限两人混战或两支队伍');
+      this.broadcastRoomState(room);
+      return;
+    }
+
     // F1: Enforce roster confirmation uniformly for all multiplayer rooms (regardless of lobbyStep)
     const otherOnlineHumans = room.players.filter(
       (p) => !p.isBot && p.connected && p.id !== player.id,
@@ -1240,6 +1266,7 @@ export class RoomManager {
       player.rosterReady = true;
     }
 
+    this.prepareSeries(room);
     // Initialize match state
     this.clearAllDisconnectTimers(room);
     room.matchId = makeId('match');
@@ -1466,6 +1493,7 @@ export class RoomManager {
 
     // Remove departed/disconnected humans while keeping online players, bots, teams, colors & config
     room.players = room.players.filter((p) => p.isBot || (p.connected && !p.leftMatchEnd));
+    this.prepareSeries(room);
     if (!room.players.some((p) => !p.isBot && p.isHost && p.connected)) {
       this.transferHostToOnlineHuman(room);
     }
@@ -1538,10 +1566,22 @@ export class RoomManager {
     const ctx = this.getContext(socketId);
     if (!ctx) return;
     const { room, player } = ctx;
-    if (!player.isHost) return;
+    if (!player.isHost || (room.phase !== 'lobby' && room.phase !== 'match_end')) return;
+    this.clearSeries(room);
+    this.broadcastRoomState(room);
+  }
+
+  private clearSeries(room: Room) {
     room.seriesMatchCount = 0;
     room.seriesRecords.clear();
-    this.broadcastRoomState(room);
+    room.seriesRoster = undefined;
+  }
+
+  private prepareSeries(room: Room) {
+    if (!room.config.seriesLength) return;
+    const roster = room.players.map(p => p.id + '/' + (room.config.mode === 'team' ? p.teamId : 'ffa')).sort().join(',');
+    if (roster !== room.seriesRoster || this.buildSeriesState(room)?.winnerKey) this.clearSeries(room);
+    room.seriesRoster = roster;
   }
 
   private prepareNextArena(room: Room, forRound: number): ArenaPreview {
@@ -1611,6 +1651,7 @@ export class RoomManager {
     room.currentMazeId = prepMaze.id;
     const aliveForSpawns = room.players.filter((p) => p.aliveInMatch);
     const assignedPrepSpawns = assignParticipantSpawns(prepMaze, room.config.mode, aliveForSpawns);
+    if (this.trial?.swapSpawns) assignedPrepSpawns.reverse();
     room.roundSpawns = aliveForSpawns.map((p, idx) => {
       const sp = assignedPrepSpawns[idx];
       return {
@@ -2637,7 +2678,7 @@ export class RoomManager {
           : p.color,
       teamId: p.teamId,
       attributes: { ...p.attributes },
-      strategy: { ...p.strategy },
+      strategy: this.trial?.uniformBrain ? DEFAULT_STRATEGY() : { ...p.strategy },
       aiDifficulty: p.isBot ? normalizeAiDifficulty(room.config.aiDifficulty) : 'high',
       economyRankRatio: maxPts === minPts ? 0.5 : (p.totalPointsEarned - minPts) / ptsSpan,
       tacticalModule: p.selectedModule ?? null,
@@ -2671,6 +2712,7 @@ export class RoomManager {
       isGuaranteedFinalDuel,
       mutators: room.config.mutators ?? [],
       bountyTargetId: room.activeBounty?.targetId ?? null,
+      tuning: this.trial,
       preassignedSpawns,
     });
     room.battleLingerRemaining = 0;
@@ -2868,6 +2910,11 @@ export class RoomManager {
     this.broadcaster.sendBattlePrivate(player.socketId, state);
   }
 
+  private streakBonus(count: number, won: boolean): number {
+    const bonus = computeStreakBonus(count);
+    return won ? Math.min(bonus, this.trial?.maxWinBonus ?? bonus) : bonus;
+  }
+
   private finishBattle(room: Room): void {
     const sim = room.sim;
     if (!sim || !sim.result) return;
@@ -2930,7 +2977,7 @@ export class RoomManager {
               ? (TEAM_META[mvpCand.player.teamId]?.color ?? mvpCand.player.color)
               : mvpCand.player.color,
           score: mvpCand.score,
-          bonusPoints: GAME_CONSTANTS.MVP_BONUS_POINTS,
+          bonusPoints: (this.trial?.mvpPoints ?? GAME_CONSTANTS.MVP_BONUS_POINTS),
         }
       : undefined;
 
@@ -3036,7 +3083,7 @@ export class RoomManager {
           const streakCount = isWin ? m.winStreak : m.lossStreak;
           if (isWin) m.maxWinStreakReached = Math.max(m.maxWinStreakReached, m.winStreak);
           teamStreakCount = Math.max(teamStreakCount, streakCount);
-          const streakBonus = computeStreakBonus(streakCount);
+          const streakBonus = this.streakBonus(streakCount, isWin);
           const interestPts = m.lockedInterestPoints;
           m.lockedInterestPoints = 0;
 
@@ -3044,7 +3091,7 @@ export class RoomManager {
             m.id === mvpPlayerId ? 'mvp' : m.id === svpPlayerId ? 'svp' : undefined;
           const awardPts =
             award === 'mvp'
-              ? GAME_CONSTANTS.MVP_BONUS_POINTS
+              ? (this.trial?.mvpPoints ?? GAME_CONSTANTS.MVP_BONUS_POINTS)
               : award === 'svp'
                 ? GAME_CONSTANTS.SVP_BONUS_POINTS
                 : 0;
@@ -3104,7 +3151,7 @@ export class RoomManager {
         }
 
         const teamBasePts = getPacePreset(room.config.pace).baseRoundPoints;
-        const teamStreakBonus = computeStreakBonus(teamStreakCount);
+        const teamStreakBonus = this.streakBonus(teamStreakCount, isWin);
         const teamSharedGained =
           teamBasePts + teamStreakBonus + teamCapturePts + teamKills;
 
@@ -3211,7 +3258,7 @@ export class RoomManager {
         }
         const streakCount = isWin ? p.winStreak : p.lossStreak;
         if (isWin) p.maxWinStreakReached = Math.max(p.maxWinStreakReached, p.winStreak);
-        const streakBonus = computeStreakBonus(streakCount);
+        const streakBonus = this.streakBonus(streakCount, isWin);
         const interestPts = p.lockedInterestPoints;
         p.lockedInterestPoints = 0;
 
@@ -3219,7 +3266,7 @@ export class RoomManager {
           p.id === mvpPlayerId ? 'mvp' : p.id === svpPlayerId ? 'svp' : undefined;
         const awardPts =
           award === 'mvp'
-            ? GAME_CONSTANTS.MVP_BONUS_POINTS
+            ? (this.trial?.mvpPoints ?? GAME_CONSTANTS.MVP_BONUS_POINTS)
             : award === 'svp'
               ? GAME_CONSTANTS.SVP_BONUS_POINTS
               : 0;
@@ -3528,9 +3575,13 @@ export class RoomManager {
                 ? p.teamId !== null && room.champion.id === `team_${p.teamId}`
                 : room.champion.id === p.id
               : false;
-            const awardIds = (room.matchAwards ?? [])
-              .filter((a) => a.playerId === p.id)
-              .map((a) => a.id);
+            // Personal cosmetic milestones are independent of the three podium slots.
+            const earned = new Set((room.matchAwards ?? []).filter(a => a.playerId === p.id).map(a => a.id));
+            if (p.lowHpClutchTotal >= 1) earned.add('medical_miracle');
+            if (p.multiBounceKillsTotal >= 1) earned.add('ricochet_phd');
+            if (p.wallsBrokenTotal >= 3) earned.add('demolition_chief');
+            if (p.zoneControlSecTotal >= 12) earned.add('zone_landlord');
+            const awardIds = [...earned];
             return {
               matchId: room.matchId,
               roomCode: room.code,
@@ -3805,6 +3856,8 @@ export class RoomManager {
         a.name.localeCompare(b.name),
     );
     return {
+      winnerKey: room.config.seriesLength && leaderboard[0]?.wins >= Math.ceil(room.config.seriesLength / 2)
+        ? leaderboard[0].key : undefined,
       matchCount: room.seriesMatchCount,
       leaderboard,
     };

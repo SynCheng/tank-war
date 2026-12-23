@@ -1,24 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { KillCause, RoomStatePayload, RoundSummary } from '@tank-war/shared';
 import { ChevronLeft, ChevronRight, Shield, Swords } from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import clsx from 'clsx';
+
+import { CAUSES as CAUSE_LABELS } from '../game/review';
 
 interface RoundStatsDrawerProps {
   room: RoomStatePayload;
 }
-
-const CAUSE_LABELS: Record<KillCause, string> = {
-  direct: '直射',
-  ricochet: '反弹',
-  splash: '高爆溅射',
-  self_ricochet: '自身反弹',
-  self_splash: '自身溅射',
-  poison: '毒圈',
-  mine: '感应地雷',
-  turret: '哨戒炮',
-  sniper: '狙击光束',
-  hazard: '过载地板',
-  canister: '能量罐',
-};
 
 interface StatRow {
   key: string;
@@ -42,6 +32,7 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
   const [metric, setMetric] = useState<'dealt' | 'taken'>('dealt');
   const [selectedRound, setSelectedRound] = useState<number | null>(null);
   const [focusedRowKey, setFocusedRowKey] = useState<string | null>(null);
+  const shouldReduceMotion = Boolean(useReducedMotion());
 
   const history: RoundSummary[] = useMemo(() => {
     if (room.roundHistory && room.roundHistory.length > 0) return room.roundHistory;
@@ -162,7 +153,7 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
   }, [rows, metric]);
 
   return (
-    <div className={`round-stats-drawer-anchor ${open ? 'open' : ''}`}>
+    <div className={clsx('round-stats-drawer-anchor', { open })}>
       {/* Generous transparent hit target for inner-left triangle button */}
       <button
         type="button"
@@ -177,21 +168,42 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
         </span>
       </button>
 
+      <AnimatePresence>
       {open && (
-        <div className="round-stats-panel" role="region" aria-label="回合战报">
+        <motion.div
+          className="round-stats-panel"
+          role="region"
+          aria-label="回合战报"
+          initial={{
+            opacity: 0,
+            x: shouldReduceMotion ? 0 : 12,
+            scale: shouldReduceMotion ? 1 : 0.97,
+          }}
+          animate={{ opacity: 1, x: 0, scale: 1 }}
+          exit={{
+            opacity: 0,
+            x: shouldReduceMotion ? 0 : 8,
+            scale: shouldReduceMotion ? 1 : 0.98,
+          }}
+          transition={
+            shouldReduceMotion
+              ? { duration: 0.15 }
+              : { type: 'spring', bounce: 0, duration: 0.28 }
+          }
+        >
           <div className="round-stats-head">
             <strong>回合战报</strong>
             <div className="round-stats-metric-tabs">
               <button
                 type="button"
-                className={metric === 'dealt' ? 'active' : ''}
+                className={clsx({ active: metric === 'dealt' })}
                 onClick={() => setMetric('dealt')}
               >
                 <Swords size={12} /> 造成伤害
               </button>
               <button
                 type="button"
-                className={metric === 'taken' ? 'active' : ''}
+                className={clsx({ active: metric === 'taken' })}
                 onClick={() => setMetric('taken')}
               >
                 <Shield size={12} /> 承受伤害
@@ -205,7 +217,7 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
                 <button
                   key={h.round}
                   type="button"
-                  className={`mono-num ${activeSummary?.round === h.round ? 'active' : ''}`}
+                  className={clsx('mono-num', { active: activeSummary?.round === h.round })}
                   onClick={() => setSelectedRound(h.round)}
                 >
                   R{h.round}
@@ -239,7 +251,10 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
                   return (
                     <div
                       key={r.key}
-                      className={`round-stat-row ${r.isTeamHeader ? 'team-sub' : ''} ${r.isSelf ? 'self' : ''}`}
+                      className={clsx('round-stat-row', {
+                        'team-sub': r.isTeamHeader,
+                        self: r.isSelf,
+                      })}
                       role={r.isTeamHeader ? undefined : 'button'}
                       tabIndex={r.isTeamHeader ? undefined : 0}
                       aria-expanded={r.isTeamHeader ? undefined : showDetail}
@@ -272,7 +287,7 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
                           <div
                             className="round-stat-bar-fill"
                             style={{
-                              width: `${pct}%`,
+                              transform: `scaleX(${pct / 100})`,
                               background: metric === 'dealt' ? r.color : '#0284c7',
                             }}
                           />
@@ -297,8 +312,9 @@ export const RoundStatsDrawer: React.FC<RoundStatsDrawerProps> = ({ room }) => {
               </div>
             </>
           )}
-        </div>
+        </motion.div>
       )}
+      </AnimatePresence>
     </div>
   );
 };

@@ -4,6 +4,19 @@ All notable changes to **Tank War** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] - 2026-12-21
+
+### Added
+- Three 12-point openings with cost, badge and interest previews. Save and compare up to twelve builds per local profile.
+- Live private vitals, order and module status, battle feed, tank tracking and a five-second death recap with next-round strategy drafting.
+- Spawn guidance, personal and team settlement summaries, match review, and best-of-three or best-of-five series for two opposing sides.
+- Local practice and daily challenges using the battle engine in a Web Worker. Daily first wins unlock home avatar frames on this device.
+
+### Fixed
+- Buffer public highlight clips on receipt, keep the selected event through next-round prep and fall back to text when frames are missing.
+- Credit four cosmetic milestones independently of podium placement and display collection progress.
+- Added [offline balance experiments](docs/balance-v2.1.md). Live combat and economy defaults are unchanged.
+
 ## [2.0.1] - 2026-12-18
 
 ### Security & Persistence (P0 Fixes)

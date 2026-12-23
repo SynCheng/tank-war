@@ -6,8 +6,11 @@ import {
   type RoomStatePayload,
 } from '@tank-war/shared';
 import { Bell, Megaphone, Volume2, VolumeX } from 'lucide-react';
+import { Slider } from '@base-ui/react/slider';
+import clsx from 'clsx';
 import { sfx } from '../sfx';
 import { RulesButton } from './RulesButton';
+import { BlueprintPopover } from './ui/BlueprintOverlay';
 
 interface MatchTopBarProps {
   room: RoomStatePayload;
@@ -32,14 +35,12 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
   const [hornMuted, setHornMuted] = useState(() => sfx.isHornMuted());
   const [bellVol, setBellVol] = useState(() => sfx.getBellVolume());
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
-  const [pulseSec, setPulseSec] = useState<number | null>(null);
 
   // Deduplicate bell strikes per `${matchId}:${round}:${sec}` across redraws/reconnects/tab resume
   const rungKeysRef = useRef<Set<string>>(new Set());
   const prevSecRef = useRef<number | null>(null);
   const wasHiddenRef = useRef(false);
-  const audioMenuWrapRef = useRef<HTMLDivElement | null>(null);
-  const pulseTimerRef = useRef<number | null>(null);
+  const centerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return sfx.subscribe(() => {
@@ -50,24 +51,6 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
   }, []);
 
   useEffect(() => {
-    if (!audioMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (audioMenuWrapRef.current && !audioMenuWrapRef.current.contains(e.target as Node)) {
-        setAudioMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAudioMenuOpen(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [audioMenuOpen]);
-
-  useEffect(() => {
     const onVis = () => {
       if (document.visibilityState === 'hidden') {
         wasHiddenRef.current = true;
@@ -76,7 +59,6 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
     document.addEventListener('visibilitychange', onVis);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
-      if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
     };
   }, []);
 
@@ -93,10 +75,9 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
   // Reset prevSec when round or phase changes (do NOT ring retroactively on reconnect at 0.4s!)
   useEffect(() => {
     prevSecRef.current = null;
-    setPulseSec(null);
   }, [room.matchId, room.round, room.phase]);
 
-  // 3-2-1 Prep Bell Trigger (Section 3.1)
+  // 3-2-1 Prep Bell Trigger (Section 3.1) — WAAPI pulse synced to the exact audio frame
   useEffect(() => {
     if (room.phase !== 'prep') return;
 
@@ -122,11 +103,17 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
         if (!sfx.isMuted()) {
           sfx.playPrepBell(secsLeft);
         }
-        setPulseSec(secsLeft);
-        if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
-        pulseTimerRef.current = window.setTimeout(() => {
-          setPulseSec((cur) => (cur === secsLeft ? null : cur));
-        }, 420);
+        const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+        if (!reduced && centerRef.current && typeof centerRef.current.animate === 'function') {
+          centerRef.current.animate(
+            [
+              { transform: 'scale(1)' },
+              { transform: 'scale(1.06)', offset: 0.25 },
+              { transform: 'scale(1)' },
+            ],
+            { duration: 280, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' },
+          );
+        }
       }
     }
     prevSecRef.current = secsLeft;
@@ -226,14 +213,18 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
       </div>
 
       <div
-        className={`match-topbar-center ${isBellWindow ? 'bell-urgent' : ''} ${pulseSec ? 'bell-pulse' : ''} ${poisonActive ? 'poison' : ''}`}
+        ref={centerRef}
+        className={clsx('match-topbar-center', {
+          'bell-urgent': isBellWindow,
+          poison: poisonActive,
+        })}
       >
         <div className="match-clock-row mono-num">
           <span className="match-round-label">第 {room.round} 回合</span>
           <span className="match-dot">·</span>
           <span className="match-stage-pill">{stageLabel}</span>
           <span className="match-dot">·</span>
-          <span className={`match-clock-num ${isBellWindow ? 'urgent' : ''}`}>
+          <span className={clsx('match-clock-num', { urgent: isBellWindow })}>
             {formatClock(secsLeft)}
           </span>
         </div>
@@ -241,68 +232,83 @@ export const MatchTopBar: React.FC<MatchTopBarProps> = ({ room, battleSnap }) =>
       </div>
 
       <div className="match-topbar-right">
-        <div ref={audioMenuWrapRef} style={{ position: 'relative' }}>
+        <BlueprintPopover
+          open={audioMenuOpen}
+          onOpenChange={setAudioMenuOpen}
+          side="bottom"
+          align="end"
+          sideOffset={8}
+          popupClassName="bell-audio-popover"
+          trigger={
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              title="音效与倒计时钟声设置 (M 静音)"
+              aria-label="音效与倒计时钟声设置"
+            >
+              {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+            </button>
+          }
+        >
+          <div className="bell-pop-row">
+            <span>全局音效</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setMuted(sfx.toggleMute())}
+            >
+              {muted ? '已静音（点击开启）' : '开启中（点击静音）'}
+            </button>
+          </div>
+          <div className="bell-pop-row">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Megaphone size={12} /> 坦克喇叭
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setHornMuted(sfx.toggleHornMute())}
+            >
+              {hornMuted ? '已静音（点击开启）' : '开启中（点击静音）'}
+            </button>
+          </div>
+          <div className="bell-pop-row">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Bell size={12} /> 3秒钟声音量
+            </span>
+            <span className="mono-num">{Math.round(bellVol * 100)}%</span>
+          </div>
+          <Slider.Root
+            className="bp-slider-root"
+            min={0}
+            max={100}
+            value={Math.round(bellVol * 100)}
+            onValueChange={(val) => {
+              const num = Array.isArray(val) ? val[0] : val;
+              setBellVol(sfx.setBellVolume(num / 100));
+            }}
+            onValueCommitted={() => {
+              if (!sfx.isMuted()) sfx.previewPrepBell();
+            }}
+          >
+            <Slider.Control className="bp-slider-control">
+              <Slider.Track className="bp-slider-track">
+                <Slider.Indicator className="bp-slider-indicator" />
+                <Slider.Thumb className="bp-slider-thumb" aria-label="3秒钟声音量" />
+              </Slider.Track>
+            </Slider.Control>
+          </Slider.Root>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => setAudioMenuOpen((v) => !v)}
-            title="音效与倒计时钟声设置 (M 静音)"
-            aria-label="音效与倒计时钟声设置"
-            aria-expanded={audioMenuOpen}
+            style={{ width: '100%' }}
+            onClick={() => {
+              sfx.previewPrepBell();
+            }}
           >
-            {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+            试听倒计时钟声
           </button>
-          {audioMenuOpen && (
-            <div className="bell-audio-popover" onClick={(e) => e.stopPropagation()}>
-              <div className="bell-pop-row">
-                <span>全局音效</span>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setMuted(sfx.toggleMute())}
-                >
-                  {muted ? '已静音（点击开启）' : '开启中（点击静音）'}
-                </button>
-              </div>
-              <div className="bell-pop-row">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Megaphone size={12} /> 坦克喇叭
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setHornMuted(sfx.toggleHornMute())}
-                >
-                  {hornMuted ? '已静音（点击开启）' : '开启中（点击静音）'}
-                </button>
-              </div>
-              <div className="bell-pop-row">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Bell size={12} /> 3秒钟声音量
-                </span>
-                <span className="mono-num">{Math.round(bellVol * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={Math.round(bellVol * 100)}
-                onChange={(e) => setBellVol(sfx.setBellVolume(Number(e.target.value) / 100))}
-                style={{ width: '100%' }}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                style={{ width: '100%', marginTop: 4 }}
-                onClick={() => {
-                  sfx.previewPrepBell();
-                }}
-              >
-                试听倒计时钟声
-              </button>
-            </div>
-          )}
-        </div>
+        </BlueprintPopover>
         <RulesButton />
       </div>
     </header>

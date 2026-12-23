@@ -12,7 +12,8 @@ import type {
   TacticalModuleId,
 } from '@tank-war/shared';
 import { DEFAULT_BOARD_ID, DEFAULT_POSTER_ID } from '@tank-war/shared';
-import { AlertCircle, Sparkles, Wifi } from 'lucide-react';
+import { Tooltip } from '@base-ui/react/tooltip';
+import { Toaster, toast } from 'sonner';
 import { accountApi } from './accountApi';
 import { type ConnectionStatus, getTankClient } from './socket';
 import { sfx } from './sfx';
@@ -28,6 +29,8 @@ import type { OpponentWatchNote } from './components/PrepView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeView } from './components/HomeView';
 import { RulesButton, RulesContext } from './components/RulesButton';
+
+import { ProfileScope } from './profileScope';
 
 const loadLobbyView = () =>
   import('./components/LobbyView').then((m) => ({ default: m.LobbyView }));
@@ -60,14 +63,21 @@ const StageLoadingFallback: React.FC = () => (
 
 export default function App() {
   const [room, setRoom] = useState<RoomStatePayload | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorSeq, setErrorSeq] = useState(0);
   const [connStatus, setConnStatus] = useState<ConnectionStatus>('idle');
   const [pendingAction, setPendingAction] = useState<'create' | 'quick' | 'join' | null>(null);
   const [watchNotes, setWatchNotes] = useState<OpponentWatchNote[]>([]);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [rulesMounted, setRulesMounted] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [accountMounted, setAccountMounted] = useState(false);
   const [collectionOpen, setCollectionOpen] = useState(false);
+  const [collectionMounted, setCollectionMounted] = useState(false);
+
+  const handleSetRulesOpen = (next: boolean) => {
+    if (next) setRulesMounted(true);
+    setRulesOpen(next);
+  };
   const [profile, setProfile] = useState<ProfileSyncPayload | null>(null);
   const [syncState, setSyncState] = useState<AccountSyncState>('syncing');
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
@@ -77,14 +87,21 @@ export default function App() {
   const [equippedBoardId, setEquippedBoardId] = useState<string>(
     () => safeLocalGet('tankwar_board') || DEFAULT_BOARD_ID,
   );
-  const [unlockNotice, setUnlockNotice] = useState<string | null>(null);
   const [initialResetToken, setInitialResetToken] = useState<string | null>(null);
-  const errorTimerRef = useRef<number | null>(null);
-  const unlockTimerRef = useRef<number | null>(null);
   const prevPhaseRef = useRef<string | null>(null);
   const prevOwnedCountRef = useRef<number | null>(null);
   const profileRef = useRef<ProfileSyncPayload | null>(null);
   const rewardSyncTimersRef = useRef<number[]>([]);
+
+  const openAccount = () => {
+    setAccountMounted(true);
+    setAccountOpen(true);
+  };
+
+  const openCollection = () => {
+    setCollectionMounted(true);
+    setCollectionOpen(true);
+  };
 
   const applySyncedProfile = (next: ProfileSyncPayload | null) => {
     profileRef.current = next;
@@ -95,9 +112,13 @@ export default function App() {
       const totalOwned = next.ownedPosters.length + next.ownedBoards.length;
       if (prevOwnedCountRef.current !== null && totalOwned > prevOwnedCountRef.current) {
         const delta = totalOwned - prevOwnedCountRef.current;
-        setUnlockNotice(`新收藏 +${delta} 件已解锁`);
-        if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
-        unlockTimerRef.current = window.setTimeout(() => setUnlockNotice(null), 5000);
+        toast.success(`新收藏 +${delta} 件已解锁`, {
+          duration: 5000,
+          action: {
+            label: '查看收藏',
+            onClick: () => openCollection(),
+          },
+        });
       }
       prevOwnedCountRef.current = totalOwned;
       setEquippedPosterId(next.equippedPosterId);
@@ -166,6 +187,7 @@ export default function App() {
 
     if (resetTok) {
       setInitialResetToken(resetTok);
+      setAccountMounted(true);
       setAccountOpen(true);
       params.delete('reset_token');
       const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
@@ -242,8 +264,6 @@ export default function App() {
     return () => {
       for (const id of rewardSyncTimersRef.current) window.clearTimeout(id);
       rewardSyncTimersRef.current = [];
-      if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
-      if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
     };
   }, []);
 
@@ -259,10 +279,8 @@ export default function App() {
   })();
 
   const showError = (msg: string) => {
-    setErrorMsg(msg);
     setErrorSeq((n) => n + 1);
-    if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
-    errorTimerRef.current = window.setTimeout(() => setErrorMsg(null), 3500);
+    toast.error(msg, { duration: 3600 });
   };
 
   useEffect(() => {
@@ -432,6 +450,7 @@ export default function App() {
   };
 
   const handleLeave = () => {
+    toast.dismiss('room-connection');
     client.leave();
     safeSessionRemove('tankwar_session');
     setPendingAction(null);
@@ -442,75 +461,46 @@ export default function App() {
     window.history.replaceState({}, '', url.toString());
   };
 
+  // Sync WebSocket connection status banners through Sonner (zero top-offset collisions)
+  useEffect(() => {
+    if (!room) {
+      toast.dismiss('room-connection');
+      return;
+    }
+    if (connStatus === 'reconnecting') {
+      toast.loading('网络波动，正在自动重连房间…', {
+        id: 'room-connection',
+        duration: Infinity,
+      });
+    } else if (connStatus === 'disconnected') {
+      toast.error('与房间连接已断开', {
+        id: 'room-connection',
+        duration: Infinity,
+        action: {
+          label: '立即重连',
+          onClick: () => client.retryReconnect(),
+        },
+        cancel: {
+          label: '返回首页',
+          onClick: () => handleLeave(),
+        },
+      });
+    } else {
+      toast.dismiss('room-connection');
+    }
+  }, [connStatus, Boolean(room)]);
+
   const currentDisplayName = safeLocalGet('tankwar_name') || '指挥官';
 
   return (
-    <RulesContext.Provider value={setRulesOpen}>
-      {connStatus === 'reconnecting' && room && (
-        <div
-          className="toast-error"
-          style={{ background: '#b45309', top: errorMsg ? 62 : 16 }}
-        >
-          <Wifi size={16} /> 网络波动，正在自动重连房间...
-        </div>
-      )}
-
-      {connStatus === 'disconnected' && room && (
-        <div
-          className="toast-error"
-          style={{
-            background: '#991b1b',
-            top: errorMsg ? 62 : 16,
-            gap: 10,
-            pointerEvents: 'auto',
-          }}
-        >
-          <Wifi size={16} />
-          <span>与房间连接已断开</span>
-          <button
-            className="btn btn-sm"
-            style={{ background: '#ffffff', color: '#991b1b', padding: '4px 10px' }}
-            onClick={() => client.retryReconnect()}
-          >
-            立即重连
-          </button>
-          <button
-            className="btn btn-sm"
-            style={{
-              background: 'rgba(255,255,255,0.16)',
-              color: '#ffffff',
-              padding: '4px 10px',
-            }}
-            onClick={handleLeave}
-          >
-            返回首页
-          </button>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div className="toast-error" role="alert">
-          <AlertCircle size={16} /> {errorMsg}
-        </div>
-      )}
-
-      {unlockNotice && (
-        <div className="toast-unlock" role="status">
-          <Sparkles size={15} />
-          <span>{unlockNotice}</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '2px 8px' }}
-            onClick={() => {
-              setUnlockNotice(null);
-              setCollectionOpen(true);
-            }}
-          >
-            查看收藏
-          </button>
-        </div>
-      )}
+    <Tooltip.Provider delay={200} timeout={420}>
+    <RulesContext.Provider value={handleSetRulesOpen}>
+      <Toaster
+        position="top-center"
+        richColors
+        closeButton
+        toastOptions={{ className: 'bp-sonner-toast' }}
+      />
 
       {!room && (
         <HomeView
@@ -520,14 +510,16 @@ export default function App() {
           equippedPosterId={equippedPosterId}
           pendingAction={pendingAction}
           modalOpen={rulesOpen || accountOpen || collectionOpen}
-          onOpenAccount={() => setAccountOpen(true)}
-          onOpenCollection={() => setCollectionOpen(true)}
+          onOpenAccount={openAccount}
+          onOpenCollection={openCollection}
           onCreateRoom={handleCreateRoom}
+          onEnsureGuest={ensureGuestReady}
           onQuickSolo={handleQuickSolo}
           onJoinRoom={handleJoinRoom}
         />
       )}
 
+      <ProfileScope.Provider value={profile?.profileId ?? "offline"}>
       <Suspense fallback={<StageLoadingFallback />}>
         {room?.phase === 'lobby' && (
           <LobbyView
@@ -587,7 +579,7 @@ export default function App() {
             }
             onStartMatch={() => client.send({ type: 'room:start' })}
             onLeave={handleLeave}
-            onOpenCollection={() => setCollectionOpen(true)}
+            onOpenCollection={openCollection}
           />
         )}
 
@@ -652,14 +644,15 @@ export default function App() {
           />
         )}
       </Suspense>
+      </ProfileScope.Provider>
 
       {!room && <RulesButton home />}
 
-      {rulesOpen && (
+      {rulesMounted && (
         <Suspense fallback={null}>
           <RulesModal
             open={rulesOpen}
-            onOpenChange={setRulesOpen}
+            onOpenChange={handleSetRulesOpen}
             phase={room?.phase}
             phaseEndsAt={room?.phaseEndsAt}
             config={room?.config}
@@ -669,7 +662,7 @@ export default function App() {
         </Suspense>
       )}
 
-      {accountOpen && !room && (
+      {accountMounted && !room && (
         <Suspense fallback={null}>
           <AccountPanel
             open={accountOpen && !room}
@@ -687,7 +680,7 @@ export default function App() {
         </Suspense>
       )}
 
-      {collectionOpen && (
+      {collectionMounted && (
         <Suspense fallback={null}>
           <CollectionModal
             open={collectionOpen}
@@ -710,5 +703,6 @@ export default function App() {
         </Suspense>
       )}
     </RulesContext.Provider>
+    </Tooltip.Provider>
   );
 }

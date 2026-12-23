@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AI_DIFFICULTY_META,
   AI_DIFFICULTY_ORDER,
   normalizeAiDifficulty,
   type AiDifficulty,
 } from '@tank-war/shared';
+import clsx from 'clsx';
 
 interface AiStrengthSelectorProps {
   value: AiDifficulty;
@@ -16,8 +17,7 @@ const BAR_HEIGHTS = [10, 14, 18, 22, 26];
 
 /**
  * 5-bar ascending thinking-strength selector (Section 5):
- * Lights up bars 1..k with a single sweep animation ONLY when the user switches tiers.
- * Respects prefers-reduced-motion; supports mouse, touch, and arrow-key navigation.
+ * Uses interruptible CSS transitions (no DOM remounting) so rapid clicks retarget smoothly.
  */
 export const AiStrengthSelector: React.FC<AiStrengthSelectorProps> = ({
   value,
@@ -26,11 +26,9 @@ export const AiStrengthSelector: React.FC<AiStrengthSelectorProps> = ({
 }) => {
   const current = normalizeAiDifficulty(value);
   const activeIdx = AI_DIFFICULTY_ORDER.indexOf(current);
-  const [sweepKey, setSweepKey] = useState(0);
 
   const selectTier = (next: AiDifficulty) => {
     if (disabled || next === current) return;
-    setSweepKey((k) => k + 1);
     onChange(next);
   };
 
@@ -47,7 +45,7 @@ export const AiStrengthSelector: React.FC<AiStrengthSelectorProps> = ({
               role="radio"
               aria-checked={selected}
               disabled={disabled}
-              className={`ai-tier-btn ${selected ? 'selected' : ''} ${lit ? 'lit' : ''} tier-${tier}`}
+              className={clsx('ai-tier-btn', `tier-${tier}`, { selected, lit })}
               onClick={() => selectTier(tier)}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
@@ -61,11 +59,10 @@ export const AiStrengthSelector: React.FC<AiStrengthSelectorProps> = ({
             >
               <span className="ai-bar-stage" aria-hidden="true">
                 <span
-                  key={`${tier}-${sweepKey}`}
-                  className={`ai-signal-bar ${lit ? 'lit' : ''} ${sweepKey > 0 && lit ? 'sweeping' : ''}`}
+                  className={clsx('ai-signal-bar', { lit })}
                   style={{
                     height: BAR_HEIGHTS[idx],
-                    animationDelay: `${idx * 45}ms`,
+                    transitionDelay: lit ? `${idx * 24}ms` : '0ms',
                   }}
                 />
               </span>

@@ -465,7 +465,16 @@ export function assignParticipantSpawns(
 
 const WALL_HALF = GAME_CONSTANTS.WALL_THICKNESS / 2;
 
+export interface CombatTuning {
+  ricochetBonus?: number;
+  rushRetreatHp?: number;
+  pulseCooldown?: number;
+  regenPerSec?: number;
+  turretDamage?: number;
+}
+
 export class BattleSimulation {
+  private readonly tuning?: CombatTuning;
   readonly round: number;
   readonly mode: GameMode;
   readonly maze: MazeDef;
@@ -539,9 +548,11 @@ export class BattleSimulation {
       isGuaranteedFinalDuel?: boolean;
       mutators?: readonly PartyMutatorId[];
       bountyTargetId?: string | null;
+      tuning?: CombatTuning;
       preassignedSpawns?: ReadonlyMap<string, SpawnPoint>;
     },
   ) {
+    this.tuning = options?.tuning;
     this.round = round;
     this.mode = mode;
     this.maze = maze;
@@ -1281,7 +1292,7 @@ export class BattleSimulation {
           .sort((a, b) => distSq(tank.x, tank.y, a.x, a.y) - distSq(tank.x, tank.y, b.x, b.y));
 
         if (nearbyEnemies.length > 0 || nearbyBullets.length > 0) {
-          tank.empPulseCooldown = 8.0;
+          tank.empPulseCooldown = this.tuning?.pulseCooldown ?? 8.0;
           const clearedCount = Math.min(2, nearbyBullets.length);
           tank.badgeMetrics.empSilenced += nearbyEnemies.length;
           tank.badgeMetrics.empBulletsCleared += clearedCount;
@@ -1366,7 +1377,7 @@ export class BattleSimulation {
             hp: maxHp,
             maxHp,
             fireCooldown: 0.5,
-            damage: 13 * tank.stats.gadgetPowerMult,
+            damage: (this.tuning?.turretDamage ?? 13) * tank.stats.gadgetPowerMult,
             lifeRemaining: maxLife,
             maxLife,
           });
@@ -1422,7 +1433,7 @@ export class BattleSimulation {
       this.elapsedSec - tank.lastDamageTime >= 4.0 &&
       tank.hp < tank.maxHp
     ) {
-      tank.hp = Math.min(tank.maxHp, tank.hp + 6 * dt);
+      tank.hp = Math.min(tank.maxHp, tank.hp + (this.tuning?.regenPerSec ?? 6) * dt);
     }
 
     // Tactics 6: optical_camo (stationary or inside checkpoint -> cloaked)
@@ -2270,7 +2281,7 @@ export class BattleSimulation {
           }
         } else if (stance === 'rush') {
           // Opportunistic rush: avoid feeding into multi-way crossfire or pushing with empty mag
-          const crossfireDanger = losThreatCount >= 2 && tank.hp / tank.maxHp < 0.85;
+          const crossfireDanger = losThreatCount >= 2 && tank.hp / tank.maxHp < (this.tuning?.rushRetreatHp ?? 0.85);
           const reloadingNearEnemy = tank.ammo === 0 && directDist < 180;
           if (crossfireDanger || reloadingNearEnemy) {
             const resetPos = this.pickTacticalRetreatPos(tank, primaryEnemy, true, 165);
@@ -3846,7 +3857,7 @@ export class BattleSimulation {
     let dmg = b.baseDamage * damageScale;
     // Ballistics 6: ricochet_amp (+25% per bounce, max 3 stacks)
     if (b.ricochetAmp && b.bounces > 0) {
-      dmg *= 1 + 0.25 * Math.min(b.bounces, 3);
+      dmg *= 1 + (this.tuning?.ricochetBonus ?? 0.25) * Math.min(b.bounces, 3);
       if (shooter && shooter.id !== target.id) shooter.badgeMetrics.ricochetAmpHits++;
     }
     if (b.actuallyCurved && shooter && shooter.id !== target.id) {
@@ -4261,7 +4272,7 @@ export class BattleSimulation {
       target.damageBlockedShield += absorbed;
     }
 
-    if (totalShownDmg >= 0.5) {
+    if (totalShownDmg > 0) {
       target.damageLog.push({
         time: this.elapsedSec,
         sourceId: isPoison
@@ -4294,9 +4305,7 @@ export class BattleSimulation {
         amount: totalShownDmg,
         cause: logCause,
       });
-      if (target.damageLog.length > 36) {
-        target.damageLog.splice(0, target.damageLog.length - 36);
-      }
+      while (target.damageLog[0].time < this.elapsedSec - 5) target.damageLog.shift();
     }
 
     if (source.isCrit && totalShownDmg >= 0.5) {
@@ -4726,8 +4735,7 @@ export class BattleSimulation {
       const last5sDamage = Array.from(dmgMap.values())
         .map((e) => ({ ...e, amount: Math.round(e.amount) }))
         .filter((e) => e.amount > 0)
-        .sort((a, b) => b.amount - a.amount)
-        .slice(0, 4);
+        .sort((a, b) => b.amount - a.amount);
 
       const finalCause: KillCause =
         target.deathCause ?? (isPoison ? 'poison' : isHazard ? 'hazard' : 'direct');
@@ -4748,6 +4756,7 @@ export class BattleSimulation {
         killerColor: isPoison ? '#16A34A' : isHazard ? '#EA580C' : (attacker?.color ?? target.color),
         cause: finalCause,
         bounces,
+        last5sTotal: Math.round(Array.from(dmgMap.values()).reduce((sum, e) => sum + e.amount, 0)),
         last5sDamage,
         tracePoints: finalTracePts,
       };

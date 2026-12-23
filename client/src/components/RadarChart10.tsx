@@ -163,7 +163,7 @@ export const RadarChart10: React.FC<RadarChart10Props> = ({
                   strokeWidth={val >= 9 ? 5.5 : 4.2}
                   strokeLinecap="round"
                   opacity={0.82}
-                  style={{ transition: 'all 0.18s ease' }}
+                  style={{ transition: 'opacity 180ms ease, stroke 180ms ease' }}
                 />
               );
             })}
@@ -175,7 +175,7 @@ export const RadarChart10: React.FC<RadarChart10Props> = ({
             stroke="#d9440d"
             strokeWidth="2"
             strokeLinejoin="round"
-            style={{ transition: 'all 0.18s ease' }}
+            style={{ transition: 'opacity 180ms ease, stroke 180ms ease' }}
           />
         )}
 

@@ -13,9 +13,11 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import clsx from 'clsx';
 import { accountApi } from '../accountApi';
 import { safeSessionRemove } from '../storage';
-import { useModalA11y } from '../hooks/useModalA11y';
+import { BlueprintDialog } from './ui/BlueprintOverlay';
+import { HoldConfirmButton } from './ui/HoldConfirmButton';
 
 export type AccountSyncState = 'syncing' | 'synced' | 'guest_pending' | 'offline';
 
@@ -60,7 +62,6 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [mergeConfirm, setMergeConfirm] = useState<LoginPreviewResponse | null>(null);
   const [justRegisteredPromptEmail, setJustRegisteredPromptEmail] = useState(false);
-  const modalRef = useModalA11y(open, onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -73,7 +74,9 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
     }
   }, [open, initialResetToken, isRegistered]);
 
-  if (!open) return null;
+  const usernameValid = /^[a-zA-Z0-9_]{3,24}$/.test(username);
+  const registerPwdValid = password.length >= 8;
+  const newPwdValid = newPassword.length >= 8;
 
   const effectiveMode: PanelMode =
     mode === 'reset'
@@ -250,21 +253,19 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
   };
 
   return (
-    <div className="cosmetic-modal-backdrop" onClick={onClose}>
-      <div
-        ref={modalRef}
-        className="account-modal-card"
-        role="dialog"
-        aria-modal="true"
-        aria-label="轻量账号与云端收藏"
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="cosmetic-modal-head">
+    <BlueprintDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      ariaLabel="轻量账号与云端收藏"
+      className="account-modal-card"
+    >
+      <div className="cosmetic-modal-head">
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <strong style={{ fontSize: 16 }}>轻量账号与云端收藏</strong>
-              <span className={`sync-pill ${syncState}`}>
+              <span className={clsx('sync-pill', syncState)}>
                 {syncState === 'synced' ? (
                   <>
                     <Cloud size={12} /> {isRegistered ? '云端已同步' : '游客已建档'}
@@ -352,6 +353,15 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="例如 commander_01"
               />
+              {username.length > 0 && (
+                <span className={clsx('account-field-hint', usernameValid ? 'ok' : 'warn')}>
+                  {usernameValid
+                    ? '✓ 格式符合要求'
+                    : username.length < 3
+                      ? `还需至少 ${3 - username.length} 个字符`
+                      : '仅支持英文字母、数字和下划线 _'}
+                </span>
+              )}
             </label>
 
             <label className="account-field">
@@ -376,6 +386,13 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
                   {showPwd ? <EyeOff size={15} /> : <Eye size={15} />}
                 </button>
               </div>
+              {password.length > 0 && (
+                <span className={clsx('account-field-hint', registerPwdValid ? 'ok' : 'warn')}>
+                  {registerPwdValid
+                    ? `✓ 密码长度已达标（${password.length} 位）`
+                    : `密码还差 ${8 - password.length} 位`}
+                </span>
+              )}
             </label>
 
             <label className="account-checkbox">
@@ -628,12 +645,17 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
                 onChange={(e) => setNewPassword(e.target.value)}
                 placeholder="新密码（至少 8 位）"
               />
+              {newPassword.length > 0 && (
+                <span className={clsx('account-field-hint', newPwdValid ? 'ok' : 'warn')}>
+                  {newPwdValid ? '✓ 新密码长度已达标' : `还差 ${8 - newPassword.length} 位`}
+                </span>
+              )}
               <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
                 更新密码
               </button>
             </form>
 
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between', flexWrap: 'wrap', alignItems: 'center' }}>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -642,18 +664,17 @@ export const AccountPanel: React.FC<AccountPanelProps> = ({
               >
                 <LogOut size={14} /> 退出本机
               </button>
-              <button
-                type="button"
+              <HoldConfirmButton
                 className="btn btn-danger btn-sm"
                 disabled={busy}
-                onClick={() => handleLogout(true)}
-              >
-                退出所有设备
-              </button>
+                label="长按退出所有设备"
+                holdingLabel="正在全端登出…"
+                hint="请长按 1 秒以踢出全部设备登录"
+                onConfirm={() => void handleLogout(true)}
+              />
             </div>
           </div>
         )}
-      </div>
-    </div>
+    </BlueprintDialog>
   );
 };

@@ -4,6 +4,7 @@ import {
   type GameMode,
   type RoomPhase,
 } from '@tank-war/shared';
+import clsx from 'clsx';
 import { GoldenDiamondIcon } from './BlueprintIcons';
 import { RulesButton } from './RulesButton';
 
@@ -63,13 +64,13 @@ export const StageTimelineBar: React.FC<StageTimelineBarProps> = React.memo(
             <React.Fragment key={st.key}>
               <span
                 aria-current={st.active ? 'step' : undefined}
-                className={`stage-tl-node ${st.active ? 'active' : st.done ? 'done' : ''}`}
+                className={clsx('stage-tl-node', st.active ? 'active' : st.done && 'done')}
               >
                 <i className="stage-tl-dot" />
                 {st.label}
               </span>
               {idx < steps.length - 1 && (
-                <span className={`stage-tl-line ${st.done ? 'done' : ''}`} aria-hidden="true" />
+                <span className={clsx('stage-tl-line', { done: st.done })} aria-hidden="true" />
               )}
             </React.Fragment>
           ))}

@@ -134,7 +134,7 @@ export const POSTER_CATALOG: PosterDef[] = [
     accentColor: '#EA580C',
     avatarCropY: 22,
     pairedBoardId: 'board_dusk_hangar',
-    unlock: { type: 'award', awardId: 'demolition_chief', label: '获得终局奖项「拆迁办主任」' },
+    unlock: { type: 'award', awardId: 'demolition_chief', label: '单局拆墙 ≥ 3 段' },
   },
   {
     id: 'ai_grok',
@@ -160,7 +160,7 @@ export const POSTER_CATALOG: PosterDef[] = [
     accentColor: '#7C3AED',
     avatarCropY: 22,
     pairedBoardId: 'board_twin_observatory',
-    unlock: { type: 'award', awardId: 'ricochet_phd', label: '获得终局奖项「几何学博士」' },
+    unlock: { type: 'award', awardId: 'ricochet_phd', label: '一发炮弹经过 ≥2 次反弹击毁敌车' },
   },
   {
     id: 'anime_frieren',
@@ -199,7 +199,7 @@ export const POSTER_CATALOG: PosterDef[] = [
     accentColor: '#60A5FA',
     avatarCropY: 22,
     pairedBoardId: 'board_sakura_courtyard',
-    unlock: { type: 'award', awardId: 'medical_miracle', label: '获得终局奖项「医学奇迹」' },
+    unlock: { type: 'award', awardId: 'medical_miracle', label: '残血或触发不屈时完成反杀' },
   },
 ];
 
@@ -224,7 +224,7 @@ export const BOARD_CATALOG: BoardDef[] = [
     accentColor: '#EA580C',
     floorTint: 'rgba(203, 210, 218, 0.22)',
     rimStyle: 'foundry',
-    unlock: { type: 'award', awardId: 'zone_landlord', label: '获得终局奖项「迷宫房东」' },
+    unlock: { type: 'award', awardId: 'zone_landlord', label: '单局累计控区 ≥ 12 秒' },
   },
   {
     id: 'board_abyssal_sonar',

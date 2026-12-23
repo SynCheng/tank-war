@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { getPosterOrDefault, TEAM_META } from '@tank-war/shared';
+import clsx from 'clsx';
 
 interface PosterAvatarProps {
   posterId?: string | null;
@@ -32,7 +33,7 @@ export const PosterAvatar: React.FC<PosterAvatarProps> = React.memo(
 
     return (
       <div
-        className={`poster-avatar-wrap ${isDead ? 'dead' : ''} ${isSelf ? 'self' : ''} ${className}`}
+        className={clsx('poster-avatar-wrap', { dead: isDead, self: isSelf }, className)}
         style={{
           width: size,
           height: size,

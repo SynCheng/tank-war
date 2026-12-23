@@ -8,10 +8,15 @@ import {
   type RoundPlacementEntry,
 } from '@tank-war/shared';
 import { Flame } from 'lucide-react';
+import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import NumberFlow from '@number-flow/react';
+import clsx from 'clsx';
 import { PosterAvatar } from './PosterAvatar';
 
 interface CommanderRankRailProps {
   room: RoomStatePayload;
+  focused?: string | null;
+  onSelect?: (id: string | null) => void;
   battleSnap?: BattleSnapshot | null;
 }
 
@@ -39,26 +44,22 @@ interface RailGroup {
  * - Team mode keeps teammates adjacent under ONE shared team HP bar & single HP-loss animation.
  * - Plays 2.4s deduplicated settlement choreography on round_end (0-0.3s rank -> 0.3-1.1s drop -> 1.1-1.6s reorder -> 1.6-2.4s income).
  */
-export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, battleSnap }) => {
+export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, battleSnap, focused, onSelect }) => {
   const [stage, setStage] = useState<SettlementStage>('idle');
   const playedRoundKeyRef = useRef<string | null>(null);
   const prevOrderRef = useRef<string[]>([]);
+  const shouldReduceMotion = Boolean(useReducedMotion());
+  const reducedMotion = shouldReduceMotion;
 
-  const reducedMotion = useMemo(
-    () =>
-      typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
-    [],
-  );
-
+  const settledRound = room.lastRoundSummary?.round;
   // Trigger deduplicated 2.4s settlement choreography when entering round_end
   useEffect(() => {
-    if (room.phase !== 'round_end' || !room.lastRoundSummary) {
+    if (room.phase !== 'round_end' || !settledRound) {
       setStage('idle');
       return;
     }
 
-    const roundKey = `${room.matchId ?? room.roomCode}:${room.lastRoundSummary.round}`;
+    const roundKey = `${room.matchId ?? room.roomCode}:${settledRound}`;
     if (playedRoundKeyRef.current === roundKey) {
       // Duplicate packet for already-settled round: keep final settled state without replaying
       setStage('income');
@@ -80,7 +81,7 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
       window.clearTimeout(t2);
       window.clearTimeout(t3);
     };
-  }, [room.phase, room.matchId, room.roomCode, room.lastRoundSummary, reducedMotion]);
+  }, [room.phase, room.matchId, room.roomCode, settledRound, reducedMotion]);
 
   const maxHp = room.config.mutators?.includes('one_life')
     ? 1
@@ -227,6 +228,11 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
         </span>
       </div>
 
+      {room.phase === 'battle' && battleSnap && <ol className="combat-feed" aria-label="战况播报">
+        {battleSnap.killFeed.filter(e => e.kind && ['kill','capture','hazard','bounty','order','pickup'].includes(e.kind)).slice(0,3)
+          .map(e => <li key={e.id} style={{borderLeftColor: e.color}} title={e.text}>{e.text}</li>)}
+      </ol>}
+      <LayoutGroup>
       <div className="rank-rail-list">
         {groups.map((g, rankIdx) => {
           const containsSelf = g.members.some((m) => m.id === room.selfId);
@@ -236,9 +242,19 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
             g.winStreak >= 6 ? 'tier3' : g.winStreak >= 4 ? 'tier2' : g.winStreak >= 2 ? 'tier1' : '';
 
           return (
-            <div
+            <motion.div
               key={g.key}
-              className={`rank-group-card ${containsSelf ? 'self' : ''} ${isEliminated ? 'eliminated' : ''} ${showDamageDelta && g.placement && g.placement.hpLost > 0 ? 'hit' : ''}`}
+              layout={shouldReduceMotion ? false : 'position'}
+              transition={
+                shouldReduceMotion
+                  ? { duration: 0 }
+                  : { type: 'spring', bounce: 0, duration: 0.4 }
+              }
+              className={clsx('rank-group-card', {
+                self: containsSelf,
+                eliminated: isEliminated,
+                hit: Boolean(showDamageDelta && g.placement && g.placement.hpLost > 0),
+              })}
               style={{ borderLeftColor: g.color }}
             >
               {/* Group header: team label or single-player HP bar */}
@@ -252,7 +268,7 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
                   )}
                   {g.winStreak >= 2 && (
                     <span
-                      className={`rank-streak-flame ${streakTier}`}
+                      className={clsx('rank-streak-flame', streakTier)}
                       title={`${g.winStreak} 连胜`}
                     >
                       <Flame size={12} />
@@ -266,18 +282,20 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
                     <span className="rank-round-place">第{g.placement.rank}</span>
                   )}
                   {showDamageDelta && g.placement && g.placement.hpLost > 0 && (
-                    <span className="rank-hp-delta">−{g.placement.hpLost}</span>
+                    <span className="rank-hp-delta">−{Math.max(0, g.placement.previousHp - g.placement.remainingHp)}</span>
                   )}
-                  <span className="rank-hp-val">{g.displayHp}</span>
+                  <span className="rank-hp-val">
+                    <NumberFlow value={g.displayHp} />
+                  </span>
                 </div>
               </div>
 
-              {/* Shared Commander HP Bar (single bar per team or per FFA player) */}
+              {/* Shared Commander HP Bar (GPU scaleX, single bar per team or per FFA player) */}
               <div className="rank-hp-bar-track">
                 <div
                   className="rank-hp-bar-fill"
                   style={{
-                    width: `${hpPct}%`,
+                    transform: `scaleX(${hpPct / 100})`,
                     background: isEliminated ? '#94a3b8' : g.color,
                   }}
                 />
@@ -289,10 +307,14 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
                   const isSelf = m.id === room.selfId;
                   const deadThisRound =
                     room.phase === 'battle' && tankAliveMap.has(m.id) && tankAliveMap.get(m.id) === false;
+                  const selectable = room.phase === 'battle' && tankAliveMap.get(m.id) === true;
                   return (
-                    <div
+                    <button type="button" disabled={!selectable}
+                      aria-pressed={selectable ? focused === m.id : undefined}
+                      title={selectable ? '跟踪 ' + m.name : undefined}
+                      onClick={() => onSelect?.(focused === m.id ? null : m.id)}
                       key={m.id}
-                      className={`rank-member-row ${isSelf ? 'self' : ''} ${deadThisRound ? 'round-dead' : ''}`}
+                      className={clsx('rank-member-row', { self: isSelf, 'round-dead': deadThisRound })}
                     >
                       <PosterAvatar
                         posterId={m.posterId}
@@ -308,7 +330,7 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
                         {isSelf && <em className="rank-me-tag">我</em>}
                       </span>
                       {room.phase === 'prep' && m.aliveInMatch && (
-                        <span className={`rank-prep-dot ${m.ready ? 'ready' : ''}`}>
+                        <span className={clsx('rank-prep-dot', { ready: m.ready })}>
                           {m.ready ? '✓' : '…'}
                         </span>
                       )}
@@ -316,14 +338,15 @@ export const CommanderRankRail: React.FC<CommanderRankRailProps> = ({ room, batt
                         <span className="rank-dead-pill">本轮阵亡</span>
                       )}
                       {isEliminated && <span className="rank-out-pill">出局</span>}
-                    </div>
+                    </button>
                   );
                 })}
               </div>
-            </div>
+            </motion.div>
           );
         })}
       </div>
+      </LayoutGroup>
 
       {/* Stage 3 (1.6-2.4s): personal round income & next map banner */}
       {selfIncomeSummary && (

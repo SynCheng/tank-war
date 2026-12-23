@@ -14,6 +14,8 @@ import {
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
 
+import { highlightBuffer } from './game/arena/highlightBuffer';
+
 export type ConnectionStatus =
   | 'idle'
   | 'connecting'
@@ -398,8 +400,10 @@ export class TankClient {
           this.pendingSnapshots = [];
           this.latestBattlePrivate = null;
         }
+        highlightBuffer.sync(msg.payload);
         this.listeners.onRoomState?.(msg.payload);
       } else if (msg.type === 'battle:snapshot') {
+        highlightBuffer.ingest(msg.snapshot);
         const receivedAt = performance.now();
         if (this.battleListeners.size > 0) {
           for (const listener of this.battleListeners) {

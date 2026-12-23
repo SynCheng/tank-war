@@ -3,6 +3,7 @@ import {
   type GamePace,
   type ProfileSyncPayload,
   ROOM_CODE_LENGTH,
+  PACE_PRESETS,
   ROOM_PRESET_META,
   ROOM_PRESET_ORDER,
   type RoomPresetId,
@@ -13,6 +14,8 @@ import {
   Cloud,
   Crosshair,
   Dices,
+  Target,
+  CalendarDays,
   LogIn,
   Pause,
   Play,
@@ -23,11 +26,16 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
+import { OTPInput, REGEXP_ONLY_DIGITS_AND_CHARS } from 'input-otp';
+import clsx from 'clsx';
 import { HomeSimCanvas } from './HomeSimCanvas';
 import { PosterAvatar } from './PosterAvatar';
 import type { AccountSyncState } from './AccountPanel';
 import { sfx } from '../sfx';
 import { safeLocalGet, safeLocalSet } from '../storage';
+
+import { FRAMES, readProgress } from '../game/training';
+const TrainingRoom = React.lazy(() => import('./TrainingRoom'));
 
 interface HomeViewProps {
   initialRoomCode: string;
@@ -39,6 +47,7 @@ interface HomeViewProps {
   onOpenAccount: () => void;
   onOpenCollection: () => void;
   onCreateRoom: (name: string) => void;
+  onEnsureGuest: (name: string) => Promise<boolean>;
   onQuickSolo: (
     name: string,
     botCount: number,
@@ -139,9 +148,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenAccount,
   onOpenCollection,
   onCreateRoom,
+  onEnsureGuest,
   onQuickSolo,
   onJoinRoom,
 }) => {
+  const [practice, setPractice] = useState<'free' | 'daily' | null>(null);
+  const localId = profile?.profileId ?? 'offline';
+  const frame = React.useMemo(() => FRAMES[readProgress(localId).frame], [localId, practice]);
+  const openPractice = async (mode: 'free' | 'daily') => {
+    if (!profile && syncState === 'guest_pending') await onEnsureGuest(name.trim());
+    setPractice(mode);
+  };
   const cleanedInitial = sanitizeRoomCode(initialRoomCode);
 
   const [name, setName] = useState(
@@ -149,12 +166,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   );
   const [activeTab, setActiveTab] = useState<HomeTab>(cleanedInitial.length > 0 ? 'join' : 'quick');
   const [preset, setPreset] = useState<RoomPresetId>('classic');
-  const [codeSlots, setCodeSlots] = useState<[string, string, string, string]>(() => [
-    cleanedInitial[0] || '',
-    cleanedInitial[1] || '',
-    cleanedInitial[2] || '',
-    cleanedInitial[3] || '',
-  ]);
+  const [joinCode, setJoinCode] = useState<string>(cleanedInitial);
   const [simSeed, setSimSeed] = useState<number>(1);
   const [paused, setPaused] = useState(() =>
     typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
@@ -163,12 +175,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [codeNotice, setCodeNotice] = useState<string | null>(null);
   const [muted, setMuted] = useState(() => sfx.isMuted());
 
-  const joinCode = codeSlots.join('');
-  const isCodeComplete = codeSlots.every((c) => c.length === 1);
+  const isCodeComplete = joinCode.length === ROOM_CODE_LENGTH;
 
   const consoleRef = useRef<HTMLElement | null>(null);
   const heroRef = useRef<HTMLElement | null>(null);
-  const codeInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const otpInputRef = useRef<HTMLInputElement | null>(null);
   const diceTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -191,10 +202,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
     persistName(`${next}${suffix}`.slice(0, 14));
     setDiceSpin(true);
     if (diceTimerRef.current) window.clearTimeout(diceTimerRef.current);
-    diceTimerRef.current = window.setTimeout(() => setDiceSpin(false), 320);
+    diceTimerRef.current = window.setTimeout(() => setDiceSpin(false), 260);
   };
 
-  const applyCodeString = (raw: string) => {
+  const transformRoomPaste = (raw: string): string => {
     const trimmed = raw.trim();
     const urlMatch = trimmed.match(/[?&]room=([a-zA-Z0-9]+)/i);
     const rawCore = (urlMatch ? urlMatch[1] : trimmed).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -204,88 +215,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
     } else {
       setCodeNotice(null);
     }
-    const nextSlots: [string, string, string, string] = [
-      sanitized[0] || '',
-      sanitized[1] || '',
-      sanitized[2] || '',
-      sanitized[3] || '',
-    ];
-    setCodeSlots(nextSlots);
-    const focusIdx = Math.min(ROOM_CODE_LENGTH - 1, sanitized.length);
-    codeInputRefs.current[focusIdx]?.focus();
+    return sanitized;
   };
 
-  const handleCellChange = (index: number, raw: string) => {
+  const handleOtpChange = (nextRaw: string) => {
     setCodeNotice(null);
-    if (raw.length > 1) {
-      applyCodeString(raw);
-      return;
-    }
-    const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-    if (!cleaned) {
-      setCodeSlots((prev) => {
-        const next: [string, string, string, string] = [...prev];
-        next[index] = '';
-        return next;
-      });
-      return;
-    }
-
-    setCodeSlots((prev) => {
-      const next: [string, string, string, string] = [...prev];
-      next[index] = cleaned[0];
-      return next;
-    });
-
-    if (index < 3) {
-      codeInputRefs.current[index + 1]?.focus();
-    }
-  };
-
-  const handleCellKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace') {
-      e.preventDefault();
-      setCodeNotice(null);
-      if (codeSlots[index]) {
-        setCodeSlots((prev) => {
-          const next: [string, string, string, string] = [...prev];
-          next[index] = '';
-          return next;
-        });
-      } else if (index > 0) {
-        setCodeSlots((prev) => {
-          const next: [string, string, string, string] = [...prev];
-          next[index - 1] = '';
-          return next;
-        });
-        codeInputRefs.current[index - 1]?.focus();
-      }
-      return;
-    }
-
-    if (e.key === 'ArrowLeft' && index > 0) {
-      e.preventDefault();
-      codeInputRefs.current[index - 1]?.focus();
-      return;
-    }
-
-    if (e.key === 'ArrowRight' && index < 3) {
-      e.preventDefault();
-      codeInputRefs.current[index + 1]?.focus();
-      return;
-    }
-
-    if (e.key === 'Enter' && !e.nativeEvent.isComposing && isCodeComplete) {
-      e.preventDefault();
-      onJoinRoom(joinCode, name);
-    }
-  };
-
-  const handleCodePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    e.preventDefault();
-    const pasted = e.clipboardData.getData('text');
-    if (!pasted) return;
-    applyCodeString(pasted);
+    setJoinCode(nextRaw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, ROOM_CODE_LENGTH));
   };
 
   return (
@@ -295,7 +230,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         consoleRef={consoleRef}
         heroRef={heroRef}
         simSeed={simSeed}
-        paused={paused || modalOpen}
+        paused={paused || modalOpen || !!practice}
       />
 
       {/* Subtle corner tactical blueprint telemetry */}
@@ -340,7 +275,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <div className="home-identity-chips">
                   <button
                     type="button"
-                    className={`home-account-chip ${profile?.kind === 'registered' ? 'synced' : ''}`}
+                    className={clsx('home-account-chip', { synced: profile?.kind === 'registered' })}
                     onClick={onOpenAccount}
                   >
                     <Cloud size={12} />
@@ -379,6 +314,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <button
                   type="button"
                   className="home-avatar-trigger"
+                  style={{boxShadow: '0 0 0 3px ' + frame.color, borderRadius: 7}}
                   onClick={onOpenCollection}
                   title="点击更换海报与棋盘"
                   aria-label="更换海报与棋盘"
@@ -400,7 +336,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 />
                 <button
                   type="button"
-                  className={`home-dice-btn ${diceSpin ? 'spinning' : ''}`}
+                  className={clsx('home-dice-btn', { spinning: diceSpin })}
                   onClick={handleRandomCallsign}
                   title="随机指挥官代号"
                   aria-label="随机指挥官代号"
@@ -421,7 +357,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   aria-controls="home-panel"
                   aria-selected={activeTab === tab}
                   tabIndex={activeTab === tab ? 0 : -1}
-                  className={`home-tab-btn ${activeTab === tab ? 'active' : ''}`}
+                  className={clsx('home-tab-btn', { active: activeTab === tab })}
                   onKeyDown={(e) => {
                     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
                     e.preventDefault();
@@ -432,13 +368,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   onClick={() => {
                     setActiveTab(tab);
                     if (tab === 'join') {
-                      const firstEmpty = codeSlots.indexOf('');
-                      requestAnimationFrame(() => codeInputRefs.current[firstEmpty < 0 ? 3 : firstEmpty]?.focus());
+                      requestAnimationFrame(() => otpInputRef.current?.focus());
                     }
                   }}
                 >
                   {tab === 'quick' ? <Zap size={16} fill="currentColor" /> : <LogIn size={16} />}
-                  {tab === 'quick' ? '极速开局' : '加入好友房间'}
+                  {tab === 'quick' ? '单人开局' : '加入好友房间'}
                 </button>
               ))}
             </div>
@@ -468,6 +403,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     );
                   })}
                 </div>
+                <div className="quick-facts" aria-live="polite">
+                  <b>{PACE_PRESETS[ROOM_PRESET_META[preset].pace].commanderStartHp} 指挥官血量</b>
+                  <span>开局 {PACE_PRESETS[ROOM_PRESET_META[preset].pace].openingPoints} 点</span>
+                  <span>约 {preset === 'classic' ? '10–15' : '6–9'} 分钟</span>
+                </div>
                 <div className="home-mode-grid">
                   {QUICK_MODES.map(({ mode, players, label }) => (
                     <button
@@ -493,6 +433,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   ))}
                 </div>
 
+                <div className="lab-links">
+                  <button disabled={!!pendingAction || syncState === 'syncing'} onClick={() => void openPractice('free')}><Target size={15}/> 自由训练</button>
+                  <button disabled={!!pendingAction || syncState === 'syncing'} onClick={() => void openPractice('daily')}><CalendarDays size={15}/> 每日挑战</button>
+                </div>
                 <div className="home-divider" aria-hidden="true">
                   <span>多人联机</span>
                 </div>
@@ -527,39 +471,56 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 )}
                 <div className="home-code-block">
                   <div className="home-field-row">
-                    <label className="home-field-label" htmlFor="room-code-cell-0">
+                    <label className="home-field-label" htmlFor="room-code-otp-input">
                       输入 4 位房间号
                     </label>
                     <span className="home-field-code">ROOM_CODE</span>
                   </div>
 
-                  <div className="room-code-cells" role="group" aria-label="4位房间号输入">
-                    {codeSlots.map((ch, idx) => (
-                      <div key={idx} className={`room-code-cell-frame ${ch ? 'filled' : ''}`}>
-                        <input
-                          id={`room-code-cell-${idx}`}
-                          ref={(el) => {
-                            codeInputRefs.current[idx] = el;
-                          }}
-                          type="text"
-                          inputMode="text"
-                          autoComplete="off"
-                          autoCapitalize="characters"
-                          spellCheck={false}
-                          maxLength={6}
-                          value={ch}
-                          onChange={(e) => handleCellChange(idx, e.target.value)}
-                          onKeyDown={(e) => handleCellKeyDown(idx, e)}
-                          onPaste={handleCodePaste}
-                          onFocus={(e) => e.currentTarget.select()}
-                          onClick={(e) => e.currentTarget.select()}
-                          className="room-code-cell-input"
-                          placeholder="—"
-                          aria-label={`房间号第 ${idx + 1} 位`}
-                        />
+                  <OTPInput
+                    id="room-code-otp-input"
+                    ref={otpInputRef}
+                    maxLength={ROOM_CODE_LENGTH}
+                    value={joinCode}
+                    onChange={handleOtpChange}
+                    pasteTransformer={transformRoomPaste}
+                    pattern={REGEXP_ONLY_DIGITS_AND_CHARS}
+                    inputMode="text"
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    aria-label="4位房间号输入"
+                    containerClassName="room-code-otp-container"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && isCodeComplete) {
+                        e.preventDefault();
+                        onJoinRoom(joinCode, name);
+                      }
+                    }}
+                    render={({ slots }) => (
+                      <div className="room-code-cells">
+                        {slots.map((slot, idx) => (
+                          <div
+                            key={idx}
+                            className={clsx('room-code-cell-frame', {
+                              filled: Boolean(slot.char),
+                              active: slot.isActive,
+                            })}
+                          >
+                            <div className="room-code-cell-display" aria-hidden="true">
+                              {slot.char ? (
+                                slot.char
+                              ) : slot.hasFakeCaret ? (
+                                <span className="room-code-caret" />
+                              ) : (
+                                <span className="room-code-cell-placeholder">—</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
+                    )}
+                  />
                 </div>
 
                 <div className="tac-primary-wrap">
@@ -587,6 +548,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         </section>
       </main>
+
+      {practice && <React.Suspense fallback={<div className="stage-lazy-fallback">正在载入训练场…</div>}>
+        <TrainingRoom key={localId} dailyMode={practice === 'daily'} profileId={localId}
+          boardId={profile?.equippedBoardId} onClose={() => setPractice(null)} />
+      </React.Suspense>}
 
       {/* Bottom-Left Live Sim Capsule (Clickable to regenerate maze & reset demo tanks) */}
       <button

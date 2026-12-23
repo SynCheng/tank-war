@@ -13,6 +13,7 @@ import {
   type ProgressStatsSnapshot,
 } from '@tank-war/shared';
 import { Check, Gift, Image as ImageIcon, Layers, Lock, Sparkles, X } from 'lucide-react';
+import clsx from 'clsx';
 import { accountApi } from '../accountApi';
 import {
   computeBoardViewport,
@@ -23,7 +24,7 @@ import {
   setForceClassicBoard,
 } from '../game/arena/boardRenderer';
 import { PosterAvatar } from './PosterAvatar';
-import { useModalA11y } from '../hooks/useModalA11y';
+import { BlueprintDialog } from './ui/BlueprintOverlay';
 
 const DEFAULT_STATS: ProgressStatsSnapshot = {
   winsTotal: 0,
@@ -163,7 +164,6 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [motionOff, setMotionOff] = useState(() => getBoardMotionDisabled());
   const [classicOnly, setClassicOnly] = useState(() => getForceClassicBoard());
-  const modalRef = useModalA11y(open, onClose);
 
   useEffect(() => {
     if (open) {
@@ -182,8 +182,6 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
     [profile?.ownedBoards],
   );
   const stats = profile?.stats ?? DEFAULT_STATS;
-
-  if (!open) return null;
 
   const activePoster = getPosterOrDefault(selectedPosterId);
   const activeBoard = getBoardOrDefault(selectedBoardId);
@@ -253,17 +251,15 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
   };
 
   return (
-    <div className="cosmetic-modal-backdrop" onClick={onClose}>
-      <div
-        ref={modalRef}
-        className="collection-modal-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label="收藏馆 · 海报与棋盘背景"
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="cosmetic-modal-head">
+    <BlueprintDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      ariaLabel="收藏馆 · 海报与棋盘背景"
+      className="collection-modal-sheet"
+    >
+      <div className="cosmetic-modal-head">
           <div>
             <strong style={{ fontSize: 18 }}>收藏馆 · 海报与棋盘背景</strong>
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
@@ -343,6 +339,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                     <span className="mutator-tag">{activePoster.categoryLabel}</span>
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{activePoster.subtitle}</div>
+                  {!canEquipPoster && <progress className="unlock-progress" aria-label={posterProg.text} value={posterProg.current} max={posterProg.target} />}
                   <div className="collection-unlock-line">
                     {canEquipPoster ? (
                       <span style={{ color: '#059669', fontWeight: 800 }}>
@@ -363,6 +360,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                 <div className="collection-meta-box">
                   <strong>{activeBoard.name}</strong>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{activeBoard.subtitle}</div>
+                  {!canEquipBoard && <progress className="unlock-progress" aria-label={boardProg.text} value={boardProg.current} max={boardProg.target} />}
                   <div className="collection-unlock-line">
                     {canEquipBoard ? (
                       <span style={{ color: '#059669', fontWeight: 800 }}>
@@ -455,7 +453,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                     <button
                       key={p.id}
                       type="button"
-                      className={`quick-picker-item ${selected ? 'equipped' : ''} ${!owned ? 'locked-try' : ''}`}
+                      className={clsx('quick-picker-item', { equipped: selected, 'locked-try': !owned })}
                       onClick={() => setSelectedPosterId(p.id)}
                     >
                       <div className="quick-picker-thumb poster">
@@ -490,7 +488,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
                     <button
                       key={b.id}
                       type="button"
-                      className={`quick-picker-item ${selected ? 'equipped' : ''} ${!owned ? 'locked-try' : ''}`}
+                      className={clsx('quick-picker-item', { equipped: selected, 'locked-try': !owned })}
                       onClick={() => setSelectedBoardId(b.id)}
                     >
                       <div className="quick-picker-thumb board">
@@ -517,7 +515,6 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
             )}
           </div>
         </div>
-      </div>
-    </div>
+    </BlueprintDialog>
   );
 };

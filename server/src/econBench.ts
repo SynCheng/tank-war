@@ -7,7 +7,17 @@ import {
   PACE_PRESETS,
   type RoomStatePayload,
 } from '@tank-war/shared';
-import { RoomManager } from './roomManager.js';
+import { RoomManager, type BalanceTrial } from './roomManager.js';
+
+const trials: Record<string, BalanceTrial> = {
+  control: {}, mvp: { mvpPoints: 1 }, streak: { maxWinBonus: 1 },
+  ballistics: { ricochetBonus: 0.35 }, rush: { rushRetreatHp: 1.01 },
+  emp: { pulseCooldown: 6 }, armor: { regenPerSec: 4 },
+  turret: { turretDamage: 10 }, brain: { uniformBrain: true },
+};
+const trialName = process.env.ECON_TRIAL;
+const trial = trialName ? trials[trialName] : undefined;
+if (trialName && !Object.hasOwn(trials, trialName)) throw new Error('Unknown ECON_TRIAL');
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -38,6 +48,8 @@ function runRealRoomManagerBench(
   let ckValid = 0;
   let ckSpreadSum = 0;
   let ckLeaderChampion = 0;
+  let soloLeaders = 0;
+  let soloWins = 0;
   let ckBottom2Champion = 0;
   let ckUnderdogAttempts = 0;
   let ckUnderdogRoundWins = 0;
@@ -56,7 +68,8 @@ function runRealRoomManagerBench(
 
   const origRand = Math.random;
   try {
-    for (let m = 0; m < matches; m++) {
+    for (let run = 0; run < matches; run++) {
+      const m = trial ? Math.floor(run / 2) : run;
       Math.random = mulberry32(baseSeed + m * 7919);
 
       const rm = new RoomManager(
@@ -66,7 +79,7 @@ function runRealRoomManagerBench(
           sendBattlePrivate: () => {},
           sendError: () => {},
         },
-        { launchAnimMs: 0 },
+        { launchAnimMs: 0, trial: trial && { ...trial, swapSpawns: run % 2 === 1 } },
       );
 
       const created = rm.createRoom('bench_host', 'BotHost');
@@ -236,6 +249,10 @@ function runRealRoomManagerBench(
         if (champPlayer?.botPersona) {
           personaWins[champPlayer.botPersona] = (personaWins[champPlayer.botPersona] ?? 0) + 1;
         }
+        if (ckLeaderIds.length === 1) {
+          soloLeaders++;
+          if (ckLeaderIds[0] === champId) soloWins++;
+        }
         if (ckLeaderIds.includes(champId)) ckLeaderChampion++;
         if (ckBottom2Ids.includes(champId)) ckBottom2Champion++;
         for (const p of room.players) {
@@ -263,6 +280,12 @@ function runRealRoomManagerBench(
     preset.r1PrepSec + Math.max(0, avgRounds - 1) * preset.defaultPrepSec + avgRounds * (preset.roundEndSec + 2.8);
   const estTotalMin = (avgRounds * avgBattle + estPrepAndSummary) / 60;
 
+  if (trial) {
+    console.log(JSON.stringify({ trial: trialName, pace, matches, soloLeaders, soloWins,
+      ties: ckValid - soloLeaders, tiedWins: ckLeaderChampion - soloWins,
+      ckBottom2Champion, avgRounds, estTotalMin, hofReachedPlayers, totalPlayerSlots, personaWins, personaApps }));
+    return;
+  }
   console.log(
     `\n=== 真实 RoomManager 完整大局基准 [${preset.name} ${preset.shortTag}] (${finishedMatches}/${matches} 场 | 6人FFA | AI=${aiDifficulty}) ===`,
   );
@@ -310,7 +333,8 @@ function runRealRoomManagerBench(
   }
 }
 
-const MATCHES = Number(process.env.ECON_MATCHES || 36);
+const MATCHES = Number(process.env.ECON_MATCHES || (trial ? 200 : 36));
 const SEED = Number(process.env.ECON_SEED || 20261216);
+if (!Number.isInteger(MATCHES) || MATCHES <= 0 || (trial && MATCHES % 2 !== 0)) throw new Error('Invalid match count');
 runRealRoomManagerBench(MATCHES, 'high', 'classic', SEED);
 runRealRoomManagerBench(MATCHES, 'high', 'turbo', SEED + 50000);

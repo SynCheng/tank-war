@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { computeInterestPoints, GAME_CONSTANTS, type RoomPhase } from '@tank-war/shared';
 import { Coins } from 'lucide-react';
+import clsx from 'clsx';
+import { BlueprintPopover } from './ui/BlueprintOverlay';
 
 interface InterestBadgeProps {
   phase: RoomPhase;
@@ -55,47 +57,54 @@ export const InterestBadge: React.FC<InterestBadgeProps> = ({
           ? `余 ${availablePoints} 点 · 已达上限 +${maxInterest}`
           : `余 ${availablePoints} 点 · 预计 +${expectedInterest}`;
 
+  const isFinePointer =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(hover: hover) and (pointer: fine)').matches);
+
   return (
     <div
-      className={`interest-badge-wrap ${crossingThreshold ? 'crossing' : ''}`}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
+      className={clsx('interest-badge-wrap', { crossing: crossingThreshold })}
+      onMouseEnter={() => {
+        if (isFinePointer) setOpen(true);
+      }}
+      onMouseLeave={() => {
+        if (isFinePointer) setOpen(false);
+      }}
     >
-      <button
-        type="button"
-        className="interest-badge-btn mono-num"
-        onClick={() => setOpen((v) => !v)}
-        onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
-        aria-expanded={open}
+      <BlueprintPopover
+        open={open}
+        onOpenChange={setOpen}
+        side="top"
+        align="end"
+        sideOffset={8}
+        popupClassName="interest-popover"
+        trigger={
+          <button type="button" className="interest-badge-btn mono-num">
+            <Coins size={14} color="#D97706" />
+            <span>{mainLabel}</span>
+          </button>
+        }
       >
-        <Coins size={14} color="#D97706" />
-        <span>{mainLabel}</span>
-      </button>
+        <div>
+          每留 <strong>{unit} 点</strong>，结算多得 <strong>1 点</strong>，最多{' '}
+          <strong>+{maxInterest}</strong>。
+        </div>
+        <div style={{ marginTop: 3, color: '#fbbf24', fontWeight: 700 }}>
+          {phase === 'battle'
+            ? '开战已锁定本轮利息，战中击杀与打卡不重算。'
+            : phase === 'round_end'
+              ? actualSettled === null
+                ? '本轮你未出战，无本轮利息入账。'
+                : `本轮实际入账利息 +${actualSettled}（当前余 ${availablePoints} 点将用于下轮整备）。`
+              : availablePoints >= maxBank
+                ? `已留满 ${maxBank} 点，吃满本轮利息上限 +${maxInterest}。`
+                : `再留 ${nextTierNeed} 点，本轮就能拿 +${expectedInterest + 1}。`}
+        </div>
+      </BlueprintPopover>
 
       {crossingThreshold && previewAfterSpend !== null && previewInterest !== null && (
         <div className="interest-cross-hint mono-num" role="status">
           {availablePoints} → {previewAfterSpend}，利息 +{expectedInterest} → +{previewInterest}
-        </div>
-      )}
-
-      {open && (
-        <div className="interest-popover" role="tooltip">
-          <div>
-            每留 <strong>{unit} 点</strong>，结算多得 <strong>1 点</strong>，最多{' '}
-            <strong>+{maxInterest}</strong>。
-          </div>
-          <div style={{ marginTop: 3, color: '#fbbf24', fontWeight: 700 }}>
-            {phase === 'battle'
-              ? '开战已锁定本轮利息，战中击杀与打卡不重算。'
-              : phase === 'round_end'
-                ? actualSettled === null
-                  ? '本轮你未出战，无本轮利息入账。'
-                  : `本轮实际入账利息 +${actualSettled}（当前余 ${availablePoints} 点将用于下轮整备）。`
-                : availablePoints >= maxBank
-                  ? `已留满 ${maxBank} 点，吃满本轮利息上限 +${maxInterest}。`
-                  : `再留 ${nextTierNeed} 点，本轮就能拿 +${expectedInterest + 1}。`}
-          </div>
         </div>
       )}
     </div>

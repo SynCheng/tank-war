@@ -19,6 +19,22 @@ export default defineConfig({
           if (id.includes('node_modules/lucide-react')) {
             return 'vendor-icons';
           }
+          if (
+            id.includes('node_modules/motion') ||
+            id.includes('node_modules/framer-motion') ||
+            id.includes('node_modules/@number-flow/') ||
+            id.includes('node_modules/number-flow')
+          ) {
+            return 'vendor-motion';
+          }
+          if (
+            id.includes('node_modules/@base-ui/') ||
+            id.includes('node_modules/sonner') ||
+            id.includes('node_modules/input-otp') ||
+            id.includes('node_modules/clsx')
+          ) {
+            return 'vendor-ui';
+          }
           if (id.includes('/shared/src/') || id.includes('\\shared\\src\\')) {
             return 'shared-core';
           }

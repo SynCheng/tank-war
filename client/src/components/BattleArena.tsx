@@ -29,7 +29,6 @@ import {
   drawPortalsLayer,
 } from '../game/arena/drawArenaRules';
 import { drawTacticalPickupLayer } from '../game/arena/drawArenaPickups';
-import { highlightBuffer } from '../game/arena/highlightBuffer';
 
 export interface BattlePerfStats {
   fps: number;
@@ -42,7 +41,11 @@ export interface BattlePerfStats {
   resyncCount: number;
 }
 
+export type ArenaSource = Pick<ReturnType<typeof getTankClient>,
+  'subscribeBattleSnapshot' | 'subscribeBattlePrivate' | 'subscribeBattleHorn'>;
+
 interface BattleArenaProps {
+  source?: ArenaSource;
   round: number;
   selfId: string;
   boardId?: string;
@@ -137,6 +140,7 @@ function lerpAngle(a: number, b: number, t: number): number {
 const BattleArenaInner: React.FC<BattleArenaProps> = ({
   round,
   selfId,
+  source,
   boardId = DEFAULT_BOARD_ID,
   phase = 'battle',
   winStreak = 0,
@@ -269,7 +273,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
 
   // Subscribe directly to WS battle snapshots (bypasses React root state completely)
   useEffect(() => {
-    const client = getTankClient();
+    const client = source ?? getTankClient();
     const unsubSnap = client.subscribeBattleSnapshot((snapshot, receivedAt) => {
       const tickRate = snapshot.tickRate > 0 ? snapshot.tickRate : 30;
       const incomingSeq =
@@ -286,8 +290,6 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       } else if (incomingSeq <= lastIngestedSeqRef.current) {
         return;
       }
-
-      highlightBuffer.ingest(snapshot);
 
       if (lastWsAtRef.current > 0) {
         const gap = Math.max(0, receivedAt - lastWsAtRef.current);
@@ -378,7 +380,7 @@ const BattleArenaInner: React.FC<BattleArenaProps> = ({
       unsubPrivate();
       unsubHorn();
     };
-  }, []);
+  }, [source]);
 
   const triggerShake = (mag: number, duration: number, forceOverride = false) => {
     if (reducedMotionRef.current) return;

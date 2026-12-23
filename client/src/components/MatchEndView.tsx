@@ -3,7 +3,10 @@ import React from 'react';
 import { BADGE_BY_ID, computeBuildPointCost, type RoomStatePayload } from '@tank-war/shared';
 import { CheckCircle2, LogOut, RotateCcw, Settings2, Sparkles, Trophy } from 'lucide-react';
 import { BadgeIcon, MiniTankSvg, MvpCrownIcon } from './BlueprintIcons';
+import { review } from '../game/review';
+import { HighlightReplayCard } from './HighlightReplayCard';
 import { BuildCard } from './BuildCard';
+import { HoldConfirmButton } from './ui/HoldConfirmButton';
 
 interface MatchEndViewProps {
   room: RoomStatePayload;
@@ -21,11 +24,14 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
   onLeave,
 }) => {
   const self = room.players.find((p) => p.id === room.selfId);
+  const recap = review(room.roundHistory ?? [], room.selfId);
   const isHost = Boolean(self?.isHost);
   const eligibleHumans = room.players.filter((p) => !p.isBot && p.connected);
   const votedCount = eligibleHumans.filter((p) => p.rematchReady).length;
   const selfVoted = Boolean(self?.rematchReady);
   const isSoloQuickRematch = eligibleHumans.length <= 1;
+  const seriesWinner = room.series?.leaderboard.find(e => e.key === room.series?.winnerKey);
+  const rematchLabel = seriesWinner ? '新系列赛' : room.config.seriesLength ? '继续系列赛' : '再来一局';
   const champ = room.champion;
   const champPlayers = champ
     ? champ.isTeam
@@ -76,7 +82,7 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
         <div style={{ fontSize: 12.5, fontWeight: 800, color: '#b45309', letterSpacing: '0.12em' }}>
           经过 {room.round} 回合激战 · 总冠军诞生
         </div>
-        <h1 style={{ fontSize: 34, fontWeight: 900, color: champ?.color || 'var(--text-main)' }}>
+        <h1 className="champion-hero-name" style={{ color: champ?.color || 'var(--text-main)' }}>
           {champ?.name || '最终胜者'}
         </h1>
         {(champTeamTotals || leadChamp?.revealedBuild) && (
@@ -111,10 +117,10 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
             >
               {selfVoted ? <CheckCircle2 size={16} /> : <RotateCcw size={16} />}
               {isSoloQuickRematch
-                ? '再来一局'
+                ? rematchLabel
                 : selfVoted
                   ? `已同意再战 (${votedCount}/${eligibleHumans.length})`
-                  : `再来一局 (${votedCount}/${eligibleHumans.length})`}
+                  : `${rematchLabel} (${votedCount}/${eligibleHumans.length})`}
             </button>
             {isHost && (
               <button className="btn btn-secondary" onClick={onReturnLobby}>
@@ -153,6 +159,15 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
           </div>
         </div>
       </div>
+
+      {recap.best && <section className="panel-card match-review">
+        <h2 className="panel-title">我的战术复盘</h2>
+        <div><strong>最佳收益轮</strong> R{recap.best.round} · +{recap.best.gained} 点 · 输出 {recap.best.stats.damageDealt}</div>
+        <div><strong>累计入账</strong> +{recap.total} 点（不含开局）</div>
+        <div><strong>主要承伤来源</strong> {recap.main}</div>
+      </section>}
+      {room.lastRoundSummary?.highlight &&
+        <HighlightReplayCard round={room.lastRoundSummary.round} highlight={room.lastRoundSummary.highlight} />}
 
       {/* End-of-Match Fun Awards (up to 3 verifiable non-economic titles) */}
       {room.matchAwards && room.matchAwards.length > 0 && (
@@ -217,21 +232,21 @@ export const MatchEndView: React.FC<MatchEndViewProps> = ({
       )}
 
       {/* Room Session Series Leaderboard (auto-expands on >= 2 consecutive matches) */}
-      {room.series && room.series.matchCount >= 2 && (
+      {room.series && (room.series.matchCount >= 2 || !!room.config.seriesLength) && (
         <div className="panel-card" style={{ gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div className="panel-title">
-              <Trophy size={17} color="#2563eb" /> 好友房系列赛战绩（已战 {room.series.matchCount} 局）
+              <Trophy size={17} color="#2563eb" /> {room.config.seriesLength === 3 ? '三局两胜' : room.config.seriesLength === 5 ? '五局三胜' : '好友房系列赛'} · 已战 {room.series.matchCount} 局
+              {seriesWinner && ' · 系列冠军 ' + seriesWinner.name}
             </div>
             {isHost && onResetSeries && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={onResetSeries}
-                title="清空本房间累计的系列赛战绩"
-              >
-                清零系列赛
-              </button>
+              <HoldConfirmButton
+                className="btn btn-danger btn-sm"
+                label="长按清零系列赛"
+                holdingLabel="正在清零战绩…"
+                hint="请长按 1 秒确认清空本房间累计系列赛战绩"
+                onConfirm={onResetSeries}
+              />
             )}
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

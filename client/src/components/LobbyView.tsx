@@ -44,10 +44,12 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import clsx from 'clsx';
+import { toast } from 'sonner';
 import { sfx } from '../sfx';
-import { useModalA11y } from '../hooks/useModalA11y';
 import { RulesButton } from './RulesButton';
 import { AiStrengthSelector } from './AiStrengthSelector';
+import { BlueprintDialog } from './ui/BlueprintOverlay';
 
 const DEFAULT_PROGRESS: ProgressStatsSnapshot = {
   winsTotal: 0,
@@ -93,6 +95,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   onOpenCollection,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [copySwapping, setCopySwapping] = useState(false);
   const [copyFallbackUrl, setCopyFallbackUrl] = useState<string | null>(null);
   const [showMutators, setShowMutators] = useState(false);
   const [previewPlayer, setPreviewPlayer] = useState<PlayerPublicState | null>(null);
@@ -101,14 +104,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const [failedImgs, setFailedImgs] = useState<Record<string, boolean>>({});
   const [muted, setMuted] = useState(() => sfx.isMuted());
   const copyTimerRef = useRef<number | null>(null);
-  const selfPickerRef = useModalA11y(selfPickerOpen, () => setSelfPickerOpen(false));
-  const previewModalRef = useModalA11y(Boolean(previewPlayer), () => setPreviewPlayer(null));
+  const swapTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const unsub = sfx.subscribe(() => setMuted(sfx.isMuted()));
     return () => {
       unsub();
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
     };
   }, []);
 
@@ -134,7 +137,9 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const teamNotReady = room.config.mode === 'team' && populatedTeamCount < 2;
   const tooFewActive = activeRoster.length < GAME_CONSTANTS.MIN_PLAYERS;
   const waitingOthers = isHost && unreadyOtherHumans.length > 0;
-  const canLaunch = !tooFewActive && !teamNotReady && !waitingOthers;
+  const wrongSeriesSize = !!room.config.seriesLength &&
+    (room.config.mode === 'team' ? populatedTeamCount : activeRoster.length) !== 2;
+  const canLaunch = !wrongSeriesSize && !tooFewActive && !teamNotReady && !waitingOthers;
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
 
@@ -143,8 +148,12 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       navigator.clipboard
         .writeText(inviteUrl)
         .then(() => {
+          setCopySwapping(true);
+          if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+          swapTimerRef.current = window.setTimeout(() => setCopySwapping(false), 140);
           setCopied(true);
           setCopyFallbackUrl(null);
+          toast.success(`房间 #${room.roomCode} 邀请链接已复制`, { duration: 2200 });
           if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
           copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
         })
@@ -182,6 +191,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       : room.config.pace === 'turbo'
         ? '极速'
         : '经典',
+    ...(room.config.seriesLength ? [room.config.seriesLength === 3 ? '三局两胜' : '五局三胜'] : []),
     `${room.config.prepDurationSec} 秒整备`,
     `AI ${AI_DIFFICULTY_META[room.config.aiDifficulty]?.name ?? room.config.aiDifficulty}`,
     ...(activeMutators.length > 0
@@ -189,7 +199,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       : []),
   ].join(' · ');
 
-  const launchBlockReason = tooFewActive
+  const launchBlockReason = wrongSeriesSize ? '固定赛制仅限两人混战或两支队伍' : tooFewActive
     ? `还差 ${GAME_CONSTANTS.MIN_PLAYERS - activeRoster.length} 人即可出战，可邀请好友或添加 AI`
     : teamNotReady
       ? '组队模式至少需要 2 支有在线成员的队伍'
@@ -216,7 +226,11 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
     return (
       <div
         key={p.id}
-        className={`roster-poster-card ${isSelf ? 'self' : ''} ${isOffline ? 'offline' : ''} ${p.rosterReady ? 'ready' : ''}`}
+        className={clsx('roster-poster-card', {
+          self: isSelf,
+          offline: isOffline,
+          ready: p.rosterReady,
+        })}
         style={{ borderColor: isSelf ? '#d9440d' : accent }}
         onClick={() => {
           if (isSelf) {
@@ -359,9 +373,11 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             <span style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 700 }}>房间号</span>
             <span className="room-code-text">{room.roomCode}</span>
           </div>
-          <button className="btn btn-secondary btn-sm" onClick={copyInviteLink} aria-live="polite">
-            {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
-            {copied ? '链接已复制' : '复制邀请'}
+          <button className="btn btn-secondary btn-sm copy-invite-btn" onClick={copyInviteLink} aria-live="polite">
+            <span className={clsx('copy-invite-content', { swapping: copySwapping })}>
+              {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
+              {copied ? '已复制' : '复制邀请'}
+            </span>
           </button>
           {lobbyStep === 'roster' && (
             <div className="lobby-summary-chip" title={summaryLine}>
@@ -452,14 +468,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               <div className="setting-label">对战模式</div>
               <div className="pill-group">
                 <button
-                  className={`pill-btn ${room.config.mode === 'ffa' ? 'active' : ''}`}
+                  className={`capsule-btn ${room.config.mode === 'ffa' ? 'active' : ''}`}
                   disabled={!isHost}
                   onClick={() => onUpdateConfig({ mode: 'ffa' })}
                 >
                   自由混战 (FFA)
                 </button>
                 <button
-                  className={`pill-btn ${room.config.mode === 'team' ? 'active' : ''}`}
+                  className={`capsule-btn ${room.config.mode === 'team' ? 'active' : ''}`}
                   disabled={!isHost}
                   onClick={() => onUpdateConfig({ mode: 'team' })}
                 >
@@ -473,7 +489,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     {[2, 3, 4].map((cnt) => (
                       <button
                         key={cnt}
-                        className={`pill-btn ${room.config.teamCount === cnt ? 'active' : ''}`}
+                        className={`capsule-btn ${room.config.teamCount === cnt ? 'active' : ''}`}
                         disabled={!isHost}
                         onClick={() => onUpdateConfig({ teamCount: cnt })}
                       >
@@ -494,7 +510,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   return (
                     <button
                       key={pid}
-                      className={`pill-btn ${activePreset === pid ? 'active' : ''}`}
+                      className={`capsule-btn ${activePreset === pid ? 'active' : ''}`}
                       disabled={!isHost}
                       onClick={() => onUpdateConfig({ preset: pid })}
                     >
@@ -510,7 +526,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 {(['classic', 'turbo'] as const).map((paceId) => (
                   <button
                     key={paceId}
-                    className={`pill-btn ${room.config.pace === paceId ? 'active' : ''}`}
+                    className={`capsule-btn ${room.config.pace === paceId ? 'active' : ''}`}
                     disabled={!isHost}
                     onClick={() => onUpdateConfig({ pace: paceId })}
                   >
@@ -527,7 +543,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 {[15, 20, 25, 30, 40].map((sec) => (
                   <button
                     key={sec}
-                    className={`pill-btn mono-num ${room.config.prepDurationSec === sec ? 'active' : ''}`}
+                    className={`capsule-btn mono-num ${room.config.prepDurationSec === sec ? 'active' : ''}`}
                     disabled={!isHost}
                     onClick={() => onUpdateConfig({ prepDurationSec: sec })}
                   >
@@ -539,14 +555,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 <div className="setting-label">指挥令权限</div>
                 <div className="pill-group">
                   <button
-                    className={`pill-btn ${room.config.allowManualCommanderOrder !== false ? 'active' : ''}`}
+                    className={`capsule-btn ${room.config.allowManualCommanderOrder !== false ? 'active' : ''}`}
                     disabled={!isHost}
                     onClick={() => onUpdateConfig({ allowManualCommanderOrder: true })}
                   >
                     自动 + 手动 (Q)
                   </button>
                   <button
-                    className={`pill-btn ${room.config.allowManualCommanderOrder === false ? 'active' : ''}`}
+                    className={`capsule-btn ${room.config.allowManualCommanderOrder === false ? 'active' : ''}`}
                     disabled={!isHost}
                     onClick={() => onUpdateConfig({ allowManualCommanderOrder: false })}
                   >
@@ -558,6 +574,19 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
             {/* AI Difficulty */}
             <div className="setting-box">
+              <div className="setting-label">系列赛</div>
+              <div className="pill-group">
+                {([0, 3, 5] as const).map(n => <button key={n}
+                  className={'capsule-btn ' + ((room.config.seriesLength ?? 0) === n ? 'active' : '')}
+                  disabled={!isHost} onClick={() => onUpdateConfig({seriesLength: n})}>
+                  {n === 3 ? '三局两胜' : n === 5 ? '五局三胜' : '自由累计'}
+                </button>)}
+              </div>
+              <small>固定赛制限双方对战。换赛制或更换固定阵容会重新计分。</small>
+              {!!room.config.seriesLength && room.series && <div className="lobby-series-score">
+                {room.series.leaderboard.map(p => p.name + ' ' + p.wins).join(' ∶ ')}
+                {room.series.winnerKey && ' · 已结束，下局重新计分'}
+              </div>}
               <div className="setting-label">电脑思考强度（仅影响电脑对手）</div>
               <AiStrengthSelector
                 value={room.config.aiDifficulty}
@@ -645,7 +674,8 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={() =>
-                      fillBotsTo(room.config.mode === 'team' ? room.config.teamCount * 2 : 4)
+                      fillBotsTo(room.config.seriesLength ? (room.config.mode === 'team' ? 4 : 2) :
+                        room.config.mode === 'team' ? room.config.teamCount * 2 : 4)
                     }
                   >
                     快速凑桌
@@ -755,17 +785,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       )}
 
       {/* ===== SELF QUICK COSMETIC PICKER MODAL ===== */}
-      {selfPickerOpen && self && (
-        <div className="cosmetic-modal-backdrop" onClick={() => setSelfPickerOpen(false)}>
-          <div
-            ref={selfPickerRef}
-            className="cosmetic-modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="我的出战搭配"
-            tabIndex={-1}
-            onClick={(e) => e.stopPropagation()}
-          >
+      <BlueprintDialog
+        open={selfPickerOpen && Boolean(self)}
+        onOpenChange={setSelfPickerOpen}
+        ariaLabel="我的出战搭配"
+        className="cosmetic-modal-card"
+      >
+        {self && (
+          <>
             <div className="cosmetic-modal-head">
               <div>
                 <strong>我的出战搭配（更换不取消确认状态）</strong>
@@ -786,14 +813,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             <div className="rules-tabs" style={{ marginBottom: 12 }}>
               <button
                 type="button"
-                className={`rules-tab-btn ${pickerTab === 'poster' ? 'active' : ''}`}
+                className={clsx('rules-tab-btn', { active: pickerTab === 'poster' })}
                 onClick={() => setPickerTab('poster')}
               >
                 海报 ({ownedPosters.length}/{POSTER_CATALOG.length})
               </button>
               <button
                 type="button"
-                className={`rules-tab-btn ${pickerTab === 'board' ? 'active' : ''}`}
+                className={clsx('rules-tab-btn', { active: pickerTab === 'board' })}
                 onClick={() => setPickerTab('board')}
               >
                 棋盘背景 ({ownedBoards.length}/{BOARD_CATALOG.length})
@@ -810,7 +837,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     <button
                       key={p.id}
                       type="button"
-                      className={`quick-picker-item ${equipped ? 'equipped' : ''} ${!owned ? 'locked' : ''}`}
+                      className={clsx('quick-picker-item', { equipped, locked: !owned })}
                       disabled={!owned}
                       onClick={() => onSetCosmetics(p.id, undefined)}
                       title={owned ? p.subtitle : `未解锁：${prog.text}`}
@@ -845,7 +872,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     <button
                       key={b.id}
                       type="button"
-                      className={`quick-picker-item ${equipped ? 'equipped' : ''} ${!owned ? 'locked' : ''}`}
+                      className={clsx('quick-picker-item', { equipped, locked: !owned })}
                       disabled={!owned}
                       onClick={() => onSetCosmetics(undefined, b.id)}
                       title={owned ? b.subtitle : `未解锁：${prog.text}`}
@@ -870,29 +897,28 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 })}
               </div>
             )}
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </BlueprintDialog>
 
       {/* ===== OTHER PLAYER LOADOUT PREVIEW MODAL ===== */}
-      {previewPlayer && (() => {
-        const poster = getPosterOrDefault(previewPlayer.posterId);
-        const board = getBoardOrDefault(previewPlayer.boardId);
-        const ownPoster = ownedPosterSet.has(poster.id);
-        const ownBoard = ownedBoardSet.has(board.id);
-        const posterProg = getUnlockProgressText(poster.unlock, progressStats);
-        const boardProg = getUnlockProgressText(board.unlock, progressStats);
-        return (
-          <div className="cosmetic-modal-backdrop" onClick={() => setPreviewPlayer(null)}>
-            <div
-              ref={previewModalRef}
-              className="cosmetic-modal-card preview-other"
-              role="dialog"
-              aria-modal="true"
-              aria-label={`${previewPlayer.name} 的出战搭配预览`}
-              tabIndex={-1}
-              onClick={(e) => e.stopPropagation()}
-            >
+      <BlueprintDialog
+        open={Boolean(previewPlayer)}
+        onOpenChange={(next) => {
+          if (!next) setPreviewPlayer(null);
+        }}
+        ariaLabel={previewPlayer ? `${previewPlayer.name} 的出战搭配预览` : '出战搭配预览'}
+        className="cosmetic-modal-card preview-other"
+      >
+        {previewPlayer && (() => {
+          const poster = getPosterOrDefault(previewPlayer.posterId);
+          const board = getBoardOrDefault(previewPlayer.boardId);
+          const ownPoster = ownedPosterSet.has(poster.id);
+          const ownBoard = ownedBoardSet.has(board.id);
+          const posterProg = getUnlockProgressText(poster.unlock, progressStats);
+          const boardProg = getUnlockProgressText(board.unlock, progressStats);
+          return (
+            <>
               <div className="cosmetic-modal-head">
                 <div>
                   <strong>{previewPlayer.name} 的出战搭配预览</strong>
@@ -956,10 +982,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
-        );
-      })()}
+            </>
+          );
+        })()}
+      </BlueprintDialog>
     </div>
   );
 };

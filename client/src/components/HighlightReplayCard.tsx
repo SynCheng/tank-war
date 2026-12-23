@@ -69,7 +69,7 @@ function renderHighlightFrame(
   ctx.restore();
 
   // Highlight trajectory polyline if available
-  const trace = highlight.tracePoints ?? frame.finalKillTrace?.points;
+  const trace = highlight.tracePoints;
   if (trace && trace.length >= 2) {
     ctx.save();
     ctx.strokeStyle = highlight.actorColor;
@@ -140,10 +140,15 @@ export const HighlightReplayCard: React.FC<HighlightReplayCardProps> = ({ round,
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const clip = useMemo(
-    () => highlightBuffer.extractClip(round, highlight.timestampSec, 3.0),
+    () => highlightBuffer.extractClip(round, highlight.timestampSec),
     [round, highlight.timestampSec],
   );
   const hasClip = clip.length >= 4;
+  const playerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (expanded && hasClip) playerRef.current?.scrollIntoView({ block: 'center' });
+  }, [expanded, hasClip]);
 
   useEffect(() => {
     setExpanded(false);
@@ -223,12 +228,12 @@ export const HighlightReplayCard: React.FC<HighlightReplayCardProps> = ({ round,
           }}
         >
           <Film size={14} />
-          {expanded ? '收起高光' : hasClip ? '回看 3 秒高光' : '查看高光轨迹'}
+          {expanded ? '收起高光' : hasClip ? '回看高光' : '查看文字战报'}
         </button>
       </div>
 
       {expanded && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div ref={playerRef} style={{ display: 'flex', flexDirection: 'column', gap: 8, scrollMarginTop: 54 }}>
           {hasClip ? (
             <>
               <div
@@ -272,6 +277,10 @@ export const HighlightReplayCard: React.FC<HighlightReplayCardProps> = ({ round,
                 >
                   {slowMo ? '0.5× 慢放中' : '1× 原速'}
                 </button>
+                <button type="button" className="btn btn-secondary btn-sm"
+                  onClick={() => { setFrameIdx(0); setPlaying(true); }}>重新播放</button>
+                <input type="range" aria-label="高光回放进度" min={0} max={clip.length - 1}
+                  value={frameIdx} onChange={e => { setPlaying(false); setFrameIdx(e.currentTarget.valueAsNumber); }} />
                 <span className="mono-num" style={{ color: 'var(--text-muted)' }}>
                   {(clip[frameIdx]?.elapsedSec ?? highlight.timestampSec).toFixed(1)}s · 第 {frameIdx + 1}/{clip.length} 帧
                 </span>

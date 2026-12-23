@@ -15,6 +15,8 @@ const DEATH_CAUSE_LABELS: Record<KillCause, string> = {
   canister: '被连锁能量罐炸毁',
 };
 import { Clock, Eye, FastForward, Trophy } from 'lucide-react';
+import NumberFlow from '@number-flow/react';
+import clsx from 'clsx';
 import { BuildCard } from './BuildCard';
 import {
   BadgeIcon,
@@ -28,6 +30,7 @@ import type { OpponentWatchNote } from './PrepView';
 import { StageTimelineBar } from './StageTimelineBar';
 import { ArenaPreviewCard } from './ArenaPreviewCard';
 import { HighlightReplayCard } from './HighlightReplayCard';
+import { CAUSES } from '../game/review';
 import { sfx } from '../sfx';
 
 interface RoundSummaryViewProps {
@@ -41,7 +44,6 @@ interface RoundSummaryViewProps {
 }
 
 const PRE_IMPACT_MS = 450;
-const NUMBER_ROLL_MS = 700;
 const ELIM_STAMP_MS = 950;
 
 const SummaryCountdown: React.FC<{ phaseEndsAt: number; isFinalRound: boolean }> = React.memo(
@@ -76,22 +78,18 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
   const summary = room.lastRoundSummary;
   const [impacted, setImpacted] = useState(Boolean(historicalMode));
   const [stampReady, setStampReady] = useState(Boolean(historicalMode));
-  const [rollProgress, setRollProgress] = useState(historicalMode ? 1 : 0);
 
-  // Two-stage fighting-game style HP deduction timeline (skipped in historical replay modal)
+  // Two-stage fighting-game style HP deduction timeline (skipped in historical replay modal; NumberFlow handles digit rolling)
   useEffect(() => {
     if (!summary) return;
     if (historicalMode) {
       setImpacted(true);
       setStampReady(true);
-      setRollProgress(1);
       return;
     }
     setImpacted(false);
     setStampReady(false);
-    setRollProgress(0);
 
-    let rafId = 0;
     const anyEliminated = summary.placements.some((p) => p.eliminatedNow);
     const anyLoss = summary.placements.some((p) => p.hpLost > 0);
 
@@ -100,16 +98,6 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
       if (anyLoss) {
         sfx.playHpDrop(anyEliminated);
       }
-      const startRoll = performance.now();
-      const tick = (now: number) => {
-        const raw = Math.min(1, (now - startRoll) / NUMBER_ROLL_MS);
-        const eased = 1 - Math.pow(1 - raw, 3);
-        setRollProgress(eased);
-        if (raw < 1) {
-          rafId = requestAnimationFrame(tick);
-        }
-      };
-      rafId = requestAnimationFrame(tick);
     }, PRE_IMPACT_MS);
 
     const stampTimer = window.setTimeout(() => {
@@ -119,7 +107,6 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
     return () => {
       window.clearTimeout(impactTimer);
       window.clearTimeout(stampTimer);
-      if (rafId) cancelAnimationFrame(rafId);
     };
   }, [summary?.round, historicalMode]);
 
@@ -266,7 +253,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
           )}
           {historicalMode ? (
             <button className="btn btn-primary" onClick={onSkipSummary}>
-              返回本轮整备
+              {room.phase === 'battle' ? '返回交战' : '返回本轮整备'}
             </button>
           ) : (
             <button
@@ -294,11 +281,11 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
       />
 
       {/* Next-Round Arena Preview Strip */}
-      {!isFinalRound && room.nextArena && (
+      {!isFinalRound && room.phase !== 'battle' && room.nextArena && (
         <ArenaPreviewCard
           arena={room.nextArena}
           compact
-          labelPrefix={`下轮 R${room.nextArena.announcedForRound} 预告`}
+          labelPrefix={historicalMode ? '当前地图' : '下轮 R' + room.nextArena.announcedForRound + ' 预告'}
         />
       )}
 
@@ -328,6 +315,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
               )}
             </div>
             <div className="summary-hero-sub mono-num">
+              {myPlacement.streakKind === 'win' && myPlacement.rank > 1 && <div>上半区计入连胜，只有第一名免扣血。</div>}
               总血 {myPrevHp} → <strong>{myPlacement.remainingHp} HP</strong>
               {myPlacement.hpLost > myActualLoss && `（名义罚 -${myPlacement.hpLost}）`}
               {myDeathCause && (
@@ -397,6 +385,9 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                       </span>
                     )}
                   </div>
+                  {myMemberBreakdown && <div className="summary-hero-sub">
+                    队伍共享 +{myPlacement.pointsBase + myPlacement.pointsKill + myPlacement.pointsCapture + myStreak} · 个人利息与荣誉 +{myInt + myAward}
+                  </div>}
                   <div className="summary-hero-sub">{parts.join(' · ')}</div>
                 </>
               );
@@ -501,13 +492,14 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                   </div>
                   {room.selfRoundAttribution.deathRecap.last5sDamage.length > 0 && (
                     <div className="death-dmg-list" style={{ marginTop: 4 }}>
+                      <strong>最后 5 秒伤害 {room.selfRoundAttribution.deathRecap.last5sTotal}（含护盾）</strong>
                       {room.selfRoundAttribution.deathRecap.last5sDamage.map((d, idx) => (
                         <div key={`${d.sourceId}_${idx}`} className="death-dmg-row mono-num">
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                             <span className="color-dot" style={{ background: d.color, width: 8, height: 8 }} />
-                            {d.sourceName}
+                            {d.sourceName} · {CAUSES[d.cause]}
                           </span>
-                          <strong style={{ color: '#dc2626' }}>-{d.amount} HP</strong>
+                          <strong style={{ color: '#dc2626' }}>−{d.amount}</strong>
                         </div>
                       ))}
                     </div>
@@ -628,11 +620,8 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                     ? p.previousHp
                     : Math.min(maxHp, p.remainingHp + p.hpLost);
                 const actualLoss = Math.max(0, prevHp - p.remainingHp);
-                const barPct = ((impacted ? p.remainingHp : prevHp) / Math.max(1, maxHp)) * 100;
-                const trailPct = ((impacted ? p.remainingHp : prevHp) / Math.max(1, maxHp)) * 100;
-                const shownHp = impacted
-                  ? Math.round(prevHp + (p.remainingHp - prevHp) * rollProgress)
-                  : prevHp;
+                const barRatio = Math.max(0, Math.min(1, (impacted ? p.remainingHp : prevHp) / Math.max(1, maxHp)));
+                const shownHp = impacted ? p.remainingHp : prevHp;
 
                 const rowClass =
                   p.eliminatedNow && stampReady
@@ -688,7 +677,7 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 3, fontSize: 11, color: 'var(--text-muted)' }}>
                           {p.memberBreakdowns.map((mb) => (
                             <span key={mb.playerId} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                              <span>{mb.playerName}</span>
+                              <span>{mb.playerName} · {mb.kills}杀 {mb.assists}助 · 打卡 {mb.captures} · 承伤 {mb.damageTakenHp ?? 0} · 实收 +{mb.pointsTotalGained}</span>
                               {mb.award === 'mvp' && <span className="award-chip mvp" style={{ fontSize: 9.5, padding: '0 4px' }}>MVP+2</span>}
                               {mb.award === 'svp' && <span className="award-chip svp" style={{ fontSize: 9.5, padding: '0 4px' }}>SVP+1</span>}
                               {mb.pointsInterest > 0 && <span className="mono-num" style={{ color: '#b45309' }}>息+{mb.pointsInterest}</span>}
@@ -732,12 +721,12 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                         <div className="hp-bar-track" style={{ flex: 1 }}>
                           <div
                             className="hp-bar-trail"
-                            style={{ width: `${Math.max(0, Math.min(100, trailPct))}%` }}
+                            style={{ transform: `scaleX(${barRatio})` }}
                           />
                           <div
                             className="hp-bar-fill"
                             style={{
-                              width: `${Math.max(0, Math.min(100, barPct))}%`,
+                              transform: `scaleX(${barRatio})`,
                               background: p.color,
                             }}
                           />
@@ -750,12 +739,12 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                             minWidth: 30,
                             textAlign: 'right',
                             color:
-                              p.hpLost > 0 && impacted && rollProgress < 1
+                              p.hpLost > 0 && impacted && !stampReady
                                 ? '#dc2626'
                                 : 'var(--text-main)',
                           }}
                         >
-                          {shownHp}
+                          <NumberFlow value={shownHp} />
                         </span>
                       </div>
                     </td>
@@ -808,7 +797,10 @@ export const RoundSummaryView: React.FC<RoundSummaryViewProps> = ({
                         {(p.highlights ?? []).map((tag) => (
                           <span
                             key={tag}
-                            className={`highlight-tag ${tag === '弹射乌龙' || tag === '高爆自伤' ? 'warn' : tag === '不屈逆转' || tag === '伤害王' ? 'gold' : ''}`}
+                            className={clsx('highlight-tag', {
+                              warn: tag === '弹射乌龙' || tag === '高爆自伤',
+                              gold: tag === '不屈逆转' || tag === '伤害王',
+                            })}
                           >
                             {tag === '不屈逆转' ? '触发不屈·获胜' : tag}
                           </span>

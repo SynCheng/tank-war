@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ARENA_RULEBOOK_CARDS,
   ATTR_KEYS,
@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { ArenaPreviewCard } from './ArenaPreviewCard';
 import { BadgePreviewCanvas } from './BadgePreviewCanvas';
+import { BlueprintDialog } from './ui/BlueprintOverlay';
 
 type RuleTab = 'quick' | 'badges' | 'events' | 'economy';
 
@@ -264,7 +265,6 @@ export const RulesModal: React.FC<RulesModalProps> = ({
   nextArena,
   round,
 }) => {
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<RuleTab>('quick');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -278,13 +278,6 @@ export const RulesModal: React.FC<RulesModalProps> = ({
   const [openExplainer, setOpenExplainer] = useState<'interest' | 'streak' | null>(null);
 
   const ctxRules = buildContextualRulebook({ config, nextArena, phase, round });
-
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!open || !dialog) return;
-    dialog.showModal();
-    return () => dialog.close();
-  }, [open]);
 
   useEffect(() => {
     if (!open || !phaseEndsAt || (phase !== 'prep' && phase !== 'round_end')) return;
@@ -301,16 +294,13 @@ export const RulesModal: React.FC<RulesModalProps> = ({
   const allArenaIds = Object.keys(ARENA_RULEBOOK_CARDS) as ArenaRuleId[];
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="rules-dialog"
-      aria-label="游戏规则手册"
-      onCancel={() => setOpen(false)}
-      onClick={() => setOpen(false)}
+    <BlueprintDialog
+      open={open}
+      onOpenChange={setOpen}
+      ariaLabel="游戏规则手册"
+      className="rules-modal-card"
     >
-      {open && (
-        <div className="rules-modal-card" onClick={(e) => e.stopPropagation()}>
-          <div className="rules-modal-header">
+      <div className="rules-modal-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <span className="rules-icon-chip">
                 <BookOpen size={18} />
@@ -582,6 +572,9 @@ export const RulesModal: React.FC<RulesModalProps> = ({
                 <div className="rules-block">
                   <h4>本局可用战术系统</h4>
                   <ul className="rules-list">
+                    {!ctxRules.inRoom && <li>首页可进入自由训练和每日挑战。两种模式都可暂停、慢放和重试。每日挑战首胜能解锁本机头像框。</li>}
+                    {!ctxRules.isOneLife && !ctxRules.isMirrorOpening && <li>首轮从「快捷起手」预览 12 点加点。应用后保留策略，点「撤一步」可以还原。</li>}
+                    {!!config?.seriesLength && <li>本房采用{config.seriesLength === 3 ? '三局两胜' : '五局三胜'}，按整场冠军计分。更换阵容或完成系列赛后，下次开局重新计分。</li>}
                     <li>
                       <strong>指挥令</strong>：每轮预选 1 个 3 秒宏观覆盖（
                       {Object.values(COMMANDER_ORDER_META)
@@ -601,7 +594,7 @@ export const RulesModal: React.FC<RulesModalProps> = ({
                       </li>
                     )}
                     <li>
-                      <strong>高光回看与喇叭</strong>：切图后左下角随时回看上轮详情与 3 秒高光；战中按 H 可鸣笛互动。
+                      车毁后可查看最后 5 秒伤害，{!ctxRules.isOneLife && '预调下轮策略，'}也可点血榜追踪其他坦克。战中按 H 鸣笛。结算时点「详情 / 高光」回看，缺帧时显示文字战报。
                     </li>
                     {ctxRules.mode === 'team' && (
                       <li>
@@ -815,8 +808,6 @@ export const RulesModal: React.FC<RulesModalProps> = ({
               </div>
             )}
           </div>
-        </div>
-      )}
-    </dialog>
+    </BlueprintDialog>
   );
 };

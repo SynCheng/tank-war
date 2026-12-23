@@ -102,6 +102,7 @@ export type AiPersonaId =
   | 'vampire_brawler';
 
 export interface RoomConfig {
+  seriesLength?: 0 | 3 | 5;
   mode: GameMode;
   pace: GamePace;
   preset?: RoomPresetId;
@@ -231,6 +232,7 @@ export interface SeriesRecordEntry {
 }
 
 export interface SessionSeriesState {
+  winnerKey?: string;
   matchCount: number;
   leaderboard: SeriesRecordEntry[];
 }
@@ -280,6 +282,7 @@ export interface SelfDeathRecap {
   killerColor: string;
   cause: KillCause;
   bounces: number;
+  last5sTotal?: number;
   last5sDamage: SelfDeathDamageEntry[];
   tracePoints?: Array<{ x: number; y: number }>;
 }

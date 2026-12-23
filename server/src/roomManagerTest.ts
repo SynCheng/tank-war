@@ -17,7 +17,7 @@ import {
   type RoomStatePayload,
   WS_CLOSE_CODES,
 } from '@tank-war/shared';
-import { RoomManager } from './roomManager.js';
+import { RoomManager, type RoomManagerOptions } from './roomManager.js';
 import { handleRawWsMessage, SocketRateTracker } from './wsDispatcher.js';
 
 interface FakeTimer {
@@ -111,7 +111,7 @@ class FakeClock {
   }
 }
 
-function createHarness(opts?: { launchAnimMs?: number }) {
+function createHarness(opts?: RoomManagerOptions) {
   const latestState = new Map<string, RoomStatePayload>();
   const errors = new Map<string, string[]>();
   const closed = new Map<string, Array<{ code?: number; reason?: string }>>();
@@ -135,7 +135,7 @@ function createHarness(opts?: { launchAnimMs?: number }) {
         closed.set(socketId, list);
       },
     },
-    { launchAnimMs: opts?.launchAnimMs ?? 0 },
+    { launchAnimMs: 0, ...opts },
   );
 
   const rateTracker = new SocketRateTracker();
@@ -971,6 +971,72 @@ export function runRoomManagerTests(): void {
     }
 
     // ------------------------------------------------------------------
+    // Fixed series persist through the lobby until the next actual start.
+    for (const length of [3, 5] as const) {
+      let awards: string[] = [];
+      const { rm, latestState, errors } = createHarness({
+        onMatchSettled(events) { awards = events[0].awardIds; },
+      });
+      const created = rm.createRoom('s_host', 'Host')!;
+      const guest = rm.joinRoom(created.roomCode, 's_guest', 'Guest')!;
+      const state = () => latestState.get('s_host')!;
+      rm.updateConfig('s_guest', { seriesLength: length });
+      assert.equal(state().config.seriesLength ?? 0, 0);
+      rm.updateConfig('s_host', { seriesLength: length });
+      rm.addBot('s_host');
+      rm.startMatch('s_host');
+      assert.match(errors.get('s_host')!.at(-1)!, /两人混战/);
+      const bot = state().players.find(p => p.isBot)!;
+      rm.removeBot('s_host', bot.id);
+      rm.setRosterReady('s_guest', true);
+      rm.startMatch('s_host');
+      const internal = rm as unknown as {
+        rooms: Map<string, {
+          phase: string; pendingMatchOver: boolean; champion?: RoomStatePayload['champion'];
+          players: Array<{ wallsBrokenTotal: number; zoneControlSecTotal: number;
+            multiBounceKillsTotal: number; lowHpClutchTotal: number }>;
+        }>;
+        advanceFromRoundEnd: (r: unknown) => void;
+      };
+      const room = internal.rooms.get(created.roomCode)!;
+      const finish = (id: string) => {
+        assert.equal(state().phase, 'prep');
+        room.phase = 'round_end';
+        room.pendingMatchOver = true;
+        room.champion = { isTeam: false, id, name: 'Winner', color: '#123456' };
+        internal.advanceFromRoundEnd(room);
+        assert.equal(state().phase, 'match_end');
+      };
+      Object.assign(room.players[0], { wallsBrokenTotal: 3, zoneControlSecTotal: 12,
+        multiBounceKillsTotal: 1, lowHpClutchTotal: 1 });
+      finish(guest.playerId);
+      assert((state().matchAwards?.length ?? 0) <= 3);
+      for (const id of ['demolition_chief', 'zone_landlord', 'ricochet_phd', 'medical_miracle']) {
+        assert.equal(awards.filter(a => a === id).length, 1);
+      }
+      for (let wins = 1; wins <= Math.ceil(length / 2); wins++) {
+        assert.equal(state().series?.winnerKey, undefined);
+        rm.voteRematch('s_host', true);
+        rm.voteRematch('s_guest', true);
+        assert.equal(state().series?.matchCount, wins);
+        finish(created.playerId);
+      }
+      assert.equal(state().series?.winnerKey, created.playerId);
+      rm.returnToLobby('s_host');
+      assert.equal(state().series?.winnerKey, created.playerId);
+      rm.setRosterReady('s_guest', true);
+      rm.startMatch('s_host');
+      assert.equal(state().series, undefined);
+      finish(created.playerId);
+      rm.returnToLobby('s_host');
+      rm.detachSocket('s_guest', true);
+      rm.addBot('s_host');
+      rm.startMatch('s_host');
+      assert.equal(state().phase, 'prep');
+      assert.equal(state().series, undefined, 'new opponent must reset fixed series');
+      rm.detachSocket('s_host', true);
+    }
+
     // 11. v1.5.0 Party Presets, Mutators Validation, One-Life, Mirror Opening, Chaos Arenas & Bounty
     // ------------------------------------------------------------------
     {

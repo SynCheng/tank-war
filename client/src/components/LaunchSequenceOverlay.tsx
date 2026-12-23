@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { getPosterOrDefault, TEAM_META, type RoomStatePayload } from '@tank-war/shared';
+import clsx from 'clsx';
+
+const LAUNCH_STAGGER_MS = [0, 42, 80, 112, 140, 164, 184, 200] as const;
 
 interface LaunchSequenceOverlayProps {
   room: RoomStatePayload;
@@ -63,10 +66,10 @@ export const LaunchSequenceOverlay: React.FC<LaunchSequenceOverlayProps> = ({ ro
           return (
             <div
               key={p.id}
-              className={`launch-poster-tile ${p.id === room.selfId ? 'self' : ''}`}
+              className={clsx('launch-poster-tile', { self: p.id === room.selfId })}
               style={{
                 borderColor,
-                animationDelay: `${idx * 90}ms`,
+                animationDelay: `${LAUNCH_STAGGER_MS[idx] ?? 200 + (idx - 7) * 20}ms`,
               }}
             >
               {!failedPosters[p.id] ? (
@@ -108,7 +111,7 @@ export const LaunchSequenceOverlay: React.FC<LaunchSequenceOverlayProps> = ({ ro
 
       <div className="launch-progress-wrap">
         <div className="launch-progress-track">
-          <div className="launch-progress-fill" style={{ width: `${progress}%` }} />
+          <div className="launch-progress-fill" style={{ transform: `scaleX(${progress / 100})` }} />
         </div>
         <div className="launch-progress-label mono-num">
           {stalled ? '正在同步地图与出生点…' : `出战同步 ${progress}%`}

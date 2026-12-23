@@ -1,6 +1,6 @@
 {
   "name": "tank-war",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "license": "MIT",
   "author": "Siyuan Cheng",
@@ -38,6 +38,8 @@
     "build:cf": "npm run build -w shared && npm run build -w client && npm run typecheck -w worker && npm run build -w worker",
     "deploy:cf": "npm run build:cf && npm run deploy -w worker",
     "start": "npm run start -w server",
+    "test:experience": "node --import tsx scripts/experienceCheck.mts",
+    "test:replay": "node --import tsx scripts/replayCheck.mts",
     "test:sim": "npm run test:sim -w server",
     "bench:sim": "npm run bench:sim -w server"
   },
